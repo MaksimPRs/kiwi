@@ -556,6 +556,7 @@ config:
     fn numeric_duration_are_milliseconds() {
         let yaml = r#"
 config:
+  cluster-id: demo
   current-node: node1
   listen: 0.0.0.0:1001
   advertise: node1:1001

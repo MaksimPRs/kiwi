@@ -243,3 +243,32 @@ async fn ask_for_log_fails_for_an_unknown_node() {
 
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
+    let leader = Arc::new(Counters::default());
+    let client = cluster_client(
+        "follower",
+        &[("leader", leader.clone(), Behavior::approve())],
+    );
+
+    let result = client
+        .ask_for_log(
+            node_id("leader"),
+            ClusterMessage::new(
+                node_id("follower"),
+                1,
+                LogReplicationRequest {
+                    cursor_from: Utc::now(),
+                    chunk_size: 10,
+                },
+            ),
+        )
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "the caller must call the leader specified in the first param"
+    );
+    assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
+}
