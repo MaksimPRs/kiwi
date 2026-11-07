@@ -1,4 +1,7 @@
 //! `Follower::process_heartbeat`: merging the term and recording the leader.
+//!
+//! The state only applies the message. Replication scheduling belongs to
+//! `NodeSupervisor`; those tests live in `tests/supervisor.rs`.
 
 mod support;
 
