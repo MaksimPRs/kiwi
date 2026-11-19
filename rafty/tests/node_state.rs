@@ -60,10 +60,10 @@ async fn transitions_preserve_node_id_and_share_the_term() {
 async fn candidate_and_leader_can_step_down_to_a_known_leader() {
     let candidate = plain_follower().into_candidate();
     let follower = candidate.clone().into_follower(node_id("leader-a"));
-    assert_eq!(follower.leader_id(), Some(node_id("leader-a")));
+    assert_eq!(follower.leader_id(), Some(&node_id("leader-a")));
 
     let leader = candidate.into_leader().into_follower(node_id("leader-b"));
-    assert_eq!(leader.leader_id(), Some(node_id("leader-b")));
+    assert_eq!(leader.leader_id(), Some(&node_id("leader-b")));
 }
 
 #[tokio::test]

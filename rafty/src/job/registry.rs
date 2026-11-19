@@ -11,7 +11,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-const AVAILABLE_JOBS_COUNT: usize = 3;
+const AVAILABLE_JOBS_COUNT: usize = 4;
 // const AVAILABLE_JOBS_COUNT: usize = std::mem::variant_count::<JobKey>();
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub enum JobKey {
     HeartbeatPooling,
     ElectionCountdown,
     LogReplication,
+    Join,
 }
 
 /// Fencing token for one run of a job.
@@ -38,6 +39,18 @@ pub struct JobContext {
 }
 
 impl JobContext {
+    /// A context for invoking a job directly, without a registry.
+    ///
+    /// The registry creates a context for every run it drives. Use this one to call
+    /// [`Job::execute`] once yourself — from a test, or from a manual one-off run —
+    /// where nobody owns cancellation. It is never fenced, so
+    /// [`JobContext::is_current`] always returns `true`.
+    pub fn detached() -> Self {
+        Self {
+            generation: 0,
+            epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
     /// `true` while this run is still the live one.
     pub fn is_current(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation

@@ -34,22 +34,8 @@ fn write() -> ClusterMessage<Command> {
     )
 }
 
+/// A cluster of one has a quorum of one: the local node's own vote is enough.
 #[tokio::test]
-async fn empty_cluster_reach_quorum_with_itself() {
-    let client = cluster_client("node1", &[]);
-
-    assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
-    assert!(
-        client
-            .ask_for_vote(ClusterMessage::new(node_id("node1"), 1, VoteRequest))
-            .await
-            .is_ok()
-    );
-    assert!(client.push(write()).await.is_ok());
-}
-
-#[tokio::test]
-// #[ignore = "known bug: a single-node cluster has an empty peer set, so quorum is never reached"]
 async fn single_node_cluster_can_reach_quorum() {
     let client = cluster_client("node1", &[]);
 
@@ -60,6 +46,7 @@ async fn single_node_cluster_can_reach_quorum() {
             .await
             .is_ok()
     );
+    assert!(client.push(write()).await.is_ok());
 }
 
 #[tokio::test]
@@ -115,8 +102,9 @@ async fn vote_quorum_ignores_no_votes() {
     );
 }
 
+/// The peer map is supposed to exclude the local node; if it does not, the
+/// broadcast must still never call the node into its own transport.
 #[tokio::test]
-#[ignore = "local node should be absent in configuration"]
 async fn the_local_node_is_never_contacted() {
     let local = Arc::new(Counters::default());
     let peer = Arc::new(Counters::default());
@@ -146,11 +134,13 @@ async fn quorum_does_not_wait_for_a_hung_peer() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(Duration::from_millis(100), client.push(write()))
+        .await
+        .expect("a hung peer must not block an already-formed quorum");
 
     assert!(
         result.is_ok(),
-        "a hung peer must not block an already-formed quorum"
+        "the write must be acknowledged by the healthy peer"
     );
 }
 
@@ -181,7 +171,6 @@ async fn five_node_quorum_needs_two_remote_votes() {
 }
 
 #[tokio::test]
-// #[ignore = "known bug: broadcast_call has no timeout, so it waits forever when quorum is impossible"]
 async fn broadcast_without_quorum_terminates() {
     let approvals: Vec<_> = (0..3).map(|_| Arc::new(Counters::default())).collect();
     let hung_a = Arc::new(Counters::default());

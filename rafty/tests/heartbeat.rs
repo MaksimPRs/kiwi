@@ -42,7 +42,7 @@ async fn first_heartbeat_records_its_sender_as_leader() {
         .process_heartbeat(heartbeat("leader-a", 1, Default::default()))
         .unwrap();
 
-    assert_eq!(state.leader_id(), Some(node_id("leader-a")));
+    assert_eq!(state.leader_id(), Some(&node_id("leader-a")));
 }
 
 #[tokio::test]
@@ -60,11 +60,10 @@ async fn heartbeat_from_the_known_leader_keeps_the_leader() {
         .process_heartbeat(heartbeat("leader-a", 3, Default::default()))
         .unwrap();
 
-    assert_eq!(state.leader_id(), Some(node_id("leader-a")));
+    assert_eq!(state.leader_id(), Some(&node_id("leader-a")));
 }
 
 #[tokio::test]
-// #[ignore = "known bug: the heartbeat term is never merged into the node's term"]
 async fn heartbeat_advances_the_local_term() {
     let mut state = follower_state(
         "node1",
@@ -82,7 +81,6 @@ async fn heartbeat_advances_the_local_term() {
 }
 
 #[tokio::test]
-// #[ignore = "known bug: the leader is only set when unknown, so a stale leader survives a new election"]
 async fn heartbeat_from_a_new_leader_replaces_the_stale_one() {
     let mut state = follower_state(
         "node1",
@@ -97,11 +95,10 @@ async fn heartbeat_from_a_new_leader_replaces_the_stale_one() {
         .process_heartbeat(heartbeat("new-leader", 8, Default::default()))
         .unwrap();
 
-    assert_eq!(state.leader_id(), Some(node_id("new-leader")));
+    assert_eq!(state.leader_id(), Some(&node_id("new-leader")));
 }
 
 #[tokio::test]
-// #[ignore = "known bug: heartbeats carry no term validation, so a stale leader is accepted"]
 async fn heartbeat_with_a_lower_term_is_rejected() {
     let mut state = follower_state(
         "node1",
@@ -122,7 +119,7 @@ async fn heartbeat_with_a_lower_term_is_rejected() {
             .is_err()
     );
 
-    assert_eq!(state.leader_id(), Some(node_id("leader")));
+    assert_eq!(state.leader_id(), Some(&node_id("leader")));
 }
 
 #[tokio::test]
