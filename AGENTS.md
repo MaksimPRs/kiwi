@@ -1,5 +1,11 @@
 # Workspace instructions
 
+## Questions are not change requests
+
+- Treat a question as a request for an answer, not for an edit. Questions such as "can we …?", "could we replace X with Y?", "is it possible to …?", or "why does …?" do not authorize changing files.
+- If a question implies a change, answer it and describe the proposed change; apply it only after the user explicitly asks for that change ("do it", "go ahead", "implement it").
+- Read-only investigation (reading, searching, `git diff`, builds) is fine; leave the working tree untouched and do not discard or rewrite the user's uncommitted changes.
+
 ## Build artifacts — do not read
 
 - `target/` (at the repo root and any nested one) holds Cargo build output. Never read, glob, grep, or open files under it.

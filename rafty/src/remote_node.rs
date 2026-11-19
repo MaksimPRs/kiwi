@@ -8,13 +8,16 @@ use crate::transport::model::common::{
     CommitRequest, CommitResponse, HeartbeatRequest, HeartbeatResponse,
 };
 use crate::transport::model::log::{LogReplicationRequest, LogReplicationResponse};
-use crate::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast};
+use crate::transport::model::membership::{
+    ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
+};
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, NodeAware};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dashmap::mapref::multiple::RefMulti;
+use dashmap::mapref::one::Ref;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use log::warn;
@@ -71,11 +74,30 @@ pub trait LeaderClient: Debug + Send + Sync {
     }
 }
 
+/// Edge RPC used by a node that is not a member yet.
+///
+/// It is deliberately separate from [`LeaderClient`]: joining is not a Raft operation,
+/// and the seed may redirect the caller to the actual leader.
+#[async_trait]
+pub trait JoinClient: Debug + Send + Sync {
+    async fn join(&self, req: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse>;
+}
+
+/// Builds a transport for a member that was added at runtime.
+///
+/// The membership layer knows *who* the peers are and *where* they live; this factory
+/// turns an address into role-specific HTTP clients.
+#[async_trait]
+pub trait RemoteNodeFactory: Debug + Send + Sync {
+    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode>;
+}
+
 #[derive(Debug)]
 pub struct RemoteNode {
     candidate_client: Arc<dyn CandidateClient>,
     follower_client: Arc<dyn FollowerClient>,
     leader_client: Arc<dyn LeaderClient>,
+    join_client: Arc<dyn JoinClient>,
 }
 
 impl RemoteNode {
@@ -83,16 +105,48 @@ impl RemoteNode {
     ///
     /// A peer may implement only a subset of the roles; in that case the remaining
     /// clients can be supplied by the same object (as an in-memory transport does).
+    /// Join is unsupported unless [`RemoteNode::with_join`] is used.
     pub fn new(
         candidate_client: Arc<dyn CandidateClient>,
         follower_client: Arc<dyn FollowerClient>,
         leader_client: Arc<dyn LeaderClient>,
     ) -> Self {
+        Self::with_join(
+            candidate_client,
+            follower_client,
+            leader_client,
+            Arc::new(UnsupportedJoin),
+        )
+    }
+
+    pub fn with_join(
+        candidate_client: Arc<dyn CandidateClient>,
+        follower_client: Arc<dyn FollowerClient>,
+        leader_client: Arc<dyn LeaderClient>,
+        join_client: Arc<dyn JoinClient>,
+    ) -> Self {
         Self {
             candidate_client,
             follower_client,
             leader_client,
+            join_client,
         }
+    }
+}
+
+#[derive(Debug)]
+struct UnsupportedJoin;
+
+#[async_trait]
+impl JoinClient for UnsupportedJoin {
+    async fn join(&self, req: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse> {
+        ClusterMessage::new(
+            req.node_id().clone(),
+            req.metadata.term,
+            JoinResponse::Rejected {
+                reason: "join is not supported by this transport".to_owned(),
+            },
+        )
     }
 }
 
@@ -110,6 +164,7 @@ pub struct ClusterClient {
     node_id: NodeId,
     membership: Arc<ClusterMembership>,
     remote_nodes: Arc<DashMap<NodeId, RemoteNode>>,
+    factory: Option<Arc<dyn RemoteNodeFactory>>,
     max_timeout: Duration,
     /// Raft allows a single uncommitted configuration change at a time.
     config_change_in_flight: AtomicBool,
@@ -120,6 +175,7 @@ fn accept_all<T>(_response: &T) -> bool {
 }
 
 type RemoteNodeRef<'a> = RefMulti<'a, NodeId, RemoteNode>;
+type RemoteNodeRefer<'a> = Ref<'a, NodeId, RemoteNode>;
 
 impl ClusterClient {
     fn _empty_map<K, V>() -> HashMap<K, V> {
@@ -159,9 +215,23 @@ impl ClusterClient {
             node_id,
             membership,
             remote_nodes,
+            factory: None,
             max_timeout,
             config_change_in_flight: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_factory(mut self, factory: Arc<dyn RemoteNodeFactory>) -> Self {
+        self.factory = Some(factory);
+        self
+    }
+
+    pub fn node_id(&self) -> &NodeId {
+        &self.node_id
+    }
+
+    pub fn membership(&self) -> &Arc<ClusterMembership> {
+        &self.membership
     }
 
     pub fn configuration(&self) -> Arc<ClusterConfiguration> {
@@ -255,15 +325,30 @@ impl ClusterClient {
         self.membership.configuration().address_of(node_id).cloned()
     }
 
+    /// Sends a join request to a seed.
+    pub async fn join(
+        &self,
+        seed: &NodeId,
+        request: ClusterMessage<Arc<JoinRequest>>,
+    ) -> Result<ClusterMessage<JoinResponse>> {
+        let remote = self
+            .remote_nodes
+            .get(seed)
+            .ok_or_else(|| anyhow!("seed node [{seed}] is not known to this node"))?;
+        timeout(self.max_timeout, remote.join_client.join(&request))
+            .await
+            .map_err(|_| anyhow!("join request to [{seed}] timed out"))
+    }
+
     /// Installs the authoritative configuration returned by the leader.
-    pub fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<()> {
+    pub async fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<()> {
         let configuration = self.membership.install_snapshot(configuration)?;
-        self.reconcile_remotes(&configuration);
+        self.reconcile_remotes(&configuration).await;
         Ok(())
     }
 
     /// Applies a replicated configuration entry.
-    pub fn install_configuration(
+    pub async fn install_configuration(
         &self,
         message: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ConfigurationAck {
@@ -322,7 +407,7 @@ impl ClusterClient {
         let installed_snapshot = self.membership.install_snapshot(expected);
         match installed_snapshot {
             Ok(snapshot) => {
-                self.reconcile_remotes(&snapshot);
+                self.reconcile_remotes(&snapshot).await;
                 ConfigurationAck::accepted(broadcast.configuration.index)
             }
             Err(error) => ConfigurationAck::rejected(current.index, error.to_string()),
@@ -374,13 +459,15 @@ impl ClusterClient {
         )
         .await?;
 
+        self.deliver_to_new_members(&message, &current, &next).await;
+
         let ConfigurationBroadcast {
             entry,
             configuration,
         } = configuration_broadcast;
         self.membership.record_committed(entry)?;
         let installed_configuration = self.membership.install_snapshot(configuration)?;
-        self.reconcile_remotes(&installed_configuration);
+        self.reconcile_remotes(&installed_configuration).await;
         drop(guard);
         Ok(installed_configuration)
     }
@@ -392,8 +479,72 @@ impl ClusterClient {
         Ok(ConfigChangeGuard(&self.config_change_in_flight))
     }
 
-    fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
+    /// Best-effort delivery to members that were not part of the old configuration
+    /// (typically the learner that just joined).
+    async fn deliver_to_new_members(
+        &self,
+        message: &ClusterMessage<ConfigurationBroadcast>,
+        current: &ClusterConfiguration,
+        next: &ClusterConfiguration,
+    ) {
+        for member in next
+            .members()
+            .filter(|member| !current.contains(&member.id) && member.id != self.node_id)
+        {
+            let Some(remote) = self.remote_for(member).await else {
+                continue;
+            };
+            let _ = timeout(
+                self.max_timeout,
+                remote.leader_client.install_configuration(message),
+            )
+            .await;
+        }
+    }
+
+    async fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
+        if let Some(remote) = self.remote_nodes.get(&member.id) {
+            return Some(remote);
+        }
+        let factory = self.factory.as_ref()?;
+        match factory.create(member).await {
+            Ok(remote) => {
+                self.register_remote(member.id.clone(), remote.clone());
+                self.remote_nodes.get(&member.id)
+            }
+            Err(error) => {
+                warn!(
+                    "[membership] unable to build a transport for [{}] at [{}]: {error:#}",
+                    member.id, member.address
+                );
+                None
+            }
+        }
+    }
+
+    async fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
         self.remote_nodes.retain(|id, _| configuration.contains(id));
+        let Some(factory) = &self.factory else {
+            warn!("[membership] unable to reconcile remotes. [factory] is [None]");
+            return;
+        };
+        let missing = configuration
+            .members()
+            .filter(|&member| {
+                member.id != self.node_id && !self.remote_nodes.contains_key(&member.id)
+            })
+            .map(|member| (member, factory.create(member)));
+        for (member, remote) in missing {
+            match remote.await {
+                Ok(remote) => {
+                    self.remote_nodes.insert(member.id.clone(), remote);
+                }
+                Err(error) => warn!(
+                    "[membership] unable to build a transport for [{}] at [{}]: {error:#}",
+                    member.id, member.address
+                ),
+            }
+        }
     }
 
     async fn broadcast_call_quorum<Req: Debug, Resp: NodeAware, RemCall, SuccessPred>(
@@ -463,7 +614,10 @@ impl ClusterClient {
                 }
                 Err(error) => return Err(anyhow!("remote call failed: {error}")),
             }
-            if quorum_predicate(succeeded_requests.keys()) {
+            // Configuration broadcasts must reach every member, so they keep collecting
+            // responses even after a quorum has been reached (`tolerate_errors` is the
+            // "broadcast" mode here). Quorum calls return as soon as they can decide.
+            if !tolerate_errors && quorum_predicate(succeeded_requests.keys()) {
                 return Ok(succeeded_requests);
             }
         }

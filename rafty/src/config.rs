@@ -16,6 +16,7 @@ use crate::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
 use crate::node_state::NodeId;
+use crate::transport::model::membership::JoinRequest;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet};
@@ -145,6 +146,15 @@ impl Config {
     /// Seed identities, ready to hand to [`crate::job::join::JoinJob`].
     pub fn seed_ids(&self) -> Vec<&NodeId> {
         self.seeds().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// The join request this node sends to a seed at startup.
+    pub fn join_request(&self) -> JoinRequest {
+        JoinRequest::new(
+            self.cluster_id.clone(),
+            self.node_id.clone(),
+            self.advertise.clone(),
+        )
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -508,6 +518,7 @@ config:
         assert!(!config.bootstrap);
         assert_eq!(config.seeds().len(), 2);
         assert_eq!(config.seed_ids().len(), 2);
+        assert_eq!(config.join_request().node_id, NodeId::new("node4"));
         assert_eq!(
             config.initial_configuration().unwrap().voter_count(),
             0,

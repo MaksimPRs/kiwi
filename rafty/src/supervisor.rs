@@ -249,7 +249,7 @@ impl NodeSupervisor {
         request: &ClusterMessage<HeartbeatRequest>,
     ) -> bool {
         request.metadata.term != follower.term()
-            || follower.leader_id().as_ref() != Some(request.node_id())
+            || follower.leader_id() != Some(request.node_id())
             || (!self.job_registry.is_running(JobKey::LogReplication)
                 && self.local_cursor() < request.last_change)
     }
@@ -339,7 +339,7 @@ impl NodeSupervisor {
             self.local_cursor(),
             follower.term_handle(),
             follower.node_id().clone(),
-            leader_id,
+            leader_id.clone(),
             self.config.replication_chunk_size,
         );
         self.job_registry.register_and_start(Arc::new(replication));
