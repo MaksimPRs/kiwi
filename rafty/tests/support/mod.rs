@@ -6,15 +6,17 @@
 #![allow(dead_code)]
 
 use anyhow::{Result, anyhow};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rafty::job::registry::JobRegistry;
 use rafty::log::CommandLog;
-use rafty::node_state::{NodeId, State, states::Follower};
+use rafty::node_state::{Node, NodeId, State, states::Follower};
 use rafty::remote_node::{
     CandidateClient, ClusterClient, FollowerClient, LeaderClient, RemoteNode,
 };
 use rafty::storage::Storage;
+use rafty::supervisor::{NodeConfig, NodeSupervisor};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload, TimeAware};
@@ -429,6 +431,16 @@ pub fn cluster_client(
 
 pub fn test_registry() -> Arc<JobRegistry> {
     Arc::new(JobRegistry::from_current())
+}
+
+/// The shared handles a test keeps after injecting them into a supervisor.
+pub type NodeHarness = (Arc<NodeSupervisor>, Arc<JobRegistry>, Arc<ArcSwap<Node>>);
+
+/// Injects the shared node handle and job registry into a new supervisor.
+pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: NodeConfig) -> NodeHarness {
+    let handle = Arc::new(ArcSwap::from_pointee(node));
+    let supervisor = NodeSupervisor::new(Arc::clone(&handle), Arc::clone(&jobs), config);
+    (supervisor, jobs, handle)
 }
 
 pub fn follower_state(

@@ -3,7 +3,7 @@
 //! The registry owns the driver loop; a job is only a listener called by that loop.
 
 use async_trait::async_trait;
-use rafty::job::registry::{Control, Job, JobKey, JobRegistry, Trigger};
+use rafty::job::registry::{Control, Job, JobContext, JobKey, JobRegistry, Trigger};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -51,7 +51,7 @@ impl SpyJob {
 
 #[async_trait]
 impl Job for SpyJob {
-    async fn execute(&self) -> Control {
+    async fn execute(&self, _context: &JobContext) -> Control {
         self.starts.fetch_add(1, Ordering::SeqCst);
         if self.forever {
             loop {
@@ -106,24 +106,57 @@ async fn register_and_start_is_a_single_call() {
 }
 
 #[tokio::test]
-async fn starting_a_running_job_is_ignored() {
+async fn starting_a_running_job_replaces_the_previous_installation() {
     let registry = JobRegistry::from_current();
-    let (job, starts, _) = SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
-    registry.register(Arc::new(job));
-
+    let (first, first_starts, first_ticks) =
+        SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
+    registry.register(Arc::new(first));
     registry.start(JobKey::HeartbeatPooling);
     settle().await;
+
+    let (second, second_starts, second_ticks) =
+        SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
+    registry.register(Arc::new(second));
     registry.start(JobKey::HeartbeatPooling);
+    settle().await;
+
+    let first_before = first_ticks.load(Ordering::SeqCst);
+    settle().await;
+
+    assert_eq!(first_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(second_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        first_ticks.load(Ordering::SeqCst),
+        first_before,
+        "the replaced installation must not schedule another execution"
+    );
+    assert!(
+        second_ticks.load(Ordering::SeqCst) > 0,
+        "the replacement must be running"
+    );
+    assert!(registry.is_running(JobKey::HeartbeatPooling));
+
+    registry.stop(JobKey::HeartbeatPooling).await;
+}
+
+#[tokio::test]
+async fn start_if_idle_does_not_abort_an_in_flight_job() {
+    let registry = JobRegistry::from_current();
+    let (job, starts, _) = SpyJob::looping(JobKey::LogReplication, Trigger::Once);
+    registry.register(Arc::new(job));
+
+    registry.start_if_idle(JobKey::LogReplication);
+    settle().await;
+    registry.start_if_idle(JobKey::LogReplication);
     settle().await;
 
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,
-        "a running job must not be started twice"
+        "an idempotent start must not replace a running installation"
     );
-    assert!(registry.is_running(JobKey::HeartbeatPooling));
 
-    registry.stop(JobKey::HeartbeatPooling).await;
+    registry.stop(JobKey::LogReplication).await;
 }
 
 #[tokio::test]

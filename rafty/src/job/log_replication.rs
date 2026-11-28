@@ -1,4 +1,4 @@
-use crate::job::registry::{Control, Job, JobKey, Trigger};
+use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::log::CommandLog;
 use crate::node_state::NodeId;
 use crate::remote_node::ClusterClient;
@@ -27,7 +27,11 @@ const INITIAL_SHIFT: Duration = Duration::from_nanos(1);
 
 #[async_trait]
 impl Job for LogReplicationJob {
-    async fn execute(&self) -> Control {
+    async fn execute(&self, context: &JobContext) -> Control {
+        if !context.is_current() {
+            return Control::Done;
+        }
+
         let mut prev_cursor = self.since.sub(INITIAL_SHIFT);
         let mut curr_cursor = self.since;
         while prev_cursor < curr_cursor {
@@ -48,6 +52,9 @@ impl Job for LogReplicationJob {
                 warn!("[log replication] request failed");
                 return Control::Done;
             };
+            if !context.is_current() {
+                return Control::Done;
+            }
             prev_cursor = curr_cursor;
             curr_cursor = response.cursor_id;
             let _ = self.log.push_all(response.commands);

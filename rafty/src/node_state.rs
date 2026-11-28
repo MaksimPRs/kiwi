@@ -1,5 +1,5 @@
 use crate::job::log_replication::LogReplicationJob;
-use crate::job::registry::JobRegistry;
+use crate::job::registry::{JobKey, JobRegistry};
 use crate::log::CommandLog;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::ClusterClient;
@@ -40,7 +40,7 @@ pub mod states {
     use crate::node_state::NodeId;
     use std::fmt::Debug;
 
-    pub(super) trait StateOption: Debug {}
+    pub(crate) trait StateOption: Debug {}
 
     #[derive(Debug, Clone, Default)]
     pub struct Follower {
@@ -145,6 +145,11 @@ impl<S: StateOption> State<S> {
         self.term.load(Ordering::Relaxed)
     }
 
+    /// Merges an observed term without changing the role.
+    pub(crate) fn observe_term(&self, term: u64) {
+        self.term.fetch_max(term, Ordering::Relaxed);
+    }
+
     fn _into<IntoState: StateOption>(self, state: IntoState) -> State<IntoState> {
         State {
             node_id: self.node_id,
@@ -228,7 +233,7 @@ impl<S: StateOption> State<S> {
 }
 
 impl State<Follower> {
-    const CHUNK_SIZE: usize = 1024;
+    pub(crate) const CHUNK_SIZE: usize = 1024;
 
     pub fn into_candidate(self) -> State<Candidate> {
         self._into(Candidate)
@@ -255,6 +260,14 @@ impl State<Follower> {
     }
 
     pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
+        self.process_heartbeat_with_chunk_size(request, Self::CHUNK_SIZE)
+    }
+
+    pub(crate) fn process_heartbeat_with_chunk_size(
+        &mut self,
+        request: ClusterMessage<HeartbeatRequest>,
+        chunk_size: usize,
+    ) -> Result<()> {
         let previous_term = self
             .term
             .fetch_max(request.metadata.term, Ordering::Relaxed);
@@ -267,7 +280,11 @@ impl State<Follower> {
             self.set_leader(request.node_id().clone())
         }
         let node_last_entry = self.log.get_last_change().unwrap_or_default();
-        if node_last_entry < request.last_change {
+        // An incoming heartbeat must not abort a catch-up round already in
+        // flight; the next heartbeat starts another one once it is idle.
+        if node_last_entry < request.last_change
+            && !self.job_registry.is_running(JobKey::LogReplication)
+        {
             let cluster_nodes = Arc::clone(&self.cluster_nodes);
             let log = Arc::clone(&self.log);
             let term = Arc::clone(&self.term);
@@ -281,7 +298,7 @@ impl State<Follower> {
                 term,
                 self.node_id.clone(),
                 leader_id,
-                Self::CHUNK_SIZE,
+                chunk_size,
             );
             self.job_registry.register_and_start(Arc::new(replication));
         }

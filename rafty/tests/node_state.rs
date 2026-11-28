@@ -300,7 +300,7 @@ async fn election_times_out_when_peers_do_not_answer() {
 }
 
 #[tokio::test]
-// FIXME 'Term overflow #7'
+// FIXME [RAFTY-7] Term overflow
 #[ignore = "known bug: AtomicU64::fetch_add wraps, so a term at u64::MAX becomes 0"]
 async fn term_does_not_wrap_around() {
     let state = follower_with_candidates(&["peer"]);

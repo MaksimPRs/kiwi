@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
-use log::warn;
+use log::{debug, warn};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::range::RangeInclusive;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::watch;
@@ -18,6 +19,37 @@ pub enum JobKey {
     HeartbeatPooling,
     ElectionCountdown,
     LogReplication,
+}
+
+/// Identifies one *installation* of a job.
+///
+/// Every call to [`JobRegistry::start`] creates a fresh context. When the job is
+/// replaced or stopped, the context becomes stale: [`JobContext::is_current`]
+/// returns `false`, and the driver will not schedule another execution.
+///
+/// A job should check `is_current` at the beginning of `execute` and again after
+/// any suspension point that precedes a side effect. This is what makes
+/// replacing a running job safe without holding a lock across an `await`.
+#[derive(Debug, Clone)]
+pub struct JobContext {
+    key: JobKey,
+    generation: u64,
+    epoch: Arc<AtomicU64>,
+}
+
+impl JobContext {
+    pub fn key(&self) -> JobKey {
+        self.key
+    }
+
+    // pub fn generation(&self) -> u64 {
+    //     self.generation
+    // }
+
+    /// `true` while this execution still belongs to the current installation.
+    pub fn is_current(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.generation
+    }
 }
 
 /// What the registry should do with a job after one `Job::execute` call.
@@ -52,7 +84,10 @@ pub enum Trigger {
 #[async_trait]
 pub trait Job: Debug + Send + Sync + 'static {
     /// Runs one unit of work. The registry decides when this is called.
-    async fn execute(&self) -> Control;
+    ///
+    /// `context` identifies this installation. Check [`JobContext::is_current`]
+    /// before doing work that must not happen after the job was replaced.
+    async fn execute(&self, context: &JobContext) -> Control;
 
     fn key(&self) -> JobKey;
 
@@ -81,10 +116,16 @@ impl Executor {
     }
 }
 
-/// Everything needed to cancel a running job. Owned by the registry, never by the job.
+/// Everything needed to cancel one installation of a job.
+///
+/// Owned by the registry, never by the job. `epoch` is compared by
+/// [`JobContext::is_current`]; `cancel` wakes the driver out of a sleep.
 #[derive(Debug)]
 struct Running {
+    generation: u64,
+    epoch: Arc<AtomicU64>,
     resets: Option<watch::Sender<u64>>,
+    cancel: watch::Sender<()>,
     handle: JoinHandle<()>,
 }
 
@@ -92,6 +133,10 @@ struct Running {
 pub struct JobRegistry {
     registered_jobs: DashMap<JobKey, Arc<dyn Job>>,
     running_jobs: DashMap<JobKey, Running>,
+    /// Handles replaced by a newer installation, kept only so [`JobRegistry::stop`]
+    /// and [`JobRegistry::shutdown`] can wait for them.
+    retired_jobs: Mutex<Vec<(JobKey, JoinHandle<()>)>>,
+    next_generation: AtomicU64,
     executor: Executor,
 }
 
@@ -113,6 +158,8 @@ impl JobRegistry {
         Self {
             registered_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
             running_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
+            retired_jobs: Mutex::new(Vec::new()),
+            next_generation: AtomicU64::new(0),
             executor,
         }
     }
@@ -139,7 +186,16 @@ impl JobRegistry {
         self.start(job_key);
     }
 
-    pub fn start(&self, job_key: JobKey) {
+    /// Starts a registered job, replacing any installation that is already running.
+    ///
+    /// The previous installation is fenced immediately: its context becomes stale
+    /// and its driver is cancelled. It is aborted so that it cannot execute another
+    /// unit after this call returns, but the new driver does not wait for it. Use
+    /// [`JobRegistry::stop`] when the caller must observe completion.
+    ///
+    /// Returns the generation of the new installation, or `None` if no job is
+    /// registered under `job_key`.
+    pub fn start(&self, job_key: JobKey) -> Option<u64> {
         let registration = self
             .registered_jobs
             .get(&job_key)
@@ -147,19 +203,30 @@ impl JobRegistry {
 
         let Some(job) = registration else {
             warn!("No registered job found for {job_key:?}");
-            return;
+            return None;
         };
 
-        match self.running_jobs.entry(job_key) {
-            // A job that returned or was aborted can be started again.
-            Entry::Occupied(mut slot) if slot.get().handle.is_finished() => {
-                slot.insert(self.spawn_driver(job));
-            }
-            Entry::Occupied(_) => warn!("Job already running for {job_key:?}"),
-            Entry::Vacant(slot) => {
-                slot.insert(self.spawn_driver(job));
-            }
+        let running = self.spawn_driver(job);
+        let generation = running.generation;
+
+        if let Some(old) = self.running_jobs.insert(job_key, running) {
+            self.fence(job_key, old);
+            debug!("Replaced running job {job_key:?} with generation {generation}");
         }
+
+        Some(generation)
+    }
+
+    /// Starts a registered job only when no installation is currently running.
+    ///
+    /// This is the right primitive for idempotent work such as log replication:
+    /// an incoming heartbeat must not abort a catch-up round that is already in
+    /// flight. Returns `None` when the job is already running or not registered.
+    pub fn start_if_idle(&self, job_key: JobKey) -> Option<u64> {
+        if self.is_running(job_key) {
+            return None;
+        }
+        self.start(job_key)
     }
 
     /// Restarts the deadline of a running job. Works exclusively for `AfterQuiet`.
@@ -178,16 +245,80 @@ impl JobRegistry {
         }
     }
 
-    /// Stops a job: unregisters it and aborts its task.
+    /// Stops a job: unregisters it, cancels its driver and waits until the task is
+    /// dropped.
     ///
-    /// Returns once the task has been dropped, so no job code can run after this call.
+    /// This must not be called from inside the job being stopped: awaiting your own
+    /// `JoinHandle` cannot complete.
     pub async fn stop(&self, job_key: JobKey) {
         self.registered_jobs.remove(&job_key);
 
-        if let Some((_, Running { handle, .. })) = self.running_jobs.remove(&job_key) {
+        let current = self
+            .running_jobs
+            .remove(&job_key)
+            .map(|(_, running)| running);
+        let retired = self.take_retired(Some(job_key));
+
+        if let Some(running) = current {
+            Self::stop_running(running).await;
+        }
+        for handle in retired {
             handle.abort();
             let _ = handle.await;
-        };
+        }
+    }
+
+    /// Stops every registered or running job, including installations that were
+    /// already replaced but not yet awaited.
+    pub async fn shutdown(&self) {
+        let keys: HashSet<_> = self
+            .registered_jobs
+            .iter()
+            .map(|entry| *entry.key())
+            .chain(self.running_jobs.iter().map(|entry| *entry.key()))
+            .collect();
+
+        for key in keys {
+            self.stop(key).await;
+        }
+
+        for handle in self.take_retired(None) {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    fn take_retired(&self, job_key: Option<JobKey>) -> Vec<JoinHandle<()>> {
+        let mut retired = self
+            .retired_jobs
+            .lock()
+            .expect("retired jobs mutex poisoned");
+        let all = std::mem::take(&mut *retired);
+        let (matching, rest): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|(key, _)| job_key.is_none_or(|wanted| *key == wanted));
+        *retired = rest;
+        // drop(retired);
+        matching.into_iter().map(|(_, handle)| handle).collect()
+    }
+
+    fn fence(&self, job_key: JobKey, old: Running) {
+        old.epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = old.cancel.send(());
+        old.handle.abort();
+        let mut retired = self
+            .retired_jobs
+            .lock()
+            .expect("retired jobs mutex poisoned");
+        retired.retain(|(_, handle)| !handle.is_finished());
+        retired.push((job_key, old.handle));
+    }
+
+    async fn stop_running(running: Running) {
+        running.epoch.fetch_add(1, Ordering::AcqRel);
+        let _ = running.cancel.send(());
+        running.handle.abort();
+        let _ = running.handle.await;
     }
 
     fn spawn_driver(&self, job: Arc<dyn Job>) -> Running {
@@ -198,29 +329,61 @@ impl JobRegistry {
                 (Some(tx), Some(rx))
             }
         };
+        let (cancel_tx, cancel_rx) = watch::channel(());
 
-        let handle = self.executor.spawn(launch(job, reset_rx));
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let epoch = Arc::new(AtomicU64::new(generation));
+        let handle = self.executor.spawn(launch(
+            job,
+            generation,
+            Arc::clone(&epoch),
+            reset_rx,
+            cancel_rx,
+        ));
 
         Running {
+            generation,
+            epoch,
             resets: reset_tx,
+            cancel: cancel_tx,
             handle,
         }
     }
 }
 
-async fn launch(job: Arc<dyn Job>, resets: Option<watch::Receiver<u64>>) {
+async fn launch(
+    job: Arc<dyn Job>,
+    generation: u64,
+    epoch: Arc<AtomicU64>,
+    resets: Option<watch::Receiver<u64>>,
+    mut cancel: watch::Receiver<()>,
+) {
     use tokio::time;
+
+    let context = JobContext {
+        key: job.key(),
+        generation,
+        epoch,
+    };
 
     match job.trigger() {
         Trigger::Once => {
-            job.execute().await;
+            let _ = execute_once(job.as_ref(), &context, &mut cancel).await;
         }
         Trigger::Every(period) => {
             let mut ticker = time::interval(period);
             loop {
-                ticker.tick().await;
-                if job.execute().await == Control::Done {
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => break,
+                    _ = ticker.tick() => {}
+                }
+                if !context.is_current() {
                     break;
+                }
+                match execute_once(job.as_ref(), &context, &mut cancel).await {
+                    Some(Control::Continue) => {}
+                    Some(Control::Done) | None => break,
                 }
             }
         }
@@ -232,17 +395,45 @@ async fn launch(job: Arc<dyn Job>, resets: Option<watch::Receiver<u64>>) {
             loop {
                 let old_range = old_range.clone();
                 tokio::select! {
-                    _ = resets.changed() => {
-                        deadline.as_mut().reset(time::Instant::now() + rand::random_range(old_range));
-                    }
-                    _ = &mut deadline => {
-                        if job.execute().await == Control::Done {
+                    biased;
+                    _ = cancel.changed() => break,
+                    result = resets.changed() => {
+                        if result.is_err() {
                             break;
                         }
                         deadline.as_mut().reset(time::Instant::now() + rand::random_range(old_range));
                     }
+                    _ = &mut deadline => {
+                        if !context.is_current() {
+                            break;
+                        }
+                        match execute_once(job.as_ref(), &context, &mut cancel).await {
+                            Some(Control::Continue) => {
+                                deadline.as_mut().reset(time::Instant::now() + rand::random_range(old_range));
+                            }
+                            Some(Control::Done) | None => break,
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/// Runs one unit of work unless the installation became stale or was cancelled
+/// before or during the call.
+async fn execute_once(
+    job: &dyn Job,
+    context: &JobContext,
+    cancel: &mut watch::Receiver<()>,
+) -> Option<Control> {
+    if !context.is_current() {
+        return None;
+    }
+
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => None,
+        control = job.execute(context) => Some(control),
     }
 }
