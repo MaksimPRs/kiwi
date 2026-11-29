@@ -87,7 +87,7 @@ async fn campaign_stops_the_countdown_and_starts_heartbeats() {
     supervisor.campaign().await.unwrap();
     settle().await;
 
-    assert!(handle.load().try_leader().is_ok());
+    assert!(is_leader(&handle.load()));
     assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
     assert!(
         !jobs.is_running(JobKey::ElectionCountdown),
@@ -113,11 +113,9 @@ async fn step_down_stops_heartbeats_and_restarts_the_countdown() {
     supervisor.step_down(node_id("leader-b")).await.unwrap();
     settle().await;
 
-    assert!(
-        supervisor
-            .load()
-            .try_follower(Some(node_id("leader-b")))
-            .is_ok()
+    assert_eq!(
+        expect_follower(&supervisor.load()).leader_id(),
+        Some(node_id("leader-b"))
     );
     assert!(
         !jobs.is_running(JobKey::HeartbeatPooling),
@@ -145,7 +143,7 @@ async fn failed_campaign_restores_the_countdown() {
         error.to_string().contains("election failed"),
         "unexpected error: {error}"
     );
-    assert!(handle.load().try_follower(None).is_ok());
+    assert!(is_follower(&handle.load()));
     assert!(
         jobs.is_running(JobKey::ElectionCountdown),
         "a failed election must leave a countdown behind"
@@ -159,6 +157,15 @@ async fn heartbeat_resets_the_countdown() {
     let peer = Arc::new(Counters::default());
     let (supervisor, jobs, _handle) = supervisor(&peer, Behavior::approve());
     supervisor.start().await.unwrap();
+    settle().await;
+
+    // The first heartbeat records the leader under the transition lock. Every
+    // later heartbeat repeats it, so the deadline must be re-armed by the
+    // lock-free path.
+    supervisor
+        .process_heartbeat(heartbeat("leader-a", 1))
+        .await
+        .unwrap();
     settle().await;
 
     tokio::time::advance(PERIOD - Duration::from_millis(10)).await;
@@ -184,6 +191,34 @@ async fn heartbeat_resets_the_countdown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeated_heartbeat_does_not_rewrite_the_node() {
+    let peer = Arc::new(Counters::default());
+    let (supervisor, jobs, _handle) = supervisor(&peer, Behavior::approve());
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    supervisor
+        .process_heartbeat(heartbeat("leader-a", 1))
+        .await
+        .unwrap();
+    let recorded = supervisor.load();
+
+    supervisor
+        .process_heartbeat(heartbeat("leader-a", 1))
+        .await
+        .unwrap();
+    settle().await;
+
+    assert!(
+        Arc::ptr_eq(&recorded, &supervisor.load()),
+        "a repeated heartbeat must not replace the shared node"
+    );
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn heartbeat_steps_down_a_leader_with_a_newer_term() {
     let peer = Arc::new(Counters::default());
     let (supervisor, jobs, handle) = leader_supervisor(&peer);
@@ -196,12 +231,13 @@ async fn heartbeat_steps_down_a_leader_with_a_newer_term() {
         .unwrap();
     settle().await;
 
-    let node = handle.load();
-    assert!(
-        node.try_follower(Some(node_id("new-leader"))).is_ok(),
+    let follower = expect_follower(&handle.load());
+    assert_eq!(
+        follower.leader_id(),
+        Some(node_id("new-leader")),
         "the leader must step down"
     );
-    assert_eq!(node.try_follower(None).unwrap().term(), 5);
+    assert_eq!(follower.term(), 5);
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
     assert!(jobs.is_running(JobKey::ElectionCountdown));
 
@@ -228,12 +264,40 @@ async fn stale_heartbeat_does_not_change_the_role() {
         error.to_string().contains("lower than node's term"),
         "unexpected error: {error}"
     );
-    assert!(
-        supervisor
-            .load()
-            .try_follower(Some(node_id("leader-a")))
-            .is_ok()
+    let follower = expect_follower(&supervisor.load());
+    assert_eq!(follower.leader_id(), Some(node_id("leader-a")));
+    assert_eq!(
+        follower.term(),
+        5,
+        "the accepted heartbeat must advance the local term"
     );
+
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_heartbeat_does_not_step_a_leader_down() {
+    let peer = Arc::new(Counters::default());
+    let (supervisor, jobs, handle) = supervisor(&peer, Behavior::approve());
+    supervisor.start().await.unwrap();
+    supervisor.campaign().await.unwrap();
+    settle().await;
+    assert!(is_leader(&handle.load()));
+
+    let error = supervisor
+        .process_heartbeat(heartbeat("leader-a", 0))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("lower than node's term"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        is_leader(&handle.load()),
+        "a stale heartbeat must not force a step down"
+    );
+    assert!(jobs.is_running(JobKey::HeartbeatPooling));
 
     jobs.shutdown().await;
 }

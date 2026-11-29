@@ -443,6 +443,24 @@ pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: NodeConfig) -> NodeHa
     (supervisor, jobs, handle)
 }
 
+/// `true` when the shared node currently exposes the follower role.
+pub fn is_follower(node: &Node) -> bool {
+    matches!(node, Node::Follower(_))
+}
+
+/// `true` when the shared node currently exposes the leader role.
+pub fn is_leader(node: &Node) -> bool {
+    matches!(node, Node::Leader(_))
+}
+
+/// Clones the follower state out of the shared node; panics in any other role.
+pub fn expect_follower(node: &Node) -> State<Follower> {
+    match node {
+        Node::Follower(follower) => follower.clone(),
+        other => panic!("expected a follower, got {other:?}"),
+    }
+}
+
 pub fn follower_state(
     id: &str,
     log: Arc<dyn CommandLog>,

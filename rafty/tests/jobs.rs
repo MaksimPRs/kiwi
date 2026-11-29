@@ -55,7 +55,11 @@ fn leader_with_peer(
 ) -> NodeHarness {
     let (state, registry) = follower_with_peer(peer, behavior);
     let leader = state.into_candidate().into_leader();
-    harness(Node::Leader(leader), registry, config(PERIOD, heartbeat_period))
+    harness(
+        Node::Leader(leader),
+        registry,
+        config(PERIOD, heartbeat_period),
+    )
 }
 
 fn follower_supervisor(
@@ -84,7 +88,7 @@ async fn countdown_does_not_fire_before_the_period() {
     settle().await;
 
     assert_eq!(peer.votes.load(Ordering::SeqCst), 0);
-    assert!(handle.load().try_leader().is_err());
+    assert!(!is_leader(&handle.load()));
 
     registry.stop(JobKey::ElectionCountdown).await;
 }
@@ -102,7 +106,7 @@ async fn countdown_starts_an_election_after_the_period() {
 
     assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
     assert!(
-        handle.load().try_leader().is_ok(),
+        is_leader(&handle.load()),
         "a successful election must install the leader state"
     );
     assert!(
@@ -135,12 +139,12 @@ async fn countdown_honours_the_timeout_range() {
     tokio::time::advance(MIN_TIMEOUT - Duration::from_millis(1)).await;
     settle().await;
     assert_eq!(peer.votes.load(Ordering::SeqCst), 0);
-    assert!(handle.load().try_leader().is_err());
+    assert!(!is_leader(&handle.load()));
 
     tokio::time::advance(MAX_TIMEOUT - MIN_TIMEOUT + Duration::from_millis(1)).await;
     settle().await;
     assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
-    assert!(handle.load().try_leader().is_ok());
+    assert!(is_leader(&handle.load()));
 
     registry.shutdown().await;
 }
@@ -205,13 +209,14 @@ async fn stop_prevents_the_election() {
     settle().await;
 
     assert_eq!(peer.votes.load(Ordering::SeqCst), 0);
-    assert!(handle.load().try_leader().is_err());
+    assert!(!is_leader(&handle.load()));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_leader_does_not_run_the_countdown() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, handle) = leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
+    let (supervisor, registry, handle) =
+        leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
 
     supervisor.start().await.unwrap();
     settle().await;
@@ -220,7 +225,7 @@ async fn a_leader_does_not_run_the_countdown() {
     settle().await;
 
     assert_eq!(peer.votes.load(Ordering::SeqCst), 0);
-    assert!(handle.load().try_leader().is_ok());
+    assert!(is_leader(&handle.load()));
     assert!(!registry.is_running(JobKey::ElectionCountdown));
     assert!(registry.is_running(JobKey::HeartbeatPooling));
 
@@ -298,8 +303,11 @@ async fn heartbeat_polling_keeps_running_without_configured_peers() {
         "an empty peer set short-circuits to a successful no-op"
     );
 
-    let (supervisor, registry, _handle) =
-        harness(Node::Leader(leader), registry, config(PERIOD, HEARTBEAT_PERIOD));
+    let (supervisor, registry, _handle) = harness(
+        Node::Leader(leader),
+        registry,
+        config(PERIOD, HEARTBEAT_PERIOD),
+    );
     supervisor.start().await.unwrap();
     settle().await;
     tokio::time::advance(Duration::from_millis(300)).await;
@@ -337,8 +345,11 @@ async fn heartbeat_polling_accepts_a_self_only_peer_set() {
         "the local node must never be contacted"
     );
 
-    let (supervisor, registry, _handle) =
-        harness(Node::Leader(leader), registry, config(PERIOD, HEARTBEAT_PERIOD));
+    let (supervisor, registry, _handle) = harness(
+        Node::Leader(leader),
+        registry,
+        config(PERIOD, HEARTBEAT_PERIOD),
+    );
     supervisor.start().await.unwrap();
     settle().await;
     tokio::time::advance(HEARTBEAT_PERIOD * 3).await;

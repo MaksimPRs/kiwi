@@ -2,7 +2,7 @@
 
 mod support;
 
-use rafty::node_state::{Node, State, states::Follower};
+use rafty::node_state::{State, states::Follower};
 use support::*;
 
 use std::sync::Arc;
@@ -39,74 +39,6 @@ fn follower_with_candidates(candidates: &[&str]) -> State<Follower> {
 }
 
 #[tokio::test]
-async fn follower_exposes_only_follower_operations() {
-    let node = Node::Follower(plain_follower());
-
-    assert!(node.try_follower(None).is_ok());
-    assert!(node.try_candidate().is_err());
-    assert!(node.try_leader().is_err());
-}
-
-#[tokio::test]
-async fn candidate_exposes_only_candidate_operations() {
-    let node = Node::Candidate(plain_follower().into_candidate());
-
-    assert!(node.try_candidate().is_ok());
-    assert!(node.try_follower(None).is_err());
-    assert!(node.try_leader().is_err());
-}
-
-#[tokio::test]
-async fn leader_exposes_only_leader_operations() {
-    let node = Node::Leader(plain_follower().into_candidate().into_leader());
-
-    assert!(node.try_leader().is_ok());
-    assert!(node.try_follower(None).is_err());
-    assert!(node.try_candidate().is_err());
-}
-
-#[tokio::test]
-async fn transition_error_names_actual_and_expected_states() {
-    let error = Node::Follower(plain_follower()).try_leader().unwrap_err();
-    let message = format!("{error:#}");
-
-    assert!(
-        message.contains("Follower"),
-        "unexpected message: {message}"
-    );
-    assert!(message.contains("Leader"), "unexpected message: {message}");
-}
-
-#[tokio::test]
-async fn follower_accepts_heartbeat_leader_it_already_knows() {
-    let mut state = plain_follower();
-    state.set_leader(node_id("leader-a"));
-
-    let node = Node::Follower(state);
-    assert!(node.try_follower(Some(node_id("leader-a"))).is_ok());
-}
-
-#[tokio::test]
-async fn follower_rejects_heartbeat_leader_it_does_not_know() {
-    let mut state = plain_follower();
-    state.set_leader(node_id("leader-a"));
-
-    let node = Node::Follower(state);
-    assert!(node.try_follower(Some(node_id("leader-b"))).is_err());
-}
-
-#[tokio::test]
-async fn try_follower_without_leader_skips_verification() {
-    let mut state = plain_follower();
-    state.set_leader(node_id("leader-a"));
-
-    // `None` means "do not verify", so a caller can bypass the check entirely.
-    // Hope, that's a temporary solution
-    let node = Node::Follower(state);
-    assert!(node.try_follower(None).is_ok());
-}
-
-#[tokio::test]
 async fn transitions_preserve_node_id_and_share_the_term() {
     let follower = follower_with_candidates(&["peer"]);
     let candidate = follower.clone().into_candidate();
@@ -128,18 +60,10 @@ async fn transitions_preserve_node_id_and_share_the_term() {
 async fn candidate_and_leader_can_step_down_to_a_known_leader() {
     let candidate = plain_follower().into_candidate();
     let follower = candidate.clone().into_follower(node_id("leader-a"));
-    assert!(
-        Node::Follower(follower)
-            .try_follower(Some(node_id("leader-a")))
-            .is_ok()
-    );
+    assert_eq!(follower.leader_id(), Some(node_id("leader-a")));
 
     let leader = candidate.into_leader().into_follower(node_id("leader-b"));
-    assert!(
-        Node::Follower(leader)
-            .try_follower(Some(node_id("leader-b")))
-            .is_ok()
-    );
+    assert_eq!(leader.leader_id(), Some(node_id("leader-b")));
 }
 
 #[tokio::test]
@@ -274,10 +198,9 @@ async fn election_is_lost_when_no_peer_can_be_reached() {
         .expect_err("an unreachable peer cannot form a quorum");
 
     assert_eq!(follower.term(), 1);
-    assert!(
-        Node::Follower(follower)
-            .try_follower(Some(node_id("leader-a")))
-            .is_err(),
+    assert_eq!(
+        follower.leader_id(),
+        None,
         "after a failed election the node must not claim a leader"
     );
 }

@@ -7,7 +7,7 @@ replication, and application of committed commands to storage.
 The crate is deliberately **request-unaware**. It knows about node roles, terms, peers, a
 replicated command log, materialized storage, and the background jobs that drive them. It knows
 nothing about HTTP, client sessions, dependency injection, or a particular serialization format.
-A server such as an HTTP layer is expected to own the `Node` handle, narrow it to the current role,
+A server such as an HTTP layer is expected to own the `Node` handle, match it to the current role,
 and call the appropriate consensus operations.
 
 > **Status: early prototype.** This is library-only code. The `CommandLog` and `Storage`
@@ -22,8 +22,8 @@ that leader replicate commands to a quorum of followers. The implementation is s
 ideas:
 
 1. **A typed state machine.** Each node is in exactly one role, and each role exposes only the
-   operations that are valid in it. Invalid transitions are rejected by the type system or by the
-   `Node` narrowing methods.
+   operations that are valid in it. Invalid operations are rejected by the type system: each role
+   is a separate state type, and the erased `Node` is matched on its current variant.
 2. **A shared node handle.** The current state should live behind any container, which provides
    atomic replacements of the state, so request handlers can read it without a lock while
    background jobs replace it. On way to achieve that is to use `ArcSwap` struct from
@@ -50,7 +50,7 @@ flowchart LR
         Remote["RemoteNode per peer"]
     end
 
-    Caller -->|"try_follower / try_candidate / try_leader"| Handle
+    Caller -->|"match on Node role"| Handle
     Caller -->|"start / campaign / step_down / heartbeat"| Supervisor
     Supervisor -->|"commit state, stop/start jobs"| Handle
     Supervisor --> Jobs
@@ -84,12 +84,18 @@ Only operations that make sense in that role are implemented, so the compiler pr
 example, sending a leader heartbeat from a follower state.
 
 `Node` is the erased, publicly matchable union of the three states. It is the handle stored in
-atomic container like `ArcSwap`; callers narrow it before acting:
+atomic container like `ArcSwap`; callers match on the role before acting:
 
 ```rust
-let leader = node.load().try_leader()?;
+let node = node.load();
+let Node::Leader(leader) = &*node else {
+    return Err(anyhow!("this operation requires a leader"));
+};
 leader.push(command).await?;
 ```
+
+Matching borrows the typed state from the snapshot; the snapshot is an `Arc`, so it is safe to hold
+the state across an `await`.
 
 ```mermaid
 stateDiagram-v2
@@ -115,6 +121,12 @@ transitions. The transition consumes `self` and returns the next typed state, re
 `NodeSupervisor` commits it to the `ArcSwap`; the supervisor then stops the jobs of the old role and
 starts the jobs of the new one. Stale states (clones taken before the commit) can still be converted,
 but they cannot rewrite the job set.
+
+Role changes and writes to the shared node are serialized by the supervisor's transition mutex.
+A heartbeat that only repeats the follower's current term and leader changes neither, so
+`process_heartbeat` serves it without the lock and only re-arms the countdown. The lock is taken when
+the heartbeat carries a new term or leader, has to start a catch-up round, or forces a candidate or
+leader to step down.
 
 ### Terms and elections
 
@@ -185,7 +197,7 @@ sequenceDiagram
     participant Log as CommandLog
 
     HB->>Supervisor: send_heartbeat()
-    Supervisor->>Leader: try_leader()
+    Supervisor->>Leader: match the Leader variant
     Leader->>Cluster: HeartbeatRequest(last_change)
     Cluster->>Follower: heartbeat every peer
     Follower->>Follower: fetch_max(term), record leader
@@ -467,9 +479,12 @@ use rafty::storage::Storage;
 use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload};
 
-// Narrow first, then call the operation. `try_leader` returns a clone of
-// State<Leader>, so no ArcSwap guard is held across the await.
-let leader = node.load().try_leader()?;
+// Match the current role, then call the operation. The snapshot is an Arc
+// clone, so no ArcSwap guard is held across the await.
+let node = node.load();
+let Node::Leader(leader) = &*node else {
+    return Err(anyhow!("this operation requires a leader"));
+};
 let key = Key::new("greeting");
 
 leader
@@ -551,24 +566,21 @@ jobs.register_and_start(Arc::new(MyJob));
 | `start()` | Installs the jobs of the current role. Replaces existing installations. |
 | `campaign()` | Follower -> candidate -> election -> leader or follower. |
 | `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown. |
-| `process_heartbeat(request)` | Resets the countdown, starts replication if needed, or steps down on an equal/newer term. |
+| `process_heartbeat(request)` | Resets the countdown, starts replication if needed, or steps down on an equal/newer term. A repeated follower heartbeat is served without the transition lock. |
 | `send_heartbeat()` | Sends one heartbeat if the node is still leader; `Ok(false)` means it stepped down. |
-| `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for narrowing. |
+| `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for matching the current role. |
 
 ## State operations reference
 
 | State | Construction / transitions | Role operations |
 | --- | --- | --- |
-| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower`<br/>- `State<Leader>::into_follower` | - `set_leader`<br/>- `process_heartbeat`<br/>- `push`<br/>- `commit`<br/>- `vote`<br/>- `into_candidate` |
+| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower`<br/>- `State<Leader>::into_follower` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `push`<br/>- `commit`<br/>- `vote`<br/>- `into_candidate` |
 | `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `vote`<br/>- `into_leader`<br/>- `into_follower` |
 | `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on succes of `start_election` | - `push`<br/>- `commit`<br/>- `send_heartbeat`<br/>- `into_follower` |
 
-Narrowing helpers on `Node`:
-
-- `try_follower(leader_id: Option<NodeId>)` — with `Some(id)`, also verifies that the follower
-  knows this leader; with `None`, skips that verification (WIP).
-- `try_candidate()` and `try_leader()` — return a cloned typed state or an error that names the
-  actual and expected states.
+`Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
+get the typed `State` for the current role. Role changes are committed only by `NodeSupervisor`, so
+a snapshot used for matching should be refreshed after any call that may transition the node.
 
 ### Job and trigger reference
 

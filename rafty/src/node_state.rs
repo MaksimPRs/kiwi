@@ -6,6 +6,7 @@ use crate::remote_node::ClusterClient;
 use crate::storage::Storage;
 use crate::transport::model::command::{Command, CommandType};
 use crate::transport::model::common::{CommitRequest, HeartbeatRequest};
+use crate::transport::model::log::Cursor;
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Key, NodeAware};
 use anyhow::{Result, anyhow};
@@ -40,7 +41,7 @@ pub mod states {
     use crate::node_state::NodeId;
     use std::fmt::Debug;
 
-    pub(crate) trait StateOption: Debug {}
+    pub(crate) trait StateOption: Debug + Clone {}
 
     #[derive(Debug, Clone, Default)]
     pub struct Follower {
@@ -70,39 +71,6 @@ pub enum Node {
     Follower(State<Follower>),
     Candidate(State<Candidate>),
     Leader(State<Leader>),
-}
-
-macro_rules! impl_try_from_node {
-    ($($fn_name:tt($($leader_id:ident: $id_type:ty)?) => $variant:ident($nested_type:ty)),* $(,)?) => {
-        $(
-            pub fn $fn_name (&self$(, $leader_id: $id_type)?) -> Result<$nested_type> {
-                match self {
-                    Self::$variant(state) => {
-                        $(let _ = &state._verify_leader($leader_id)?;)?
-                        Ok(state.clone())
-                    },
-                    _ => Err(anyhow!("Invalid node state: [{:?}]. Expected: [{:?}]", self._state(), stringify!($variant))),
-                }
-            }
-        )*
-    };
-}
-
-impl Node {
-    fn _state(&self) -> &dyn StateOption {
-        match self {
-            Node::Follower(state) => &state.state,
-            Node::Candidate(state) => &state.state,
-            Node::Leader(state) => &state.state,
-        }
-    }
-
-    // FIXME, return reference instead of cloned instance
-    impl_try_from_node!(
-        try_follower(leader_id: Option<NodeId>) => Follower(State<Follower>),
-        try_candidate() => Candidate(State<Candidate>),
-        try_leader() => Leader(State<Leader>),
-    );
 }
 
 #[allow(private_bounds)]
@@ -233,10 +201,15 @@ impl<S: StateOption> State<S> {
 }
 
 impl State<Follower> {
-    pub(crate) const CHUNK_SIZE: usize = 1024;
+    pub(crate) const LOG_REPLICATION_CHUNK_SIZE: usize = 1024;
 
     pub fn into_candidate(self) -> State<Candidate> {
         self._into(Candidate)
+    }
+
+    /// The leader this follower currently follows, if one is known.
+    pub fn leader_id(&self) -> Option<NodeId> {
+        self.state.leader_id.clone()
     }
 
     pub fn set_leader(&mut self, leader_id: NodeId) {
@@ -260,7 +233,21 @@ impl State<Follower> {
     }
 
     pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
-        self.process_heartbeat_with_chunk_size(request, Self::CHUNK_SIZE)
+        self.process_heartbeat_with_chunk_size(request, Self::LOG_REPLICATION_CHUNK_SIZE)
+    }
+
+    /// `true` when the heartbeat changes something the shared node or the job
+    /// set depends on: a new term, a different leader, or a pending catch-up.
+    pub(crate) fn transition_required(&self, request: &ClusterMessage<HeartbeatRequest>) -> bool {
+        request.metadata.term != self.term()
+            || self.state.leader_id.as_ref() != Some(request.node_id())
+            || (!self.job_registry.is_running(JobKey::LogReplication)
+                && self.local_cursor() < request.last_change)
+    }
+
+    /// Timestamp of the last local log entry, or the epoch for an empty log.
+    fn local_cursor(&self) -> Cursor {
+        self.log.get_last_change().unwrap_or_default()
     }
 
     pub(crate) fn process_heartbeat_with_chunk_size(
@@ -279,7 +266,7 @@ impl State<Follower> {
         if self.state.leader_id.is_none() || previous_term < request.metadata.term {
             self.set_leader(request.node_id().clone())
         }
-        let node_last_entry = self.log.get_last_change().unwrap_or_default();
+        let node_last_entry = self.local_cursor();
         // An incoming heartbeat must not abort a catch-up round already in
         // flight; the next heartbeat starts another one once it is idle.
         if node_last_entry < request.last_change
@@ -307,19 +294,6 @@ impl State<Follower> {
 
     async fn replicate_log(_since: DateTime<Utc>) {
         todo!()
-    }
-
-    // TODO change Option enum to custom MasterKey, where MasterKey::Key instance can be created exclusively by crate
-    fn _verify_leader(&self, leader: Option<NodeId>) -> Result<()> {
-        if leader.is_none() || self.state.leader_id == leader {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Verification failed. Node's leader_id = [{:?}], request's leader_id = [{:?}]",
-                self.state.leader_id.as_ref(),
-                leader
-            ))
-        }
     }
 }
 

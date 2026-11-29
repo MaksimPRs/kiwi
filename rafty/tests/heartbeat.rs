@@ -4,7 +4,6 @@ mod support;
 
 use chrono::{DateTime, Utc};
 use rafty::job::registry::JobKey;
-use rafty::node_state::Node;
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use support::*;
@@ -42,11 +41,7 @@ async fn first_heartbeat_records_its_sender_as_leader() {
         .process_heartbeat(heartbeat("leader-a", 1, Default::default()))
         .unwrap();
 
-    assert!(
-        Node::Follower(state)
-            .try_follower(Some(node_id("leader-a")))
-            .is_ok()
-    );
+    assert_eq!(state.leader_id(), Some(node_id("leader-a")));
 }
 
 #[tokio::test]
@@ -64,11 +59,7 @@ async fn heartbeat_from_the_known_leader_keeps_the_leader() {
         .process_heartbeat(heartbeat("leader-a", 3, Default::default()))
         .unwrap();
 
-    assert!(
-        Node::Follower(state)
-            .try_follower(Some(node_id("leader-a")))
-            .is_ok()
-    );
+    assert_eq!(state.leader_id(), Some(node_id("leader-a")));
 }
 
 #[tokio::test]
@@ -105,11 +96,7 @@ async fn heartbeat_from_a_new_leader_replaces_the_stale_one() {
         .process_heartbeat(heartbeat("new-leader", 8, Default::default()))
         .unwrap();
 
-    assert!(
-        Node::Follower(state)
-            .try_follower(Some(node_id("new-leader")))
-            .is_ok()
-    );
+    assert_eq!(state.leader_id(), Some(node_id("new-leader")));
 }
 
 #[tokio::test]
@@ -134,11 +121,7 @@ async fn heartbeat_with_a_lower_term_is_rejected() {
             .is_err()
     );
 
-    assert!(
-        Node::Follower(state)
-            .try_follower(Some(node_id("leader")))
-            .is_ok()
-    );
+    assert_eq!(state.leader_id(), Some(node_id("leader")));
 }
 
 #[tokio::test]
