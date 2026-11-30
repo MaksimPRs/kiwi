@@ -29,23 +29,23 @@ pub enum JobKey {
 ///
 /// A job should check `is_current` at the beginning of `execute` and again after
 /// any suspension point that precedes a side effect. This is what makes
-/// replacing a running job safe without holding a lock across an `await`.
+/// replacing a running job safe without holding a lock across an `await`: the
+/// registry gates when a unit may *start*, but once `execute` is running it
+/// cannot interpose between the job's `await` and the side effect that follows.
+///
+/// The check at the beginning of `execute` is not a second copy of the
+/// registry's gate. It is the last observation before the unit's *first* side
+/// effect, which usually happens before any `await` (an outbound request, a
+/// campaign). The gate is evaluated before the job future is polled, so another
+/// thread can fence the installation in between; only the check inside the job
+/// is adjacent to the effect it protects.
 #[derive(Debug, Clone)]
 pub struct JobContext {
-    key: JobKey,
     generation: u64,
     epoch: Arc<AtomicU64>,
 }
 
 impl JobContext {
-    pub fn key(&self) -> JobKey {
-        self.key
-    }
-
-    // pub fn generation(&self) -> u64 {
-    //     self.generation
-    // }
-
     /// `true` while this execution still belongs to the current installation.
     pub fn is_current(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation
@@ -116,14 +116,15 @@ impl Executor {
     }
 }
 
-/// Everything needed to cancel one installation of a job.
+/// A live installation of a job.
 ///
-/// Owned by the registry, never by the job. `epoch` is compared by
-/// [`JobContext::is_current`]; `cancel` wakes the driver out of a sleep.
+/// The [`JobContext`] is the shared identity and is the only part a job sees.
+/// The remaining fields are the driver controls: `resets` re-arms an
+/// `AfterQuiet` deadline, and `cancel`/`handle` stop the task. They are owned by
+/// the registry.
 #[derive(Debug)]
 struct Running {
-    generation: u64,
-    epoch: Arc<AtomicU64>,
+    context: JobContext,
     resets: Option<watch::Sender<u64>>,
     cancel: watch::Sender<()>,
     handle: JoinHandle<()>,
@@ -207,7 +208,7 @@ impl JobRegistry {
         };
 
         let running = self.spawn_driver(job);
-        let generation = running.generation;
+        let generation = running.context.generation;
 
         if let Some(old) = self.running_jobs.insert(job_key, running) {
             self.fence(job_key, old);
@@ -303,7 +304,7 @@ impl JobRegistry {
     }
 
     fn fence(&self, job_key: JobKey, old: Running) {
-        old.epoch.fetch_add(1, Ordering::AcqRel);
+        old.context.epoch.fetch_add(1, Ordering::AcqRel);
         let _ = old.cancel.send(());
         old.handle.abort();
         let mut retired = self
@@ -315,7 +316,7 @@ impl JobRegistry {
     }
 
     async fn stop_running(running: Running) {
-        running.epoch.fetch_add(1, Ordering::AcqRel);
+        running.context.epoch.fetch_add(1, Ordering::AcqRel);
         let _ = running.cancel.send(());
         running.handle.abort();
         let _ = running.handle.await;
@@ -332,18 +333,16 @@ impl JobRegistry {
         let (cancel_tx, cancel_rx) = watch::channel(());
 
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let epoch = Arc::new(AtomicU64::new(generation));
-        let handle = self.executor.spawn(launch(
-            job,
+        let context = JobContext {
             generation,
-            Arc::clone(&epoch),
-            reset_rx,
-            cancel_rx,
-        ));
+            epoch: Arc::new(AtomicU64::new(generation)),
+        };
+        let handle = self
+            .executor
+            .spawn(launch(job, context.clone(), reset_rx, cancel_rx));
 
         Running {
-            generation,
-            epoch,
+            context,
             resets: reset_tx,
             cancel: cancel_tx,
             handle,
@@ -353,18 +352,11 @@ impl JobRegistry {
 
 async fn launch(
     job: Arc<dyn Job>,
-    generation: u64,
-    epoch: Arc<AtomicU64>,
+    context: JobContext,
     resets: Option<watch::Receiver<u64>>,
     mut cancel: watch::Receiver<()>,
 ) {
     use tokio::time;
-
-    let context = JobContext {
-        key: job.key(),
-        generation,
-        epoch,
-    };
 
     match job.trigger() {
         Trigger::Once => {
@@ -378,22 +370,19 @@ async fn launch(
                     _ = cancel.changed() => break,
                     _ = ticker.tick() => {}
                 }
-                if !context.is_current() {
-                    break;
-                }
                 match execute_once(job.as_ref(), &context, &mut cancel).await {
-                    Some(Control::Continue) => {}
-                    Some(Control::Done) | None => break,
+                    Control::Continue => {}
+                    Control::Done => break,
                 }
             }
         }
         Trigger::AfterQuiet(range) => {
-            let old_range: std::ops::RangeInclusive<_> = range.into();
+            let old_api_range: std::ops::RangeInclusive<_> = range.into();
             let mut resets = resets.expect("Receiver is missing for AfterQuiet job");
-            let deadline = time::sleep(rand::random_range(old_range.clone()));
+            let deadline = time::sleep(rand::random_range(old_api_range.clone()));
             tokio::pin!(deadline);
             loop {
-                let old_range = old_range.clone();
+                let range = old_api_range.clone();
                 tokio::select! {
                     biased;
                     _ = cancel.changed() => break,
@@ -401,17 +390,14 @@ async fn launch(
                         if result.is_err() {
                             break;
                         }
-                        deadline.as_mut().reset(time::Instant::now() + rand::random_range(old_range));
+                        deadline.as_mut().reset(time::Instant::now() + rand::random_range(range));
                     }
                     _ = &mut deadline => {
-                        if !context.is_current() {
-                            break;
-                        }
                         match execute_once(job.as_ref(), &context, &mut cancel).await {
-                            Some(Control::Continue) => {
-                                deadline.as_mut().reset(time::Instant::now() + rand::random_range(old_range));
+                            Control::Continue => {
+                                deadline.as_mut().reset(time::Instant::now() + rand::random_range(range));
                             }
-                            Some(Control::Done) | None => break,
+                            Control::Done => break,
                         }
                     }
                 }
@@ -426,14 +412,14 @@ async fn execute_once(
     job: &dyn Job,
     context: &JobContext,
     cancel: &mut watch::Receiver<()>,
-) -> Option<Control> {
+) -> Control {
     if !context.is_current() {
-        return None;
+        return Control::Done;
     }
 
     tokio::select! {
         biased;
-        _ = cancel.changed() => None,
-        control = job.execute(context) => Some(control),
+        _ = cancel.changed() => Control::Done,
+        control = job.execute(context) => control,
     }
 }
