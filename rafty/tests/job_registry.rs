@@ -106,7 +106,7 @@ async fn register_and_start_is_a_single_call() {
 }
 
 #[tokio::test]
-async fn starting_a_running_job_replaces_the_previous_installation() {
+async fn starting_a_running_job_replaces_the_previous_run() {
     let registry = JobRegistry::from_current();
     let (first, first_starts, first_ticks) =
         SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
@@ -128,7 +128,7 @@ async fn starting_a_running_job_replaces_the_previous_installation() {
     assert_eq!(
         first_ticks.load(Ordering::SeqCst),
         first_before,
-        "the replaced installation must not schedule another execution"
+        "the replaced run must not schedule another execution"
     );
     assert!(
         second_ticks.load(Ordering::SeqCst) > 0,
@@ -153,7 +153,7 @@ async fn start_if_idle_does_not_abort_an_in_flight_job() {
     assert_eq!(
         starts.load(Ordering::SeqCst),
         1,
-        "an idempotent start must not replace a running installation"
+        "an idempotent start must not replace the active run"
     );
 
     registry.stop(JobKey::LogReplication).await;

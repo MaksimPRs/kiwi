@@ -73,6 +73,7 @@ async fn start_follower_runs_the_countdown() {
 
     assert!(jobs.is_running(JobKey::ElectionCountdown));
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+    assert!(!jobs.is_running(JobKey::LogReplication));
 
     jobs.shutdown().await;
 }
@@ -218,6 +219,59 @@ async fn repeated_heartbeat_does_not_rewrite_the_node() {
     jobs.shutdown().await;
 }
 
+/// A heartbeat validated before a competing transition must be applied to the
+/// state that transition committed, not to the snapshot it was validated
+/// against.
+///
+/// `step_down` holds the transition lock, so an inbound heartbeat can pass its
+/// lock-free validation and then wait behind the transition. It must re-read the
+/// node after acquiring the lock; otherwise it stores its stale snapshot and
+/// silently undoes the step-down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_heartbeat_does_not_undo_step_down() {
+    for _ in 0..40 {
+        let peer = Arc::new(Counters::default());
+        let (supervisor, jobs, handle) = supervisor(&peer, Behavior::approve());
+        supervisor.start().await.unwrap();
+
+        // Record leader-a. The next heartbeat then only needs a catch-up round,
+        // which takes the transition lock.
+        supervisor
+            .process_heartbeat(heartbeat("leader-a", 0))
+            .await
+            .unwrap();
+
+        let in_flight = ClusterMessage::new(
+            node_id("leader-a"),
+            0,
+            HeartbeatRequest {
+                timestamp: Utc::now(),
+                last_change: Utc::now(),
+            },
+        );
+
+        let step_down = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move { supervisor.step_down(node_id("leader-b")).await })
+        };
+        let inbound = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move { supervisor.process_heartbeat(in_flight).await })
+        };
+
+        step_down.await.unwrap().unwrap();
+        inbound.await.unwrap().unwrap();
+
+        assert_eq!(
+            expect_follower(&handle.load()).leader_id(),
+            Some(node_id("leader-b")),
+            "an in-flight heartbeat overwrote the leader chosen by step_down"
+        );
+
+        jobs.shutdown().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn heartbeat_steps_down_a_leader_with_a_newer_term() {
     let peer = Arc::new(Counters::default());
@@ -283,6 +337,12 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
     supervisor.campaign().await.unwrap();
     settle().await;
     assert!(is_leader(&handle.load()));
+    let term = match &*supervisor.load() {
+        Node::Follower(state) => state.term(),
+        Node::Candidate(state) => state.term(),
+        Node::Leader(state) => state.term(),
+    };
+    assert_eq!(term, 1);
 
     let error = supervisor
         .process_heartbeat(heartbeat("leader-a", 0))

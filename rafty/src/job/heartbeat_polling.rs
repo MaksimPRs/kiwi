@@ -30,7 +30,7 @@ impl Job for HeartbeatPollingJob {
         match supervisor.send_heartbeat().await {
             // A failed heartbeat must not stop the polling loop; the next tick retries.
             Ok(true) | Err(_) => Control::Continue,
-            // The node has already stepped down; this installation is obsolete.
+            // The node has already stepped down; this run is obsolete.
             Ok(false) => Control::Done,
         }
     }

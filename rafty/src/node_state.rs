@@ -232,6 +232,7 @@ impl State<Follower> {
         self._vote(candidate_id, proposed_term)
     }
 
+    // FIXME get rid of this func. Config instance should be used for replication size, not constant
     pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         self.process_heartbeat_with_chunk_size(request, Self::LOG_REPLICATION_CHUNK_SIZE)
     }

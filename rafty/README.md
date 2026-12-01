@@ -51,7 +51,7 @@ flowchart LR
     end
 
     Caller -->|"match on Node role"| Handle
-    Caller -->|"start / campaign / step_down / heartbeat"| Supervisor
+    Caller -->|"start / campaign / step_down / process_heartbeat"| Supervisor
     Supervisor -->|"commit state, stop/start jobs"| Handle
     Supervisor --> Jobs
     Handle --> State
@@ -111,6 +111,12 @@ stateDiagram-v2
         raw State API still requires an
         explicit transition.
     end note
+    note right of Follower
+        A steady-state heartbeat (same term,
+        same leader, no catch-up) only re-arms
+        the countdown: NodeSupervisor serves it
+        without the transition lock.
+    end note
 ```
 
 A node is always constructed as a `Follower`; the other states are reached through
@@ -123,10 +129,14 @@ starts the jobs of the new one. Stale states (clones taken before the commit) ca
 but they cannot rewrite the job set.
 
 Role changes and writes to the shared node are serialized by the supervisor's transition mutex.
-A heartbeat that only repeats the follower's current term and leader changes neither, so
-`process_heartbeat` serves it without the lock and only re-arms the countdown. The lock is taken when
-the heartbeat carries a new term or leader, has to start a catch-up round, or forces a candidate or
-leader to step down.
+Inbound heartbeats are not all equal: `process_heartbeat` validates the term once without the lock
+(a heartbeat older than the local term is rejected for every role), then picks a path. A steady-state
+follower heartbeat — same term, sender already recorded as leader, no catch-up to start — does not
+change the shared node at all; it is served lock-free by re-arming the countdown. Before doing so it
+checks that the node it validated is still the installed one (`Arc::ptr_eq`) and falls back to the
+locked path if a transition committed in between. The lock is taken when the heartbeat carries a new
+term or leader, has to start a catch-up round, or forces a candidate or leader to step down; the
+locked path re-loads the node, because the term may have advanced since validation.
 
 ### Terms and elections
 
@@ -169,7 +179,7 @@ sequenceDiagram
         Timer-->>Timer: Control::Done
     else rejected or timed out
         Supervisor->>Handle: commit Follower
-        Timer-->>Timer: Control::Continue (same installation)
+        Timer-->>Timer: Control::Continue (same run)
     end
 ```
 
@@ -180,34 +190,52 @@ replaces the shared node itself.
 
 ### Heartbeats and catch-up replication
 
-A leader periodically broadcasts a `HeartbeatRequest` containing its last changed timestamp. A
-follower merges the term upwards, records the sender as leader when appropriate, and compares the
-leader's cursor with its own log. If the follower is behind, it registers a one-shot
-`LogReplicationJob` that pulls commands from the leader in chunks until the cursor stops moving.
+A leader periodically broadcasts a `HeartbeatRequest` containing its last changed timestamp. On the
+receiving node, `NodeSupervisor::process_heartbeat` decides whether anything besides the election
+deadline has to change: a steady-state follower heartbeat re-arms the countdown without the
+transition lock, while a heartbeat with a new term or leader, or one that finds the follower behind,
+takes the lock, merges the term upwards, records the sender as leader, and compares the leader's
+cursor with its own log. If the follower is behind, it registers a one-shot `LogReplicationJob` that
+pulls commands from the leader in chunks until the cursor stops moving.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant HB as HeartbeatPollingJob
-    participant Leader as Leader state
+    participant Supervisor as NodeSupervisor
     participant Cluster as ClusterClient
+    participant Peer as Remote peer
+    participant Handle as Node handle
     participant Follower as Follower state
     participant Jobs as JobRegistry
     participant Rep as LogReplicationJob
     participant Log as CommandLog
 
     HB->>Supervisor: send_heartbeat()
-    Supervisor->>Leader: match the Leader variant
-    Leader->>Cluster: HeartbeatRequest(last_change)
-    Cluster->>Follower: heartbeat every peer
-    Follower->>Follower: fetch_max(term), record leader
-    alt follower is behind
-        Follower->>Jobs: register_and_start(LogReplicationJob)
-        Rep->>Cluster: ask_for_log(cursor, chunk_size)
-        Cluster-->>Rep: commands + next cursor
-        Rep->>Log: push_all(commands)
+    Supervisor->>Cluster: heartbeat(last_change)
+    Cluster->>Peer: HeartbeatRequest to every peer
+
+    Note over Peer,Supervisor: on the receiving node
+    Peer->>Supervisor: process_heartbeat(request)
+    Supervisor->>Supervisor: validate term · no lock (stale → Err, nothing changes)
+    alt steady-state follower: same term and leader, no catch-up to start
+        Supervisor->>Jobs: re-arm ElectionCountdown · no lock, no node write
+    else transition required
+        Supervisor->>Supervisor: lock transition, re-load the node
+        opt candidate or leader on an equal or newer term
+            Supervisor->>Supervisor: step down to follower
+            Supervisor->>Jobs: stop leader jobs
+        end
+        Supervisor->>Follower: clone, fetch_max(term), record leader
+        Supervisor->>Handle: store updated follower
+        opt local log is behind
+            Follower->>Jobs: register_and_start(LogReplicationJob)
+            Rep->>Cluster: ask_for_log(cursor, chunk_size)
+            Cluster-->>Rep: commands + next cursor
+            Rep->>Log: push_all(commands)
+        end
+        Supervisor->>Jobs: re-arm ElectionCountdown
     end
-    Supervisor->>Jobs: reset(ElectionCountdown)
 ```
 
 Heartbeats are sent to **all** configured peers and awaits response from them; ordinary writes,
@@ -289,9 +317,9 @@ aborts it, and waits for it, and the registry remains the owner of timers and ca
 
 Each `JobRegistry::start` creates a new `JobContext` generation. Starting a job that is already
 running does not warn and return: the previous context is fenced, its driver is cancelled, and the
-new installation replaces it. A job should check `context.is_current()` at the start of `execute`
-and again after any suspension point that precedes a side effect, so a stale installation cannot
-act after the replacement.
+new run replaces it. A job should check `context.is_current()` at the start of `execute` and again
+after any suspension point that precedes a side effect, so a stale run cannot act after the
+replacement.
 
 `stop` stays async. It must not be called from inside the job being stopped, because it awaits that
 job's own `JoinHandle`. The election countdown is the one job that triggers a transition; the
@@ -447,8 +475,8 @@ supervisor.start().await?;
 ```
 
 `start` inspects the current role. A follower gets an `ElectionCountdownJob`; a leader gets a
-`HeartbeatPollingJob`. Calling it again replaces the previous installation. The countdown's range
-and the heartbeat period come from `NodeConfig`.
+`HeartbeatPollingJob`. Calling it again replaces the previous run. The countdown's range and
+the heartbeat period come from `NodeConfig`.
 
 ### 5. Run an election and switch to leader jobs
 
@@ -513,9 +541,12 @@ Route inbound heartbeats through the supervisor:
 supervisor.process_heartbeat(heartbeat).await?;
 ```
 
-For a follower this records the leader, starts log replication when the local log is behind, and
-resets the election countdown. For a candidate or leader it rejects a stale term, otherwise steps
-the node down to a follower that follows the sender, then resets the countdown.
+A heartbeat older than the local term is rejected for every role before any state is touched. For a
+steady-state follower — same term, sender already recorded as leader, no catch-up to start — the call only
+re-arms the election countdown: no transition lock and no write to the shared node. Otherwise, under
+the transition lock, a follower records the leader and starts log replication when its log is behind,
+while a candidate or leader steps down to a follower that follows the sender; the countdown is
+re-armed in both cases.
 
 The raw `State<Follower>::process_heartbeat` remains available for tests and for code that owns
 the state directly. It does not reset the countdown and does not stop role jobs, so a production
@@ -563,10 +594,10 @@ jobs.register_and_start(Arc::new(MyJob));
 
 | Method | Effect |
 | --- | --- |
-| `start()` | Installs the jobs of the current role. Replaces existing installations. |
+| `start()` | Installs the jobs of the current role. Replaces existing runs. |
 | `campaign()` | Follower -> candidate -> election -> leader or follower. |
 | `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown. |
-| `process_heartbeat(request)` | Resets the countdown, starts replication if needed, or steps down on an equal/newer term. A repeated follower heartbeat is served without the transition lock. |
+| `process_heartbeat(request)` | Resets the countdown, starts replication if needed, or steps down on an equal/newer term. A steady-state follower heartbeat (same term and leader, no catch-up) is served without the transition lock; a stale term is rejected before any path is chosen. |
 | `send_heartbeat()` | Sends one heartbeat if the node is still leader; `Ok(false)` means it stepped down. |
 | `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for matching the current role. |
 
@@ -601,8 +632,8 @@ a snapshot used for matching should be refreshed after any call that may transit
 | `Every(period)` | Execute immediately, then every period. |
 | `AfterQuiet(range)` | Execute after a random quiet period; `reset` redraws it. |
 
-The registry allows at most one live installation per `JobKey`. Starting one that is already
-running replaces it: the old `JobContext` is fenced, the old driver is cancelled, and the new
+The registry allows at most one live run per `JobKey`. Starting one that is already running
+replaces it: the old `JobContext` is fenced, the old driver is cancelled, and the new
 generation takes over. A finished job can be started again. `stop` is idempotent and async; it
 waits for the task to be dropped.
 

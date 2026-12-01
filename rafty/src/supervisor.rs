@@ -20,8 +20,8 @@ use crate::job::heartbeat_polling::HeartbeatPollingJob;
 use crate::job::registry::{JobKey, JobRegistry};
 use crate::node_state::states::{Candidate, Leader, StateOption};
 use crate::node_state::{Node, NodeId, State, states::Follower};
-use crate::transport::model::ClusterMessage;
 use crate::transport::model::common::HeartbeatRequest;
+use crate::transport::model::{ClusterMessage, Metadata, NodeAware};
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use std::ops::Mul;
@@ -96,7 +96,7 @@ impl NodeSupervisor {
     /// Starts the jobs that belong to the current role.
     ///
     /// For a follower this is the election countdown; for a leader it is the
-    /// heartbeat job. Starting twice replaces the previous installation.
+    /// heartbeat job. Starting twice replaces the previous run.
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         let _guard = self.transition.lock().await;
         let current = self.load();
@@ -167,46 +167,27 @@ impl NodeSupervisor {
     /// A follower resets its countdown. A candidate or leader steps down when the
     /// heartbeat carries an equal or newer term, then resets the countdown.
     ///
-    /// The request is validated once, without a lock: a stale term is rejected
-    /// for every role. Only after that does the supervisor choose between the
-    /// lock-free path for a steady-state follower heartbeat and the locked path
-    /// that writes the node or rewires jobs.
+    /// The request is pre-validated without a lock: a stale term is rejected
+    /// for every role. A steady-state follower heartbeat that still belongs to
+    /// the installed node then only re-arms the countdown. Everything else
+    /// takes the transition lock and updates the state.
     pub async fn process_heartbeat(
         self: &Arc<Self>,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<()> {
         let node = self.load();
-        Self::reject_stale(&node, &request)?;
-        if self.try_heartbeat_without_lock(node, &request) {
-            return Ok(());
-        }
-        self.process_heartbeat_locked(request).await
-    }
+        Self::reject_stale(&node, &request.metadata)?;
 
-    /// Serves a heartbeat that leaves the shared node unchanged.
-    ///
-    /// That is the case when the follower already records the sender at the
-    /// current term and has no catch-up round to start. Such a heartbeat only
-    /// needs to re-arm the election countdown, so it does not take the
-    /// transition lock. Returns `false` when the locked path must apply it.
-    fn try_heartbeat_without_lock(
-        self: &Arc<Self>,
-        node: Arc<Node>,
-        request: &ClusterMessage<HeartbeatRequest>,
-    ) -> bool {
-        let Node::Follower(follower) = &*node else {
-            return false;
-        };
-        if follower.transition_required(request) {
-            return false;
+        if let Node::Follower(follower) = &*node {
+            // Steady-state heartbeat: no term, leader or log change, and the
+            // validated snapshot is still the installed one.
+            if !follower.transition_required(&request) && Arc::ptr_eq(&node, &self.load()) {
+                self.reset_or_start_countdown();
+                return Ok(());
+            }
         }
-        // A transition may commit between the validation and the reset; if it
-        // did, fall back to the locked path.
-        if !Arc::ptr_eq(&node, &self.load()) {
-            return false;
-        }
-        self.reset_or_start_countdown();
-        true
+
+        self.process_heartbeat_locked(request).await
     }
 
     async fn process_heartbeat_locked(
@@ -214,9 +195,10 @@ impl NodeSupervisor {
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<()> {
         let _guard = self.transition.lock().await;
-        let current = self.load();
+        let node = self.load();
+        Self::reject_stale(&node, &request.metadata)?;
 
-        match &*current {
+        match &*node {
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
                 follower.process_heartbeat_with_chunk_size(
@@ -238,16 +220,20 @@ impl NodeSupervisor {
         Ok(())
     }
 
+    /// Steps a candidate or leader down to a follower that follows the sender.
+    ///
+    /// The caller must hold the transition lock: `state` is the state loaded
+    /// under that lock.
     async fn transit_to_follower<T: StateOption>(
         self: &Arc<Self>,
         request: ClusterMessage<HeartbeatRequest>,
-        leader: &State<T>,
+        state: &State<T>,
         into: fn(State<T>, NodeId) -> State<Follower>,
     ) -> Result<()> {
-        Self::reject_stale_heartbeat(leader.term(), request.metadata.term)?;
-        leader.observe_term(request.metadata.term);
+        Self::reject_stale_heartbeat(state.term(), request.metadata.term)?;
+        state.observe_term(request.metadata.term);
         self.accept_heartbeat_after_step_down(
-            into(leader.clone(), request.metadata.node_id.clone()),
+            into(state.clone(), request.node_id().clone()),
             request,
         )
         .await
@@ -335,13 +321,13 @@ impl NodeSupervisor {
     /// The term is shared by every role state and only grows, so this check
     /// needs no transition lock. The locked path repeats it because an election
     /// can advance the term between this read and the commit.
-    fn reject_stale(node: &Node, request: &ClusterMessage<HeartbeatRequest>) -> Result<()> {
+    fn reject_stale(node: &Node, request_metadata: &Metadata) -> Result<()> {
         let local_term = match node {
             Node::Follower(state) => state.term(),
             Node::Candidate(state) => state.term(),
             Node::Leader(state) => state.term(),
         };
-        Self::reject_stale_heartbeat(local_term, request.metadata.term)
+        Self::reject_stale_heartbeat(local_term, request_metadata.term)
     }
 
     fn reject_stale_heartbeat(local_term: u64, request_term: u64) -> Result<()> {

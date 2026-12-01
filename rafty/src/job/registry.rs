@@ -21,24 +21,16 @@ pub enum JobKey {
     LogReplication,
 }
 
-/// Identifies one *installation* of a job.
+/// Fencing token for one run of a job.
 ///
-/// Every call to [`JobRegistry::start`] creates a fresh context. When the job is
-/// replaced or stopped, the context becomes stale: [`JobContext::is_current`]
-/// returns `false`, and the driver will not schedule another execution.
+/// [`JobRegistry::start`] creates a fresh context per run. Once the run is
+/// fenced (replaced or stopped), [`JobContext::is_current`] returns `false` and
+/// the driver schedules no further units.
 ///
-/// A job should check `is_current` at the beginning of `execute` and again after
-/// any suspension point that precedes a side effect. This is what makes
-/// replacing a running job safe without holding a lock across an `await`: the
-/// registry gates when a unit may *start*, but once `execute` is running it
-/// cannot interpose between the job's `await` and the side effect that follows.
-///
-/// The check at the beginning of `execute` is not a second copy of the
-/// registry's gate. It is the last observation before the unit's *first* side
-/// effect, which usually happens before any `await` (an outbound request, a
-/// campaign). The gate is evaluated before the job future is polled, so another
-/// thread can fence the installation in between; only the check inside the job
-/// is adjacent to the effect it protects.
+/// A job checks `is_current` at the start of `execute` and again after any
+/// `await` that precedes a side effect: the registry can only gate before the
+/// job future is polled, so the job's own checks are the ones adjacent to the
+/// effects they protect.
 #[derive(Debug, Clone)]
 pub struct JobContext {
     generation: u64,
@@ -46,7 +38,7 @@ pub struct JobContext {
 }
 
 impl JobContext {
-    /// `true` while this execution still belongs to the current installation.
+    /// `true` while this run is still the live one.
     pub fn is_current(&self) -> bool {
         self.epoch.load(Ordering::Acquire) == self.generation
     }
@@ -85,8 +77,8 @@ pub enum Trigger {
 pub trait Job: Debug + Send + Sync + 'static {
     /// Runs one unit of work. The registry decides when this is called.
     ///
-    /// `context` identifies this installation. Check [`JobContext::is_current`]
-    /// before doing work that must not happen after the job was replaced.
+    /// `context` identifies this run. Check [`JobContext::is_current`] before
+    /// work that must not happen once the run was fenced.
     async fn execute(&self, context: &JobContext) -> Control;
 
     fn key(&self) -> JobKey;
@@ -116,12 +108,11 @@ impl Executor {
     }
 }
 
-/// A live installation of a job.
+/// The registry's record of one running job.
 ///
-/// The [`JobContext`] is the shared identity and is the only part a job sees.
-/// The remaining fields are the driver controls: `resets` re-arms an
-/// `AfterQuiet` deadline, and `cancel`/`handle` stop the task. They are owned by
-/// the registry.
+/// `context` is the token handed to the job; the other fields are the driver
+/// controls the registry keeps to itself: `resets` re-arms an `AfterQuiet`
+/// deadline, `cancel` and `handle` stop the task.
 #[derive(Debug)]
 struct Running {
     context: JobContext,
@@ -134,7 +125,7 @@ struct Running {
 pub struct JobRegistry {
     registered_jobs: DashMap<JobKey, Arc<dyn Job>>,
     running_jobs: DashMap<JobKey, Running>,
-    /// Handles replaced by a newer installation, kept only so [`JobRegistry::stop`]
+    /// Handles of runs fenced by `start`, kept only so [`JobRegistry::stop`]
     /// and [`JobRegistry::shutdown`] can wait for them.
     retired_jobs: Mutex<Vec<(JobKey, JoinHandle<()>)>>,
     next_generation: AtomicU64,
@@ -187,15 +178,15 @@ impl JobRegistry {
         self.start(job_key);
     }
 
-    /// Starts a registered job, replacing any installation that is already running.
+    /// Starts a registered job, replacing any run that is already active.
     ///
-    /// The previous installation is fenced immediately: its context becomes stale
-    /// and its driver is cancelled. It is aborted so that it cannot execute another
-    /// unit after this call returns, but the new driver does not wait for it. Use
+    /// The previous run is fenced immediately: its context goes stale and its
+    /// driver is cancelled. It is aborted so that it cannot execute another unit
+    /// after this call returns, but the new driver does not wait for it. Use
     /// [`JobRegistry::stop`] when the caller must observe completion.
     ///
-    /// Returns the generation of the new installation, or `None` if no job is
-    /// registered under `job_key`.
+    /// Returns the generation of the new run, or `None` if no job is registered
+    /// under `job_key`.
     pub fn start(&self, job_key: JobKey) -> Option<u64> {
         let registration = self
             .registered_jobs
@@ -218,7 +209,7 @@ impl JobRegistry {
         Some(generation)
     }
 
-    /// Starts a registered job only when no installation is currently running.
+    /// Starts a registered job only when no run is currently active.
     ///
     /// This is the right primitive for idempotent work such as log replication:
     /// an incoming heartbeat must not abort a catch-up round that is already in
@@ -269,8 +260,8 @@ impl JobRegistry {
         }
     }
 
-    /// Stops every registered or running job, including installations that were
-    /// already replaced but not yet awaited.
+    /// Stops every registered or running job, including runs that were already
+    /// fenced but not yet awaited.
     pub async fn shutdown(&self) {
         let keys: HashSet<_> = self
             .registered_jobs
@@ -406,8 +397,8 @@ async fn launch(
     }
 }
 
-/// Runs one unit of work unless the installation became stale or was cancelled
-/// before or during the call.
+/// Runs one unit of work unless the run became stale or was cancelled before or
+/// during the call.
 async fn execute_once(
     job: &dyn Job,
     context: &JobContext,
