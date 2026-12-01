@@ -440,6 +440,10 @@ let jobs = Arc::new(JobRegistry::from_current());
 let log = Arc::new(KvLog::default());         // your CommandLog from step 1
 let storage = Arc::new(KvStorage::default()); // your Storage from step 1
 
+// The node state and the supervisor share one config allocation: the state
+// reads `replication_chunk_size`, the supervisor reads the timing fields.
+let config = Arc::new(NodeConfig::default());
+
 // All nodes start as followers. The type argument is required because the
 // state parameter cannot be inferred from the constructor arguments.
 let follower = State::<Follower>::new(
@@ -448,16 +452,13 @@ let follower = State::<Follower>::new(
     log,
     storage.clone(),
     Arc::clone(&jobs),
+    Arc::clone(&config),
 );
 
 // The caller owns the shared handle and injects it. The supervisor does not
 // expose its dependencies back to the caller.
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
-let supervisor = NodeSupervisor::new(
-    Arc::clone(&node),
-    Arc::clone(&jobs),
-    NodeConfig::default(),
-);
+let supervisor = NodeSupervisor::new(Arc::clone(&node), Arc::clone(&jobs), config);
 ```
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
@@ -549,8 +550,9 @@ while a candidate or leader steps down to a follower that follows the sender; th
 re-armed in both cases.
 
 The raw `State<Follower>::process_heartbeat` remains available for tests and for code that owns
-the state directly. It does not reset the countdown and does not stop role jobs, so a production
-loop should use the supervisor.
+the state directly. It takes the replication chunk size from the `NodeConfig` injected into the
+state, does not reset the countdown and does not stop role jobs, so a production loop should use
+the supervisor.
 
 `Node` has no interior mutability. If you must mutate a raw state, clone it from the handle, mutate
 the clone, and commit it with `ArcSwap::compare_and_swap`; then update the job set yourself. The

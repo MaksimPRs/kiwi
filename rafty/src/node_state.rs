@@ -4,6 +4,7 @@ use crate::log::CommandLog;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::ClusterClient;
 use crate::storage::Storage;
+use crate::supervisor::NodeConfig;
 use crate::transport::model::command::{Command, CommandType};
 use crate::transport::model::common::{CommitRequest, HeartbeatRequest};
 use crate::transport::model::log::Cursor;
@@ -81,6 +82,7 @@ pub struct State<S: StateOption> {
     log: Arc<dyn CommandLog>,
     storage: Arc<dyn Storage>,
     job_registry: Arc<JobRegistry>,
+    config: Arc<NodeConfig>,
     term: Arc<AtomicU64>,
     state: S,
 }
@@ -93,6 +95,7 @@ impl<S: StateOption> State<S> {
         log: Arc<dyn CommandLog>,
         storage: Arc<dyn Storage>,
         job_registry: Arc<JobRegistry>,
+        config: Arc<NodeConfig>,
     ) -> State<Follower> {
         State {
             node_id,
@@ -100,6 +103,7 @@ impl<S: StateOption> State<S> {
             log,
             storage,
             job_registry,
+            config,
             term: Arc::default(),
             state: Follower::default(),
         }
@@ -125,6 +129,7 @@ impl<S: StateOption> State<S> {
             log: self.log,
             storage: self.storage,
             job_registry: self.job_registry,
+            config: self.config,
             term: self.term,
             state,
         }
@@ -201,8 +206,6 @@ impl<S: StateOption> State<S> {
 }
 
 impl State<Follower> {
-    pub(crate) const LOG_REPLICATION_CHUNK_SIZE: usize = 1024;
-
     pub fn into_candidate(self) -> State<Candidate> {
         self._into(Candidate)
     }
@@ -232,11 +235,6 @@ impl State<Follower> {
         self._vote(candidate_id, proposed_term)
     }
 
-    // FIXME get rid of this func. Config instance should be used for replication size, not constant
-    pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
-        self.process_heartbeat_with_chunk_size(request, Self::LOG_REPLICATION_CHUNK_SIZE)
-    }
-
     /// `true` when the heartbeat changes something the shared node or the job
     /// set depends on: a new term, a different leader, or a pending catch-up.
     pub(crate) fn transition_required(&self, request: &ClusterMessage<HeartbeatRequest>) -> bool {
@@ -251,11 +249,9 @@ impl State<Follower> {
         self.log.get_last_change().unwrap_or_default()
     }
 
-    pub(crate) fn process_heartbeat_with_chunk_size(
-        &mut self,
-        request: ClusterMessage<HeartbeatRequest>,
-        chunk_size: usize,
-    ) -> Result<()> {
+    /// Records the leader and schedules a catch-up round when the local log
+    /// trails the one the heartbeat describes.
+    pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         let previous_term = self
             .term
             .fetch_max(request.metadata.term, Ordering::Relaxed);
@@ -286,7 +282,7 @@ impl State<Follower> {
                 term,
                 self.node_id.clone(),
                 leader_id,
-                chunk_size,
+                self.config.replication_chunk_size,
             );
             self.job_registry.register_and_start(Arc::new(replication));
         }

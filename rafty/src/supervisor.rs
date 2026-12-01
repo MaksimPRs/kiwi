@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// Tuning knobs for the jobs owned by [`NodeSupervisor`].
+/// Tuning knobs shared by the node state and the jobs owned by [`NodeSupervisor`].
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     /// Random range used by the election countdown.
@@ -47,7 +47,7 @@ impl Default for NodeConfig {
         Self {
             election_timeout: (heartbeat_period.mul(3)..=heartbeat_period.mul(6)).into(),
             heartbeat_period,
-            replication_chunk_size: State::<Follower>::LOG_REPLICATION_CHUNK_SIZE,
+            replication_chunk_size: 1024,
         }
     }
 }
@@ -64,7 +64,7 @@ pub(crate) enum ElectionOutcome {
 pub struct NodeSupervisor {
     node: Arc<ArcSwap<Node>>,
     job_registry: Arc<JobRegistry>,
-    config: NodeConfig,
+    config: Arc<NodeConfig>,
     /// Serializes every writer of `node`. Holding this across the election
     /// network round-trip is intentional: a heartbeat-driven step-down must not
     /// interleave with an election that is about to install a leader.
@@ -74,17 +74,15 @@ pub struct NodeSupervisor {
 impl NodeSupervisor {
     /// Wraps a shared node handle and the job registry that must back it.
     ///
-    /// Both dependencies are supplied by the caller and are not exposed again:
-    /// keep the `Arc`s you injected when you need to read the node or inspect
-    /// jobs. The caller must call [`NodeSupervisor::start`] to install the
-    /// jobs of the initial role.
-    pub fn new(node: Arc<ArcSwap<Node>>, jobs: Arc<JobRegistry>, config: NodeConfig) -> Arc<Self> {
-        Arc::new(Self {
+    /// The caller must call [`NodeSupervisor::start`]
+    /// to install the jobs of the initial role.
+    pub fn new(node: Arc<ArcSwap<Node>>, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> Self {
+        Self {
             node,
             job_registry: jobs,
             config,
             transition: Mutex::new(()),
-        })
+        }
     }
 
     /// Reads the current node. The returned `Arc` is independent of the
@@ -201,10 +199,7 @@ impl NodeSupervisor {
         match &*node {
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
-                follower.process_heartbeat_with_chunk_size(
-                    request,
-                    self.config.replication_chunk_size,
-                )?;
+                follower.process_heartbeat(request)?;
                 self.node.store(Arc::new(Node::Follower(follower)));
                 self.reset_or_start_countdown();
             }
@@ -310,7 +305,7 @@ impl NodeSupervisor {
         )
         .await;
 
-        follower.process_heartbeat_with_chunk_size(request, self.config.replication_chunk_size)?;
+        follower.process_heartbeat(request)?;
         self.node.store(Arc::new(Node::Follower(follower)));
         self.start_countdown();
         Ok(())

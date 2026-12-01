@@ -7,31 +7,11 @@ mod support;
 
 use rafty::job::registry::{JobKey, JobRegistry};
 use rafty::node_state::{Node, State, states::Follower};
-use rafty::supervisor::NodeConfig;
 use support::*;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-const PERIOD: Duration = Duration::from_millis(150);
-const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
-
-fn config(period: Duration, heartbeat_period: Duration) -> NodeConfig {
-    NodeConfig {
-        election_timeout: (period..=period).into(),
-        heartbeat_period,
-        replication_chunk_size: 1024,
-    }
-}
-
-fn range_config(min: Duration, max: Duration, heartbeat_period: Duration) -> NodeConfig {
-    NodeConfig {
-        election_timeout: (min..=max).into(),
-        heartbeat_period,
-        replication_chunk_size: 1024,
-    }
-}
 
 fn follower_with_peer(
     peer: &Arc<Counters>,

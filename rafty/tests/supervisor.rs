@@ -6,25 +6,14 @@ mod support;
 use chrono::Utc;
 use rafty::job::registry::{JobKey, JobRegistry};
 use rafty::node_state::{Node, State, states::Follower};
-use rafty::supervisor::NodeConfig;
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use support::*;
 
+use crate::test_registry;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-const PERIOD: Duration = Duration::from_millis(150);
-const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
-
-fn config() -> NodeConfig {
-    NodeConfig {
-        election_timeout: (PERIOD..=PERIOD).into(),
-        heartbeat_period: HEARTBEAT_PERIOD,
-        replication_chunk_size: 1024,
-    }
-}
 
 fn follower_with_peer(
     peer: &Arc<Counters>,
@@ -43,13 +32,17 @@ fn follower_with_peer(
 
 fn supervisor(peer: &Arc<Counters>, behavior: Behavior) -> NodeHarness {
     let (state, jobs) = follower_with_peer(peer, behavior);
-    harness(Node::Follower(state), jobs, config())
+    harness(
+        Node::Follower(state),
+        jobs,
+        config(PERIOD, HEARTBEAT_PERIOD),
+    )
 }
 
 fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
     let (state, jobs) = follower_with_peer(peer, Behavior::approve());
     let leader = state.into_candidate().into_leader();
-    harness(Node::Leader(leader), jobs, config())
+    harness(Node::Leader(leader), jobs, config(PERIOD, HEARTBEAT_PERIOD))
 }
 
 fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
@@ -374,7 +367,11 @@ async fn stepping_down_stops_log_replication() {
         cluster_client("node1", &[("leader", peer, Behavior::hanging())]),
         Arc::clone(&jobs),
     );
-    let (supervisor, jobs, _handle) = harness(Node::Follower(follower), jobs, config());
+    let (supervisor, jobs, _handle) = harness(
+        Node::Follower(follower),
+        jobs,
+        config(PERIOD, HEARTBEAT_PERIOD),
+    );
     supervisor.start().await.unwrap();
     settle().await;
 

@@ -4,6 +4,7 @@ mod support;
 
 use chrono::{DateTime, Utc};
 use rafty::job::registry::JobKey;
+use rafty::supervisor::NodeConfig;
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use support::*;
@@ -240,4 +241,34 @@ async fn replication_request_is_addressed_to_the_leader_node() {
     settle().await;
 
     assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn replication_chunk_size_is_taken_from_the_config() {
+    let now = Utc::now();
+    let leader = ScriptedFollower::new("leader");
+    let config = Arc::new(NodeConfig {
+        replication_chunk_size: 7,
+        ..NodeConfig::default()
+    });
+    let mut state = follower_state_with_config(
+        "node1",
+        FakeLog::with_last_change(now),
+        Arc::new(FakeStorage::default()),
+        scripted_client("leader", leader.clone()),
+        test_registry(),
+        config,
+    );
+
+    state
+        .process_heartbeat(heartbeat("leader", 1, now + Duration::from_millis(5)))
+        .unwrap();
+    settle().await;
+
+    let requests = leader.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].chunk_size, 7,
+        "the replication job must ask for the configured chunk size"
+    );
 }

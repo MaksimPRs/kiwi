@@ -30,6 +30,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub const PERIOD: Duration = Duration::from_millis(150);
+pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
+
+pub fn config(period: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
+    range_config(period, period, heartbeat_period)
+}
+
+pub fn range_config(min: Duration, max: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
+    Arc::new(NodeConfig {
+        election_timeout: (min..=max).into(),
+        heartbeat_period,
+        replication_chunk_size: 1024,
+    })
+}
+
 pub fn node_id(value: &str) -> NodeId {
     NodeId::new(value)
 }
@@ -437,9 +452,13 @@ pub fn test_registry() -> Arc<JobRegistry> {
 pub type NodeHarness = (Arc<NodeSupervisor>, Arc<JobRegistry>, Arc<ArcSwap<Node>>);
 
 /// Injects the shared node handle and job registry into a new supervisor.
-pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: NodeConfig) -> NodeHarness {
+pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> NodeHarness {
     let handle = Arc::new(ArcSwap::from_pointee(node));
-    let supervisor = NodeSupervisor::new(Arc::clone(&handle), Arc::clone(&jobs), config);
+    let supervisor = Arc::new(NodeSupervisor::new(
+        Arc::clone(&handle),
+        Arc::clone(&jobs),
+        config,
+    ));
     (supervisor, jobs, handle)
 }
 
@@ -468,7 +487,25 @@ pub fn follower_state(
     client: Arc<ClusterClient>,
     registry: Arc<JobRegistry>,
 ) -> State<Follower> {
-    State::<Follower>::new(node_id(id), client, log, storage, registry)
+    follower_state_with_config(
+        id,
+        log,
+        storage,
+        client,
+        registry,
+        Arc::new(NodeConfig::default()),
+    )
+}
+
+pub fn follower_state_with_config(
+    id: &str,
+    log: Arc<dyn CommandLog>,
+    storage: Arc<dyn Storage>,
+    client: Arc<ClusterClient>,
+    registry: Arc<JobRegistry>,
+    config: Arc<NodeConfig>,
+) -> State<Follower> {
+    State::<Follower>::new(node_id(id), client, log, storage, registry, config)
 }
 
 // ---------------------------------------------------------------------------
