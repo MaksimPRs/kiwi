@@ -117,8 +117,7 @@ impl<S: StateOption> State<S> {
         self.term.load(Ordering::Relaxed)
     }
 
-    /// Merges an observed term without changing the role.
-    pub(crate) fn observe_term(&self, term: u64) {
+    pub(crate) fn merge_term(&self, term: u64) {
         self.term.fetch_max(term, Ordering::Relaxed);
     }
 
@@ -210,7 +209,6 @@ impl State<Follower> {
         self._into(Candidate)
     }
 
-    /// The leader this follower currently follows, if one is known.
     pub fn leader_id(&self) -> Option<NodeId> {
         self.state.leader_id.clone()
     }
@@ -244,7 +242,7 @@ impl State<Follower> {
                 && self.local_cursor() < request.last_change)
     }
 
-    /// Timestamp of the last local log entry, or the epoch for an empty log.
+    /// Cursor of the last local log entry, or initial value for an empty log.
     fn local_cursor(&self) -> Cursor {
         self.log.get_last_change().unwrap_or_default()
     }

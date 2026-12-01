@@ -5,10 +5,10 @@
 //! methods remain pure value conversions; a transition is committed by the
 //! supervisor, and only after that commit does it change the job set.
 //!
-//! Transitions are serialized by an async mutex. Jobs are stopped before the
-//! new state is installed, and a job that triggered the transition (the
-//! election countdown) is excluded from the stop list so it can finish its
-//! current `execute` and return `Control::Done` itself.
+//! Jobs are stopped before the new state is installed, and a job that
+//! triggered the transition (the election countdown) is excluded from the
+//! stop list so it can finish its current `execute` and return
+//! `Control::Done` itself.
 //!
 //! The mutex guards role changes and writes to the shared node, not reads.
 //! A heartbeat that repeats the current follower's term and leader changes
@@ -30,10 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// Tuning knobs shared by the node state and the jobs owned by [`NodeSupervisor`].
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
-    /// Random range used by the election countdown.
+    /// Range of randomized `Duration` used by the election countdown.
     pub election_timeout: RangeInclusive<Duration>,
     /// Period between leader heartbeats.
     pub heartbeat_period: Duration,
@@ -65,17 +64,11 @@ pub struct NodeSupervisor {
     node: Arc<ArcSwap<Node>>,
     job_registry: Arc<JobRegistry>,
     config: Arc<NodeConfig>,
-    /// Serializes every writer of `node`. Holding this across the election
-    /// network round-trip is intentional: a heartbeat-driven step-down must not
-    /// interleave with an election that is about to install a leader.
+    /// Synchronizes every writer of `node`.
     transition: Mutex<()>,
 }
 
 impl NodeSupervisor {
-    /// Wraps a shared node handle and the job registry that must back it.
-    ///
-    /// The caller must call [`NodeSupervisor::start`]
-    /// to install the jobs of the initial role.
     pub fn new(node: Arc<ArcSwap<Node>>, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> Self {
         Self {
             node,
@@ -85,8 +78,6 @@ impl NodeSupervisor {
         }
     }
 
-    /// Reads the current node. The returned `Arc` is independent of the
-    /// `ArcSwap` guard, so it is safe to hold across an `await`.
     pub fn load(&self) -> Arc<Node> {
         self.node.load_full()
     }
@@ -226,7 +217,7 @@ impl NodeSupervisor {
         into: fn(State<T>, NodeId) -> State<Follower>,
     ) -> Result<()> {
         Self::reject_stale_heartbeat(state.term(), request.metadata.term)?;
-        state.observe_term(request.metadata.term);
+        state.merge_term(request.metadata.term);
         self.accept_heartbeat_after_step_down(
             into(state.clone(), request.node_id().clone()),
             request,
