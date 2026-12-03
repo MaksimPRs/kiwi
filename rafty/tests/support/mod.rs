@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use rafty::job::registry::JobRegistry;
 use rafty::log::CommandLog;
 use rafty::node_state::{Node, NodeId, State, states::Follower};
@@ -430,7 +431,7 @@ pub fn cluster_client(
     local: &str,
     peers: &[(&str, Arc<Counters>, Behavior)],
 ) -> Arc<ClusterClient> {
-    let mut nodes = HashMap::new();
+    let nodes = DashMap::new();
     for (id, counters, behavior) in peers {
         nodes.insert(
             node_id(id),
@@ -590,7 +591,7 @@ impl LeaderClient for ScriptedFollower {
 
 pub fn scripted_client(leader: &str, scripted: Arc<ScriptedFollower>) -> Arc<ClusterClient> {
     let node = RemoteNode::new(scripted.clone(), scripted.clone(), scripted);
-    let nodes = HashMap::from([(node_id(leader), node)]);
+    let nodes = DashMap::from_iter([(node_id(leader), node)]);
     Arc::new(ClusterClient::new(
         node_id("follower"),
         Arc::new(nodes),

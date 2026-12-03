@@ -16,7 +16,6 @@ use crate::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
 use crate::node_state::NodeId;
-use crate::remote_node::{ClusterClient, RemoteNode};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet};
@@ -144,21 +143,6 @@ impl Config {
             .collect()
     }
 
-    /// Builds the node's [`ClusterClient`] from this static configuration.
-    ///
-    /// `remote_nodes` must contain a transport for every peer this node can dial.
-    pub fn cluster_client(
-        &self,
-        remote_nodes: HashMap<NodeId, RemoteNode>,
-    ) -> Result<Arc<ClusterClient>> {
-        Ok(Arc::new(ClusterClient::with_membership(
-            self.node_id.clone(),
-            self.initial_membership()?,
-            Arc::new(remote_nodes),
-            self.request_timeout,
-        )))
-    }
-
     /// Seed identities, ready to hand to [`crate::job::join::JoinJob`].
     pub fn seed_ids(&self) -> Vec<NodeId> {
         self.seeds().into_iter().map(|(id, _)| id).collect()
@@ -282,7 +266,10 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
         bail!("duration must not be empty");
     }
 
-    if value.bytes().all(|byte| byte.is_ascii_digit() || byte.is_ascii_whitespace()) {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte.is_ascii_whitespace())
+    {
         let millis: NonZeroU64 = value
             .parse()
             .map_err(|_| anyhow!("invalid duration [{value}]: expected a positive number"))?;
@@ -345,6 +332,8 @@ fn extract_unit<'a>(value: &'a str, remaining: &'a str, number: u64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_node::{ClusterClient, RemoteNode};
+    use dashmap::DashMap;
     use rstest::rstest;
 
     const REFERENCE: &str = include_str!("../config.yaml");
@@ -445,6 +434,21 @@ config:
         assert!(configuration.is_voter(&NodeId::new("node2")));
     }
 
+    /// Builds the node's [`ClusterClient`] from this static configuration.
+    ///
+    /// `remote_nodes` must contain a transport for every peer this node can dial.
+    fn cluster_client(
+        config: &Config,
+        remote_nodes: DashMap<NodeId, RemoteNode>,
+    ) -> Result<Arc<ClusterClient>> {
+        Ok(Arc::new(ClusterClient::with_membership(
+            config.node_id.clone(),
+            config.initial_membership()?,
+            Arc::new(remote_nodes),
+            config.request_timeout,
+        )))
+    }
+
     #[test]
     fn parses_the_joiner_configuration() {
         let config = Config::from_yaml(JOINER).unwrap();
@@ -454,7 +458,7 @@ config:
         assert_eq!(config.seed_ids().len(), 3);
         assert_eq!(config.initial_configuration().unwrap().voter_count(), 0);
 
-        let client = config.cluster_client(HashMap::new()).unwrap();
+        let client = cluster_client(&config, DashMap::new()).unwrap();
         assert_eq!(client.configuration().index, 0);
         assert_eq!(client.configuration().voter_count(), 0);
     }
@@ -462,7 +466,7 @@ config:
     #[test]
     fn bootstrap_configuration_builds_a_client_with_all_voters() {
         let config = Config::from_yaml(REFERENCE).unwrap();
-        let client = config.cluster_client(HashMap::new()).unwrap();
+        let client = cluster_client(&config, DashMap::new()).unwrap();
 
         assert_eq!(client.configuration().voter_count(), 3);
         assert_eq!(client.configuration().quorum_size(), Some(2));
@@ -519,6 +523,7 @@ config:
         );
     }
 
+    #[rustfmt::skip]
     #[rstest]
     #[case::milliseconds("150ms", Duration::from_millis(150))]
     #[case::seconds("2s", Duration::from_secs(2))]

@@ -10,8 +10,9 @@ use crate::transport::model::log::{LogReplicationRequest, LogReplicationResponse
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, NodeAware};
 use anyhow::{Result, anyhow, bail};
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use dashmap::DashMap;
+use dashmap::mapref::multiple::RefMulti;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use log::warn;
@@ -48,7 +49,7 @@ pub trait LeaderClient: Debug + Send + Sync {
     ) -> ClusterMessage<HeartbeatResponse>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RemoteNode {
     candidate_client: Arc<dyn CandidateClient>,
     follower_client: Arc<dyn FollowerClient>,
@@ -77,13 +78,15 @@ impl RemoteNode {
 pub struct ClusterClient {
     node_id: NodeId,
     membership: Arc<ClusterMembership>,
-    remote_nodes: ArcSwap<HashMap<NodeId, RemoteNode>>,
+    remote_nodes: Arc<DashMap<NodeId, RemoteNode>>,
     max_timeout: Duration,
 }
 
 fn accept_all<T>(_response: &T) -> bool {
     true
 }
+
+type RemoteNodeRef<'a> = RefMulti<'a, NodeId, RemoteNode>;
 
 impl ClusterClient {
     fn _empty_map<K, V>() -> HashMap<K, V> {
@@ -92,14 +95,15 @@ impl ClusterClient {
 
     pub fn new(
         node_id: NodeId,
-        remote_nodes: Arc<HashMap<NodeId, RemoteNode>>,
+        remote_nodes: Arc<DashMap<NodeId, RemoteNode>>,
         max_timeout: Duration,
     ) -> Self {
         let members = remote_nodes
-            .keys()
-            .filter(|id| **id != node_id)
-            .chain(std::iter::once(&node_id))
-            .map(|id| ClusterMember::voter(id.clone(), NodeAddress::placeholder(id)));
+            .iter()
+            .map(|entry| entry.key().clone())
+            .filter(|id| *id != node_id)
+            .chain(std::iter::once(node_id.clone()))
+            .map(|id| ClusterMember::voter(id.clone(), NodeAddress::placeholder(&id)));
 
         let configuration =
             ClusterConfiguration::new(ClusterId::new("anonymous").expect("static"), 0, members)
@@ -115,13 +119,13 @@ impl ClusterClient {
     pub fn with_membership(
         node_id: NodeId,
         membership: Arc<ClusterMembership>,
-        remote_nodes: Arc<HashMap<NodeId, RemoteNode>>,
+        remote_nodes: Arc<DashMap<NodeId, RemoteNode>>,
         max_timeout: Duration,
     ) -> Self {
         Self {
             node_id,
             membership,
-            remote_nodes: ArcSwap::from(remote_nodes),
+            remote_nodes,
             max_timeout,
         }
     }
@@ -131,18 +135,14 @@ impl ClusterClient {
     }
 
     pub fn register_remote(&self, node_id: NodeId, remote: RemoteNode) {
-        let current = self.remote_nodes.load_full();
-        let mut next = (*current).clone();
-        next.insert(node_id, remote);
-        self.remote_nodes.store(Arc::new(next));
+        self.remote_nodes.insert(node_id, remote);
     }
 
     pub async fn heartbeat(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         let expected = self
             .remote_nodes
-            .load()
-            .keys()
-            .filter(|id| **id != self.node_id)
+            .iter()
+            .filter(|entry| entry.key() != &self.node_id)
             .count();
         self.broadcast_call(
             &request,
@@ -190,8 +190,7 @@ impl ClusterClient {
         leader_id: NodeId,
         request: ClusterMessage<LogReplicationRequest>,
     ) -> Result<LogReplicationResponse> {
-        let remotes = self.remote_nodes.load();
-        let Some(leader_node) = remotes.get(&leader_id) else {
+        let Some(leader_node) = self.remote_nodes.get(&leader_id) else {
             return Err(anyhow!(
                 "leader with id [{:?}] not found",
                 request.node_id()
@@ -220,7 +219,7 @@ impl ClusterClient {
         success_predicate: SuccessPred,
     ) -> Result<HashMap<NodeId, Resp>>
     where
-        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
+        RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
     {
         let configuration = self.membership.configuration();
@@ -247,7 +246,6 @@ impl ClusterClient {
         .await
     }
 
-    // FIXME Response should be a Result<Resp, Error>, so in case http call failed, it won't be classified as succeeded
     async fn broadcast_call<Req: Debug, Resp: NodeAware, RemCall, SuccessPred, QuorumPred>(
         &self,
         request: &Req,
@@ -257,15 +255,15 @@ impl ClusterClient {
         tolerate_errors: bool,
     ) -> Result<HashMap<NodeId, Resp>>
     where
-        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
+        RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
         QuorumPred: Fn(Keys<NodeId, Resp>) -> bool,
     {
-        let remotes = self.remote_nodes.load_full();
-        let mut remote_calls = remotes
+        let mut remote_calls = self
+            .remote_nodes
             .iter()
-            .filter(|(node_id, _)| **node_id != self.node_id)
-            .map(|(_, remote_node)| timeout(self.max_timeout, remote_call_fn(remote_node, request)))
+            .filter(|entry| entry.key() != &self.node_id)
+            .map(|remote_node| timeout(self.max_timeout, remote_call_fn(remote_node, request)))
             .collect::<FuturesUnordered<_>>();
 
         let mut succeeded_requests = HashMap::with_capacity(remote_calls.len());
