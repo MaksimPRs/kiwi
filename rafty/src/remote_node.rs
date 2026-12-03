@@ -279,10 +279,7 @@ impl ClusterClient {
                 }
                 Err(error) => return Err(anyhow!("remote call failed: {error}")),
             }
-            // Configuration broadcasts must reach every member, so they keep collecting
-            // responses even after a quorum has been reached (`tolerate_errors` is the
-            // "broadcast" mode here). Quorum calls return as soon as they can decide.
-            if !tolerate_errors && quorum_predicate(succeeded_requests.keys()) {
+            if quorum_predicate(succeeded_requests.keys()) {
                 return Ok(succeeded_requests);
             }
         }
