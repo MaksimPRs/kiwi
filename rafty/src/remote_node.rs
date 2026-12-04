@@ -388,10 +388,7 @@ impl ClusterClient {
     }
 
     fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
-        let current = self.remote_nodes.load_full();
-        let mut next = (*current).clone();
-        next.retain(|id, _| configuration.contains(id));
-        self.remote_nodes.store(Arc::new(next));
+        self.remote_nodes.retain(|id, _| configuration.contains(id));
     }
 
     async fn broadcast_call_quorum<Req: Debug, Resp: NodeAware, RemCall, SuccessPred>(

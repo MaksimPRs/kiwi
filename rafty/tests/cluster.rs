@@ -10,6 +10,7 @@ use rafty::transport::model::membership::ConfigurationBroadcast;
 use rafty::transport::model::vote::VoteRequest;
 use support::*;
 
+use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -142,7 +143,7 @@ async fn a_voter_set_is_required_before_a_node_can_vote() {
     let client = Arc::new(ClusterClient::with_membership(
         node_id("node4"),
         Arc::new(ClusterMembership::new(configuration("demo", 0, &[]))),
-        Arc::new(std::collections::HashMap::new()),
+        Arc::new(DashMap::new()),
         Duration::from_millis(40),
     ));
 
