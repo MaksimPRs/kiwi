@@ -1,12 +1,13 @@
 use crate::job::log_replication::LogReplicationJob;
-use crate::job::registry::JobRegistry;
+use crate::job::registry::{JobKey, JobRegistry};
 use crate::log::CommandLog;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::ClusterClient;
 use crate::storage::Storage;
-use crate::transport::model::command::Command;
-use crate::transport::model::command::CommandType;
+use crate::supervisor::NodeConfig;
+use crate::transport::model::command::{Command, CommandType};
 use crate::transport::model::common::{CommitRequest, HeartbeatRequest};
+use crate::transport::model::log::Cursor;
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Key, NodeAware};
 use anyhow::{Result, anyhow};
@@ -37,11 +38,19 @@ impl std::fmt::Display for NodeId {
     }
 }
 
+impl std::str::FromStr for NodeId {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(Self::new(value))
+    }
+}
+
 pub mod states {
     use crate::node_state::NodeId;
     use std::fmt::Debug;
 
-    pub(super) trait StateOption: Debug {}
+    pub(crate) trait StateOption: Debug + Clone {}
 
     #[derive(Debug, Clone, Default)]
     pub struct Follower {
@@ -73,39 +82,6 @@ pub enum Node {
     Leader(State<Leader>),
 }
 
-macro_rules! impl_try_from_node {
-    ($($fn_name:tt($($leader_id:ident: $id_type:ty)?) => $variant:ident($nested_type:ty)),* $(,)?) => {
-        $(
-            pub fn $fn_name (&self$(, $leader_id: $id_type)?) -> Result<$nested_type> {
-                match self {
-                    Self::$variant(state) => {
-                        $(let _ = &state._verify_leader($leader_id)?;)?
-                        Ok(state.clone())
-                    },
-                    _ => Err(anyhow!("Invalid node state: [{:?}]. Expected: [{:?}]", self._state(), stringify!($variant))),
-                }
-            }
-        )*
-    };
-}
-
-impl Node {
-    fn _state(&self) -> &dyn StateOption {
-        match self {
-            Node::Follower(state) => &state.state,
-            Node::Candidate(state) => &state.state,
-            Node::Leader(state) => &state.state,
-        }
-    }
-
-    // FIXME, return reference instead of cloned instance
-    impl_try_from_node!(
-        try_follower(leader_id: Option<NodeId>) => Follower(State<Follower>),
-        try_candidate() => Candidate(State<Candidate>),
-        try_leader() => Leader(State<Leader>),
-    );
-}
-
 #[allow(private_bounds)]
 #[derive(Debug, Clone)]
 pub struct State<S: StateOption> {
@@ -114,6 +90,7 @@ pub struct State<S: StateOption> {
     log: Arc<dyn CommandLog>,
     storage: Arc<dyn Storage>,
     job_registry: Arc<JobRegistry>,
+    config: Arc<NodeConfig>,
     term: Arc<AtomicU64>,
     state: S,
 }
@@ -126,6 +103,7 @@ impl<S: StateOption> State<S> {
         log: Arc<dyn CommandLog>,
         storage: Arc<dyn Storage>,
         job_registry: Arc<JobRegistry>,
+        config: Arc<NodeConfig>,
     ) -> State<Follower> {
         State {
             node_id,
@@ -133,6 +111,7 @@ impl<S: StateOption> State<S> {
             log,
             storage,
             job_registry,
+            config,
             term: Arc::default(),
             state: Follower::default(),
         }
@@ -146,6 +125,10 @@ impl<S: StateOption> State<S> {
         self.term.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn merge_term(&self, term: u64) {
+        self.term.fetch_max(term, Ordering::Relaxed);
+    }
+
     fn _into<IntoState: StateOption>(self, state: IntoState) -> State<IntoState> {
         State {
             node_id: self.node_id,
@@ -153,6 +136,7 @@ impl<S: StateOption> State<S> {
             log: self.log,
             storage: self.storage,
             job_registry: self.job_registry,
+            config: self.config,
             term: self.term,
             state,
         }
@@ -170,6 +154,7 @@ impl<S: StateOption> State<S> {
                 let command_to_log = command.clone();
                 let result = self.log.push(command_to_log);
                 if result.is_ok() {
+                    // FIXME [RAFTY-9] Decouple notifications to other nodes from the thread, responsible for main logic
                     let message = ClusterMessage::new(
                         self.node_id.clone(),
                         self.term.load(Ordering::Relaxed),
@@ -192,7 +177,7 @@ impl<S: StateOption> State<S> {
             self.term.load(Ordering::Relaxed),
             CommitRequest { key: key.clone() },
         );
-        // FIXME [RAFTY-9] Send result to another thread/job, via mspc channel instead
+        // FIXME [RAFTY-9] Decouple notifications to other nodes from the thread, responsible for main logic
         nodes_notification_fn(self.cluster_nodes.as_ref(), request).await?;
         let payload = self.log.commit(key.clone())?;
         self.storage.push(key, payload)?;
@@ -232,6 +217,10 @@ impl State<Follower> {
         self._into(Candidate)
     }
 
+    pub fn leader_id(&self) -> Option<NodeId> {
+        self.state.leader_id.clone()
+    }
+
     pub fn set_leader(&mut self, leader_id: NodeId) {
         self.state.leader_id = Some(leader_id);
     }
@@ -252,6 +241,22 @@ impl State<Follower> {
         self._vote(candidate_id, proposed_term)
     }
 
+    /// `true` when the heartbeat changes something the shared node or the job
+    /// set depends on: a new term, a different leader, or a pending catch-up.
+    pub(crate) fn transition_required(&self, request: &ClusterMessage<HeartbeatRequest>) -> bool {
+        request.metadata.term != self.term()
+            || self.state.leader_id.as_ref() != Some(request.node_id())
+            || (!self.job_registry.is_running(JobKey::LogReplication)
+                && self.local_cursor() < request.last_change)
+    }
+
+    /// Cursor of the last local log entry, or initial value for an empty log.
+    fn local_cursor(&self) -> Cursor {
+        self.log.get_last_change().unwrap_or_default()
+    }
+
+    /// Records the leader and schedules a catch-up round when the local log
+    /// trails the one the heartbeat describes.
     pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         let previous_term = self
             .term
@@ -264,29 +269,34 @@ impl State<Follower> {
         if self.state.leader_id.is_none() || previous_term < request.metadata.term {
             self.set_leader(request.node_id().clone())
         }
-        let node_last_entry = self.log.get_last_change().unwrap_or_default();
-        if node_last_entry < request.last_change {
-            let replication = LogReplicationJob::new();
-            self.job_registry.register_and_start(replication);
+        let node_last_entry = self.local_cursor();
+        // An incoming heartbeat must not abort a catch-up round already in
+        // flight; the next heartbeat starts another one once it is idle.
+        if node_last_entry < request.last_change
+            && !self.job_registry.is_running(JobKey::LogReplication)
+        {
+            let cluster_nodes = Arc::clone(&self.cluster_nodes);
+            let log = Arc::clone(&self.log);
+            let term = Arc::clone(&self.term);
+            let Some(leader_id) = self.state.leader_id.clone() else {
+                return Err(anyhow!("Unexpected state. Leader ID is None"));
+            };
+            let replication = LogReplicationJob::new(
+                cluster_nodes,
+                log,
+                node_last_entry,
+                term,
+                self.node_id.clone(),
+                leader_id,
+                self.config.replication_chunk_size,
+            );
+            self.job_registry.register_and_start(Arc::new(replication));
         }
         Ok(())
     }
 
     async fn replicate_log(_since: DateTime<Utc>) {
         todo!()
-    }
-
-    // TODO change Option enum to custom MasterKey, where MasterKey::Key instance can be created exclusively by crate
-    fn _verify_leader(&self, leader: Option<NodeId>) -> Result<()> {
-        if leader.is_none() || self.state.leader_id == leader {
-            Ok(())
-        } else {
-            Err(anyhow!(
-                "Verification failed. Node's leader_id = [{:?}], request's leader_id = [{:?}]",
-                self.state.leader_id.as_ref(),
-                leader
-            ))
-        }
     }
 }
 

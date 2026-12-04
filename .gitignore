@@ -25,4 +25,4 @@ rustc-ice-*.txt
 .idea/
 **/.idea/
 
-Cargo.lock
+/.cargo-home
