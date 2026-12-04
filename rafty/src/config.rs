@@ -277,18 +277,13 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
     }
 
     let mut duration = Duration::ZERO;
-    let mut remaining = value;
+    let mut remaining = value.trim_start();
 
     while !remaining.is_empty() {
-        remaining = remaining.trim_start();
-        if remaining.is_empty() {
-            break;
-        }
-
         let (number, rest) = extract_number(value, remaining)?;
         remaining = rest;
         let (unit, rest) = extract_unit(value, remaining, number)?;
-        remaining = rest;
+        remaining = rest.trim_start();
 
         let too_large = || anyhow!("invalid duration [{value}]: value is too large");
         let component = match unit {
@@ -540,8 +535,10 @@ config:
     #[case::seconds_and_milliseconds_with_prefixed_zero("2s050ms", Duration::from_millis(2_050))]
     #[case::sparse_combination("1h 49m", Duration::from_mins(109))]
     #[case::all_units("1h35m20s250ms", Duration::from_mins(95) + Duration::from_millis(20_250))]
-    fn parses_duration_units(#[case] input: &str, #[case] expected: Duration) {
-        assert_eq!(parse_duration(input).unwrap(), expected);
+    fn accept_valid_durations(#[case] input: &str, #[case] expected: Duration) {
+        let result = parse_duration(input);
+        assert!(result.is_ok(), "Parsing failed: {result:?}");
+        assert_eq!(result.unwrap(), expected);
     }
 
     #[rstest]
@@ -551,7 +548,7 @@ config:
     #[case::misprinted_postfix("1sm")]
     #[case::zero("0s")]
     #[case::empty("")]
-    fn rejects_invalid_durations(#[case] input: &str) {
+    fn reject_invalid_durations(#[case] input: &str) {
         assert!(
             parse_duration(input).is_err(),
             "expected [{input}] to be rejected"
