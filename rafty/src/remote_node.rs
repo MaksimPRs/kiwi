@@ -13,6 +13,7 @@ use futures::stream::FuturesUnordered;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -128,11 +129,15 @@ impl ClusterClient {
         .map(|_| ())
     }
 
-    pub async fn ask_for_vote(&self, request: ClusterMessage<VoteRequest>) -> Result<()> {
+    pub async fn ask_for_vote(
+        &self,
+        term: &AtomicU64,
+        request: ClusterMessage<VoteRequest>,
+    ) -> Result<()> {
         self.broadcast_call_quorum(
             &request,
             async |node, req| node.candidate_client.ask_for_vote(req).await,
-            |resp| resp.voted,
+            |resp| resp.voted && term.load(Ordering::Relaxed) == resp.metadata.term,
         )
         .await
         .map(|_| ())

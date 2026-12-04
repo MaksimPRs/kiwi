@@ -11,7 +11,7 @@ use rafty::transport::model::vote::VoteRequest;
 use support::*;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -36,12 +36,13 @@ fn write() -> ClusterMessage<Command> {
 
 #[tokio::test]
 async fn empty_cluster_reach_quorum_with_itself() {
+    let term = AtomicU64::new(1);
     let client = cluster_client("node1", &[]);
 
     assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
     assert!(
         client
-            .ask_for_vote(ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+            .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
             .await
             .is_ok()
     );
@@ -51,12 +52,13 @@ async fn empty_cluster_reach_quorum_with_itself() {
 #[tokio::test]
 // #[ignore = "known bug: a single-node cluster has an empty peer set, so quorum is never reached"]
 async fn single_node_cluster_can_reach_quorum() {
+    let term = AtomicU64::new(1);
     let client = cluster_client("node1", &[]);
 
     assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
     assert!(
         client
-            .ask_for_vote(ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+            .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
             .await
             .is_ok()
     );
@@ -95,6 +97,7 @@ async fn heartbeat_reaches_every_peer() {
 
 #[tokio::test]
 async fn vote_quorum_ignores_no_votes() {
+    let term = AtomicU64::new(1);
     let peer = Arc::new(Counters::default());
     let peer_2 = Arc::new(Counters::default());
     let client = cluster_client(
@@ -106,7 +109,7 @@ async fn vote_quorum_ignores_no_votes() {
     );
 
     let result = client
-        .ask_for_vote(ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+        .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
         .await;
 
     assert!(

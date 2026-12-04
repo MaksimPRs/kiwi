@@ -310,7 +310,11 @@ impl State<Candidate> {
             self.term.load(Ordering::Relaxed),
             VoteRequest,
         );
-        let result = timeout(MAX_TIMEOUT, self.cluster_nodes.ask_for_vote(request)).await;
+        let result = timeout(
+            MAX_TIMEOUT,
+            self.cluster_nodes.ask_for_vote(&self.term, request),
+        )
+        .await;
         match result {
             Ok(Ok(_)) => Ok(self.into_leader()),
             Ok(Err(_)) | Err(_) => Err(self._into(Follower { leader_id: None })),
