@@ -764,7 +764,7 @@ pub fn cluster_client_with_configuration(
     configuration: ClusterConfiguration,
     peers: &[(&str, Arc<Counters>, Behavior)],
 ) -> Arc<ClusterClient> {
-    let mut nodes = HashMap::new();
+    let nodes = DashMap::new();
     for (id, counters, behavior) in peers {
         nodes.insert(
             node_id(id),
