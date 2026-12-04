@@ -10,16 +10,17 @@ use rafty::transport::model::membership::ConfigurationBroadcast;
 use rafty::transport::model::vote::VoteRequest;
 use support::*;
 
+use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-fn leadered(client: &Arc<ClusterClient>) -> State<Leader> {
+fn leader_state(client: &Arc<ClusterClient>) -> State<Leader> {
     follower_state(
         "node1",
         FakeLog::empty(),
         Arc::new(FakeStorage::default()),
         Arc::clone(client),
-        test_registry(),
     )
     .into_candidate()
     .into_leader()
@@ -46,7 +47,6 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
         FakeLog::empty(),
         Arc::new(FakeStorage::default()),
         Arc::clone(&client),
-        test_registry(),
     ));
 
     let change = ConfigChange::AddLearner {
@@ -117,7 +117,7 @@ async fn a_configuration_change_without_a_quorum_is_not_applied() {
             ),
         ],
     );
-    let leader = leadered(&client);
+    let leader = leader_state(&client);
 
     let result = client
         .change_configuration(
@@ -142,12 +142,14 @@ async fn a_voter_set_is_required_before_a_node_can_vote() {
     let client = Arc::new(ClusterClient::with_membership(
         node_id("node4"),
         Arc::new(ClusterMembership::new(configuration("demo", 0, &[]))),
-        Arc::new(std::collections::HashMap::new()),
+        Arc::new(DashMap::new()),
         Duration::from_millis(40),
     ));
 
+    let term = AtomicU64::new(1);
+
     let result = client
-        .ask_for_vote(ClusterMessage::new(node_id("node4"), 1, VoteRequest))
+        .ask_for_vote(&term, ClusterMessage::new(node_id("node4"), 1, VoteRequest))
         .await;
 
     assert!(
