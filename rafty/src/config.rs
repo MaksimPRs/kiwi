@@ -281,7 +281,7 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
 
     while !remaining.is_empty() {
         let (number, rest) = extract_number(value, remaining)?;
-        remaining = rest;
+        remaining = rest.trim_start();
         let (unit, rest) = extract_unit(value, remaining, number)?;
         remaining = rest.trim_start();
 
@@ -311,7 +311,7 @@ fn extract_number<'a>(value: &'a str, remaining: &'a str) -> Result<(u64, &'a st
     let number: NonZeroU64 = remaining[..number_end]
         .parse()
         .map_err(|_| anyhow!("invalid duration [{value}]: expected a positive number"))?;
-    Ok((number.get(), remaining[number_end..].trim_start()))
+    Ok((number.get(), &remaining[number_end..]))
 }
 
 fn extract_unit<'a>(value: &'a str, remaining: &'a str, number: u64) -> Result<(&'a str, &'a str)> {
