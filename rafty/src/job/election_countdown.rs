@@ -46,7 +46,7 @@ impl Job for ElectionCountdownJob {
         };
 
         trace!("Election initiated");
-        match supervisor.run_election_from_countdown().await {
+        match supervisor.run_election().await {
             ElectionOutcome::Won => {
                 trace!("Election won. Turn to [Leader]");
                 Control::Done

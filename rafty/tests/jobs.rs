@@ -5,40 +5,36 @@
 
 mod support;
 
-use rafty::job::registry::{JobKey, JobRegistry};
-use rafty::node_state::{Node, State, states::Follower};
+use rafty::job::registry::JobKey;
+use rafty::log::CommandLog;
+use rafty::node_state::{Node, State};
 use support::*;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-fn follower_with_peer(
-    peer: &Arc<Counters>,
-    behavior: Behavior,
-) -> (State<Follower>, Arc<JobRegistry>) {
-    let registry = test_registry();
-    let state = follower_state(
-        "node1",
-        FakeLog::empty(),
-        Arc::new(FakeStorage::default()),
-        cluster_client("node1", &[("node2", peer.clone(), behavior)]),
-        Arc::clone(&registry),
-    );
-    (state, registry)
-}
-
 fn leader_with_peer(
     peer: &Arc<Counters>,
     behavior: Behavior,
     heartbeat_period: Duration,
 ) -> NodeHarness {
-    let (state, registry) = follower_with_peer(peer, behavior);
+    let jobs = test_registry();
+    let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
+    let state = follower_state(
+        "node1",
+        Arc::clone(&log),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
     let leader = state.into_candidate().into_leader();
     harness(
         Node::Leader(leader),
-        registry,
+        jobs,
         config(PERIOD, heartbeat_period),
+        client,
+        log,
     )
 }
 
@@ -48,11 +44,21 @@ fn follower_supervisor(
     period: Duration,
     heartbeat_period: Duration,
 ) -> NodeHarness {
-    let (state, registry) = follower_with_peer(peer, behavior);
+    let jobs = test_registry();
+    let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
+    let state = follower_state(
+        "node1",
+        Arc::clone(&log),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
     harness(
         Node::Follower(state),
-        registry,
+        jobs,
         config(period, heartbeat_period),
+        client,
+        log,
     )
 }
 
@@ -107,11 +113,24 @@ async fn countdown_honours_the_timeout_range() {
     const MAX_TIMEOUT: Duration = Duration::from_millis(300);
 
     let peer = Arc::new(Counters::default());
-    let (follower, registry) = follower_with_peer(&peer, Behavior::approve());
+    let jobs = test_registry();
+    let client = cluster_client(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::approve())],
+    );
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
+    let state = follower_state(
+        "node1",
+        Arc::clone(&log),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
     let (supervisor, registry, handle) = harness(
-        Node::Follower(follower),
-        registry,
+        Node::Follower(state),
+        jobs,
         range_config(MIN_TIMEOUT, MAX_TIMEOUT, HEARTBEAT_PERIOD),
+        client,
+        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -268,12 +287,13 @@ async fn heartbeat_polling_sends_on_every_tick() {
 #[tokio::test(start_paused = true)]
 async fn heartbeat_polling_keeps_running_without_configured_peers() {
     let registry = test_registry();
+    let client = cluster_client("node1", &[]);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
     let leader: State<rafty::node_state::states::Leader> = follower_state(
         "node1",
-        FakeLog::empty(),
+        Arc::clone(&log),
         Arc::new(FakeStorage::default()),
-        cluster_client("node1", &[]),
-        Arc::clone(&registry),
+        Arc::clone(&client),
     )
     .into_candidate()
     .into_leader();
@@ -287,6 +307,8 @@ async fn heartbeat_polling_keeps_running_without_configured_peers() {
         Node::Leader(leader),
         registry,
         config(PERIOD, HEARTBEAT_PERIOD),
+        client,
+        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -305,12 +327,13 @@ async fn heartbeat_polling_keeps_running_without_configured_peers() {
 async fn heartbeat_polling_accepts_a_self_only_peer_set() {
     let local = Arc::new(Counters::default());
     let registry = test_registry();
+    let client = cluster_client("node1", &[("node1", local.clone(), Behavior::approve())]);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
     let leader: State<rafty::node_state::states::Leader> = follower_state(
         "node1",
-        FakeLog::empty(),
+        Arc::clone(&log),
         Arc::new(FakeStorage::default()),
-        cluster_client("node1", &[("node1", local.clone(), Behavior::approve())]),
-        Arc::clone(&registry),
+        Arc::clone(&client),
     )
     .into_candidate()
     .into_leader();
@@ -329,6 +352,8 @@ async fn heartbeat_polling_accepts_a_self_only_peer_set() {
         Node::Leader(leader),
         registry,
         config(PERIOD, HEARTBEAT_PERIOD),
+        client,
+        log,
     );
     supervisor.start().await.unwrap();
     settle().await;

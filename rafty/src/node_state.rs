@@ -1,18 +1,15 @@
-use crate::job::log_replication::LogReplicationJob;
-use crate::job::registry::{JobKey, JobRegistry};
 use crate::log::CommandLog;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::ClusterClient;
 use crate::storage::Storage;
-use crate::supervisor::NodeConfig;
 use crate::transport::model::command::{Command, CommandType};
 use crate::transport::model::common::{CommitRequest, HeartbeatRequest};
-use crate::transport::model::log::Cursor;
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Key, NodeAware};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,8 +78,6 @@ pub struct State<S: StateOption> {
     cluster_nodes: Arc<ClusterClient>,
     log: Arc<dyn CommandLog>,
     storage: Arc<dyn Storage>,
-    job_registry: Arc<JobRegistry>,
-    config: Arc<NodeConfig>,
     term: Arc<AtomicU64>,
     state: S,
 }
@@ -94,16 +89,12 @@ impl<S: StateOption> State<S> {
         cluster_nodes: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
         storage: Arc<dyn Storage>,
-        job_registry: Arc<JobRegistry>,
-        config: Arc<NodeConfig>,
     ) -> State<Follower> {
         State {
             node_id,
             cluster_nodes,
             log,
             storage,
-            job_registry,
-            config,
             term: Arc::default(),
             state: Follower::default(),
         }
@@ -117,18 +108,12 @@ impl<S: StateOption> State<S> {
         self.term.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn merge_term(&self, term: u64) {
-        self.term.fetch_max(term, Ordering::Relaxed);
-    }
-
     fn _into<IntoState: StateOption>(self, state: IntoState) -> State<IntoState> {
         State {
             node_id: self.node_id,
             cluster_nodes: self.cluster_nodes,
             log: self.log,
             storage: self.storage,
-            job_registry: self.job_registry,
-            config: self.config,
             term: self.term,
             state,
         }
@@ -176,7 +161,7 @@ impl<S: StateOption> State<S> {
         Ok(())
     }
 
-    fn _vote(
+    fn _process_vote(
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
@@ -225,64 +210,39 @@ impl State<Follower> {
         self._commit(key, async |_, _| Ok(())).await
     }
 
-    pub fn vote(
+    pub fn process_vote(
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
     ) -> Result<ClusterMessage<VoteResponse>> {
-        self._vote(candidate_id, proposed_term)
+        self._process_vote(candidate_id, proposed_term)
     }
 
-    /// `true` when the heartbeat changes something the shared node or the job
-    /// set depends on: a new term, a different leader, or a pending catch-up.
-    pub(crate) fn transition_required(&self, request: &ClusterMessage<HeartbeatRequest>) -> bool {
-        request.metadata.term != self.term()
-            || self.state.leader_id.as_ref() != Some(request.node_id())
-            || (!self.job_registry.is_running(JobKey::LogReplication)
-                && self.local_cursor() < request.last_change)
+    /// Required by supervisor which builds
+    /// [`crate::job::log_replication::LogReplicationJob`] which requires
+    /// original reference rather than a snapshot.
+    pub(crate) fn term_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.term)
     }
 
-    /// Cursor of the last local log entry, or initial value for an empty log.
-    fn local_cursor(&self) -> Cursor {
-        self.log.get_last_change().unwrap_or_default()
-    }
-
-    /// Records the leader and schedules a catch-up round when the local log
-    /// trails the one the heartbeat describes.
+    /// Merges the heartbeat's term and records its sender as the leader.
+    #[rustfmt::skip]
     pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         let previous_term = self
             .term
             .fetch_max(request.metadata.term, Ordering::Relaxed);
-        if previous_term > request.metadata.term {
-            return Err(anyhow::anyhow!(
-                "Request's heartbeat term is lower than node's term"
-            ));
-        }
-        if self.state.leader_id.is_none() || previous_term < request.metadata.term {
-            self.set_leader(request.node_id().clone())
-        }
-        let node_last_entry = self.local_cursor();
-        // An incoming heartbeat must not abort a catch-up round already in
-        // flight; the next heartbeat starts another one once it is idle.
-        if node_last_entry < request.last_change
-            && !self.job_registry.is_running(JobKey::LogReplication)
-        {
-            let cluster_nodes = Arc::clone(&self.cluster_nodes);
-            let log = Arc::clone(&self.log);
-            let term = Arc::clone(&self.term);
-            let Some(leader_id) = self.state.leader_id.clone() else {
-                return Err(anyhow!("Unexpected state. Leader ID is None"));
-            };
-            let replication = LogReplicationJob::new(
-                cluster_nodes,
-                log,
-                node_last_entry,
-                term,
-                self.node_id.clone(),
-                leader_id,
-                self.config.replication_chunk_size,
-            );
-            self.job_registry.register_and_start(Arc::new(replication));
+        match (previous_term.cmp(&request.metadata.term), &self.state.leader_id) {
+            (Greater, _) => {
+                let req_term = request.metadata.term;
+                Err(anyhow!("Node's heartbeat term [{previous_term}] is greater than request's [{req_term}]"))?
+            }
+            (Equal, Some(leader_id)) if leader_id != request.node_id() => {
+                let req_node_id = request.node_id();
+                Err(anyhow!("Leader's id [{req_node_id}] from request does not match to local [{leader_id}]"))?;
+            }
+            (Equal, Some(_)) => {}
+            (Equal, None) => Err(anyhow!("Leader's id is unknown for the term [{previous_term}]"))?,
+            (Less, _) => self.set_leader(request.node_id().clone()),
         }
         Ok(())
     }
@@ -304,35 +264,51 @@ impl State<Candidate> {
     }
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
-        self.term.fetch_add(1, Ordering::Relaxed);
-        let request = ClusterMessage::new(
-            self.node_id.clone(),
-            self.term.load(Ordering::Relaxed),
-            VoteRequest,
-        );
+        let election_term = self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let request = ClusterMessage::new(self.node_id.clone(), election_term, VoteRequest);
         let result = timeout(
             MAX_TIMEOUT,
             self.cluster_nodes.ask_for_vote(&self.term, request),
         )
         .await;
         match result {
-            Ok(Ok(_)) => Ok(self.into_leader()),
+            Ok(Ok(_)) => {
+                // The replies were counted against `election_term`. A vote
+                // request for a higher term may have been handled concurrently;
+                // let it land before committing, then refuse a win that the
+                // node no longer holds.
+                tokio::task::yield_now().await;
+                if self.term.load(Ordering::Relaxed) == election_term {
+                    Ok(self.into_leader())
+                } else {
+                    Err(self._into(Follower { leader_id: None }))
+                }
+            }
             Ok(Err(_)) | Err(_) => Err(self._into(Follower { leader_id: None })),
         }
     }
 
-    pub fn vote(
+    pub fn process_vote(
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
     ) -> Result<ClusterMessage<VoteResponse>> {
-        self._vote(candidate_id, proposed_term)
+        self._process_vote(candidate_id, proposed_term)
     }
 }
 
 impl State<Leader> {
     pub fn into_follower(self, leader_id: NodeId) -> State<Follower> {
         self._into(Follower::new(leader_id))
+    }
+
+    /// Steps down to a follower that does not know a leader yet.
+    ///
+    /// Used when a higher term is observed from a candidate rather than from a
+    /// heartbeat: the sender is not a leader, so there is nobody to follow until
+    /// the next heartbeat arrives.
+    pub fn into_follower_without_leader(self) -> State<Follower> {
+        self._into(Follower { leader_id: None })
     }
 
     pub async fn push(&self, command: Command) -> Result<()> {

@@ -12,7 +12,7 @@ and call the appropriate consensus operations.
 
 > **Status: early prototype.** This is library-only code. The `CommandLog` and `Storage`
 > implementations are stubs, there is no network transport, persistence, cluster configuration
-> loader, or binary in this checkout. See [Current limitations](#current-limitations) before
+> loader, or binary in this checkout. See [Current limitations](#current-limitations-wip) before
 > relying on it for anything durable.
 
 ## How Raft is modelled here
@@ -51,13 +51,13 @@ flowchart LR
     end
 
     Caller -->|"match on Node role"| Handle
-    Caller -->|"start / campaign / step_down / process_heartbeat"| Supervisor
+    Caller -->|"start / step_down / process_heartbeat / process_vote"| Supervisor
     Supervisor -->|"commit state, stop/start jobs"| Handle
     Supervisor --> Jobs
+    Supervisor -->|"injects the client + log into the round"| Replication
     Handle --> State
     State --> Log
     State --> Store
-    State --> Jobs
     State --> Cluster
     Jobs --> Election
     Jobs --> Heartbeat
@@ -76,8 +76,10 @@ flowchart LR
 - the cluster client;
 - the log;
 - the storage;
-- the job registry;
 - and the current term.
+
+It carries no job machinery: no job registry, no `NodeConfig`, and no method that starts a job.
+Which job runs belongs to `NodeSupervisor`.
 
 `S` is one of the sealed marker types `Follower`, `Candidate`, or `Leader`.
 Only operations that make sense in that role are implemented, so the compiler prevents, for
@@ -121,7 +123,7 @@ stateDiagram-v2
 
 A node is always constructed as a `Follower`; the other states are reached through
 transitions. The transition consumes `self` and returns the next typed state, reusing the same
-`node_id`, shared `term`, `log`, `storage`, `cluster client`, and `job` `registry`.
+`node_id`, shared `term`, `log`, `storage`, and `cluster client`.
 
 `State::into_*` is a pure value conversion. A transition becomes visible only when
 `NodeSupervisor` commits it to the `ArcSwap`; the supervisor then stops the jobs of the old role and
@@ -152,6 +154,17 @@ An election works as follows:
 - If enough peers voted for the same candidate, node transitions to a `State<Leader>`. Otherwise it returns to a
   `State<Follower>` with no known leader, and the election may be retried by the countdown job.
   Leader assigned later with subsequent `heartbeat` messages
+- A vote reply only counts while its term still equals the node's current term. If a vote request for
+  a higher term arrives while the replies are in flight, that term is adopted and the pending
+  replies for the old term are dropped, so a candidate cannot win an election it no longer holds.
+- A won quorum is re-checked against the term the election started in before the leader state is
+  installed. If the node adopted a higher term in the meantime, the win is discarded and the
+  candidate steps back to a follower instead of leading a term it never won.
+- Inbound vote requests are handled by `NodeSupervisor::process_vote`, which takes the transition
+  lock. A vote that arrives while an election is in flight waits for that election to be committed,
+  then is answered against the role it installed: a winning candidate becomes leader and steps down
+  to a follower for the higher term in the same transition sequence. This is what makes the term
+  check above deterministic rather than a race that the caller has to win.
 
 ```mermaid
 sequenceDiagram
@@ -194,9 +207,18 @@ A leader periodically broadcasts a `HeartbeatRequest` containing its last change
 receiving node, `NodeSupervisor::process_heartbeat` decides whether anything besides the election
 deadline has to change: a steady-state follower heartbeat re-arms the countdown without the
 transition lock, while a heartbeat with a new term or leader, or one that finds the follower behind,
-takes the lock, merges the term upwards, records the sender as leader, and compares the leader's
-cursor with its own log. If the follower is behind, it registers a one-shot `LogReplicationJob` that
-pulls commands from the leader in chunks until the cursor stops moving.
+takes the lock. `State<Follower>::process_heartbeat` merges the term upwards and records the sender
+as the leader; a heartbeat in the current term is accepted only from the leader that term already
+installed, so a different sender — or any sender while no leader is known for that term — is
+rejected. The supervisor then builds and starts the catch-up round, because job wiring is
+its responsibility, not the state's. The commit registers a one-shot `LogReplicationJob` that pulls
+commands from the leader in chunks until the cursor stops moving.
+
+The round is bound to the leader it dials and to the local cursor it was created with. Every commit on
+the locked path (re)starts it: a round that is already in flight is replaced, and a round that is not
+needed asks the leader for entries after the local cursor and stops on the empty reply. That costs one
+rare request and keeps the commit free of job-registry and cursor checks; the lock-free path already
+keeps steady-state heartbeats away from it.
 
 ```mermaid
 sequenceDiagram
@@ -228,12 +250,10 @@ sequenceDiagram
         end
         Supervisor->>Follower: clone, fetch_max(term), record leader
         Supervisor->>Handle: store updated follower
-        opt local log is behind
-            Follower->>Jobs: register_and_start(LogReplicationJob)
-            Rep->>Cluster: ask_for_log(cursor, chunk_size)
-            Cluster-->>Rep: commands + next cursor
-            Rep->>Log: push_all(commands)
-        end
+        Follower->>Jobs: register_and_start(LogReplicationJob)
+        Rep->>Cluster: ask_for_log(cursor, chunk_size)
+        Cluster-->>Rep: commands + next cursor
+        Rep->>Log: push_all(commands)
         Supervisor->>Jobs: re-arm ElectionCountdown
     end
 ```
@@ -344,7 +364,7 @@ which makes a single-node cluster usable.
 | Module | Contents |
 | --- | --- |
 | `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions and role-scoped operations live here. |
-| `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, and owns the role-to-job wiring. |
+| `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, and builds, starts, and stops the role jobs. |
 | `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, and `LogReplicationJob`. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, commit, log, and vote payloads. |
@@ -434,40 +454,44 @@ use rafty::job::registry::JobRegistry;
 use rafty::node_state::{Node, NodeId, State, states::Follower};
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
 
-// The registry is shared by the state and the supervisor.
+// The registry is owned by the supervisor. The state has no job machinery.
 let jobs = Arc::new(JobRegistry::from_current());
 
 let log = Arc::new(KvLog::default());         // your CommandLog from step 1
 let storage = Arc::new(KvStorage::default()); // your Storage from step 1
 
-// The node state and the supervisor share one config allocation: the state
-// reads `replication_chunk_size`, the supervisor reads the timing fields.
+// The config is the supervisor's: it reads the timing fields and the
+// replication chunk size for the rounds it starts.
 let config = Arc::new(NodeConfig::default());
 
 // All nodes start as followers. The type argument is required because the
 // state parameter cannot be inferred from the constructor arguments.
 let follower = State::<Follower>::new(
     NodeId::new("node1"),
-    cluster,
-    log,
-    storage.clone(),
-    Arc::clone(&jobs),
-    Arc::clone(&config),
+    Arc::clone(&cluster),
+    Arc::clone(&log),
+    Arc::clone(&storage),
 );
 
-// The caller owns the shared handle and injects it. The supervisor does not
-// expose its dependencies back to the caller.
+// The caller owns the shared handles and injects them: the supervisor builds
+// the catch-up round from the same client and log the state uses.
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
-let supervisor = NodeSupervisor::new(Arc::clone(&node), Arc::clone(&jobs), config);
+let supervisor = NodeSupervisor::new(
+    Arc::clone(&node),
+    Arc::clone(&jobs),
+    config,
+    cluster,
+    log,
+);
 ```
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
 
-`NodeSupervisor` is the component that replaces the node state. Keep the `Arc<ArcSwap<Node>>` and
-`Arc<JobRegistry>` handles you injected; do not create a second node handle and swap it yourself,
-because that would bypass job lifecycle management. `supervisor.load()` returns a snapshot of the
-current role.
+`NodeSupervisor` is the component that replaces the node state. Keep the `Arc<ArcSwap<Node>>`,
+`Arc<JobRegistry>`, `Arc<ClusterClient>` and `Arc<dyn CommandLog>` handles you injected; do not create
+a second node handle and swap it yourself, because that would bypass job lifecycle management.
+`supervisor.load()` returns a snapshot of the current role.
 
 ### 4. Start the follower jobs
 
@@ -479,15 +503,13 @@ supervisor.start().await?;
 `HeartbeatPollingJob`. Calling it again replaces the previous run. The countdown's range and
 the heartbeat period come from `NodeConfig`.
 
-### 5. Run an election and switch to leader jobs
+### 5. Let the countdown run an election
 
-```rust
-supervisor.campaign().await?;
-```
-
-`campaign` stops the follower jobs, installs the candidate state, runs one election, and then
-installs either the leader state (starting heartbeats) or the follower state (starting a fresh
-countdown). Calling it on a non-follower returns an error.
+There is no separate "campaign" entry point: elections are triggered by the countdown that `start`
+installed. When its deadline passes, `ElectionCountdownJob` calls the supervisor's
+`run_election_from_countdown`, which stops the follower jobs, installs the candidate state, runs one
+election, and then installs either the leader state (starting heartbeats) or the follower state. A
+won election ends the countdown; a lost one leaves the same run timing the next attempt.
 
 When a leader must step down, use:
 
@@ -495,10 +517,12 @@ When a leader must step down, use:
 supervisor.step_down(leader_id).await?;
 ```
 
-This stops heartbeat polling, stops any replication job, installs a follower that follows
-`leader_id`, and restarts the countdown. The explicit `State::into_candidate` /
-`start_election` / `into_follower` methods still exist, but they are pure state conversions: they
-do not start or stop jobs.
+From a candidate or a leader this stops heartbeat polling, stops any replication job, installs a
+follower that follows `leader_id`, and starts a fresh countdown; called on a follower it only
+records the new leader. In both cases the commit re-registers the catch-up round for `leader_id`,
+because the round is bound to the leader it dials. The explicit `State::into_candidate` /
+`start_election` / `into_follower` methods still exist, but they are pure state conversions: they do
+not start or stop jobs.
 
 ### 6. Write and commit through a leader
 
@@ -544,15 +568,20 @@ supervisor.process_heartbeat(heartbeat).await?;
 
 A heartbeat older than the local term is rejected for every role before any state is touched. For a
 steady-state follower — same term, sender already recorded as leader, no catch-up to start — the call only
-re-arms the election countdown: no transition lock and no write to the shared node. Otherwise, under
-the transition lock, a follower records the leader and starts log replication when its log is behind,
-while a candidate or leader steps down to a follower that follows the sender; the countdown is
-re-armed in both cases.
+re-arms the election countdown: no transition lock and no write to the shared node. A heartbeat in the
+follower's current term from another sender is rejected and changes nothing. Otherwise, under
+the transition lock, a follower merges the term and records the sender as leader, while a candidate or
+leader steps down to a follower that follows the sender; the countdown is re-armed in both cases.
+Because job wiring belongs to the supervisor, the commit then builds and registers the catch-up
+round for the leader the heartbeat installed — from the same cluster client and log the state was
+given, the leader id stored in the follower, and its live term handle. A round that is not needed
+stops on the leader's empty reply.
 
-The raw `State<Follower>::process_heartbeat` remains available for tests and for code that owns
-the state directly. It takes the replication chunk size from the `NodeConfig` injected into the
-state, does not reset the countdown and does not stop role jobs, so a production loop should use
-the supervisor.
+The raw `State<Follower>::process_heartbeat` only merges the term and records the leader: it does not
+reset the countdown, does not start or stop jobs, and does not step a candidate or leader down. A
+heartbeat at the current term is rejected unless it comes from the installed leader; a follower that
+participated in a term without ending up with a leader rejects a heartbeat at that term as well and
+waits for a newer term. Use the supervisor for the managed path.
 
 `Node` has no interior mutability. If you must mutate a raw state, clone it from the handle, mutate
 the clone, and commit it with `ArcSwap::compare_and_swap`; then update the job set yourself. The
@@ -597,18 +626,21 @@ jobs.register_and_start(Arc::new(MyJob));
 | Method | Effect |
 | --- | --- |
 | `start()` | Installs the jobs of the current role. Replaces existing runs. |
-| `campaign()` | Follower -> candidate -> election -> leader or follower. |
-| `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown. |
-| `process_heartbeat(request)` | Resets the countdown, starts replication if needed, or steps down on an equal/newer term. A steady-state follower heartbeat (same term and leader, no catch-up) is served without the transition lock; a stale term is rejected before any path is chosen. |
+| `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown; the catch-up round is re-registered for `leader_id`. |
+| `process_heartbeat(request)` | Resets the countdown, (re)starts the catch-up round, or steps down on an equal/newer term. Every commit on the locked path re-registers the round for the leader it installed; a round that is not needed stops on the leader's empty reply. A steady-state follower heartbeat (same term and leader, no catch-up) is served without the transition lock; a stale term is rejected before any path is chosen. |
+| `process_vote(request)` | Answers an inbound vote request under the transition lock. A leader that sees a higher term steps down to a leaderless follower before granting; a vote for its own term is denied. A request that arrives during an election waits for the election to commit. |
 | `send_heartbeat()` | Sends one heartbeat if the node is still leader; `Ok(false)` means it stepped down. |
 | `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for matching the current role. |
+
+Elections are not part of the public surface: `run_election_from_countdown` is crate-internal and only
+the countdown job calls it.
 
 ## State operations reference
 
 | State | Construction / transitions | Role operations |
 | --- | --- | --- |
-| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower`<br/>- `State<Leader>::into_follower` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `push`<br/>- `commit`<br/>- `vote`<br/>- `into_candidate` |
-| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `vote`<br/>- `into_leader`<br/>- `into_follower` |
+| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower`<br/>- `State<Leader>::into_follower` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `push`<br/>- `commit`<br/>- `process_vote`<br/>- `into_candidate` |
+| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` |
 | `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on succes of `start_election` | - `push`<br/>- `commit`<br/>- `send_heartbeat`<br/>- `into_follower` |
 
 `Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
@@ -679,8 +711,10 @@ This is the honest baseline, not a roadmap promise:
   down on an equal or newer term. The raw `State` API exposes no inbound-heartbeat handling for a
   leader, so callers that bypass the supervisor still need an explicit `into_follower`.
 - **Raw `State` still has manual wiring.** `State<Follower>::process_heartbeat` does not reset the
-  countdown, and `State::into_*` does not start or stop jobs. Use `NodeSupervisor` for the managed
-  path; the raw methods are building blocks for tests and custom orchestration.
+  countdown, and the state cannot start a job at all: it has no registry and no config, so a caller
+  that bypasses the supervisor must build and register the jobs itself. `State::process_vote` does not
+  take the transition lock, and `State::into_*` does not start or stop jobs. Use `NodeSupervisor` for
+  the managed path; the raw methods are building blocks for tests and custom orchestration.
 - **Writes are not fully safe yet.** Follower `push`/`commit` apply locally without forwarding.
   Leader `push` logs before the broadcast succeeds, and `commit` broadcasts before applying
   locally. There are no retries or rollback paths.

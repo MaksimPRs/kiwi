@@ -17,10 +17,14 @@
 
 use crate::job::election_countdown::ElectionCountdownJob;
 use crate::job::heartbeat_polling::HeartbeatPollingJob;
+use crate::job::log_replication::LogReplicationJob;
 use crate::job::registry::{JobKey, JobRegistry};
-use crate::node_state::states::{Candidate, Leader, StateOption};
+use crate::log::CommandLog;
 use crate::node_state::{Node, NodeId, State, states::Follower};
+use crate::remote_node::ClusterClient;
 use crate::transport::model::common::HeartbeatRequest;
+use crate::transport::model::log::Cursor;
+use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Metadata, NodeAware};
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
@@ -28,7 +32,7 @@ use std::ops::Mul;
 use std::range::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -63,16 +67,26 @@ pub(crate) enum ElectionOutcome {
 pub struct NodeSupervisor {
     node: Arc<ArcSwap<Node>>,
     job_registry: Arc<JobRegistry>,
+    cluster_nodes: Arc<ClusterClient>,
+    log: Arc<dyn CommandLog>,
     config: Arc<NodeConfig>,
     /// Synchronizes every writer of `node`.
     transition: Mutex<()>,
 }
 
 impl NodeSupervisor {
-    pub fn new(node: Arc<ArcSwap<Node>>, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> Self {
+    pub fn new(
+        node: Arc<ArcSwap<Node>>,
+        jobs: Arc<JobRegistry>,
+        config: Arc<NodeConfig>,
+        cluster_nodes: Arc<ClusterClient>,
+        log: Arc<dyn CommandLog>,
+    ) -> Self {
         Self {
             node,
             job_registry: jobs,
+            cluster_nodes,
+            log,
             config,
             transition: Mutex::new(()),
         }
@@ -92,12 +106,12 @@ impl NodeSupervisor {
 
         match &*current {
             Node::Follower(_) => {
-                self.stop_jobs(&[JobKey::HeartbeatPooling, JobKey::LogReplication], None)
+                self.stop_jobs(&[JobKey::HeartbeatPooling, JobKey::LogReplication])
                     .await;
                 self.start_countdown();
             }
             Node::Leader(_) => {
-                self.stop_jobs(&[JobKey::ElectionCountdown, JobKey::LogReplication], None)
+                self.stop_jobs(&[JobKey::ElectionCountdown, JobKey::LogReplication])
                     .await;
                 self.start_heartbeat();
             }
@@ -109,46 +123,65 @@ impl NodeSupervisor {
         Ok(())
     }
 
-    /// Runs one election from the current follower state.
-    ///
-    /// On success the node is a leader and the heartbeat job is running. On
-    /// failure the node is a follower again and a fresh countdown is scheduled.
-    pub async fn campaign(self: &Arc<Self>) -> Result<()> {
-        match self.run_election(None).await {
-            ElectionOutcome::Won => Ok(()),
-            ElectionOutcome::Lost => Err(anyhow!("election failed")),
-            ElectionOutcome::NotFollower => Err(anyhow!("node is not a follower")),
-        }
-    }
-
     /// Installs a follower state known to follow `leader_id` and restarts the
     /// election countdown. Works from every role.
+    ///
+    /// This is the demotion path that does not need a heartbeat: a leader can
+    /// yield the role without another node having to claim it.
     pub async fn step_down(self: &Arc<Self>, leader_id: NodeId) -> Result<()> {
         let _guard = self.transition.lock().await;
         let current = self.load();
 
-        let follower = match &*current {
+        match &*current {
+            // The follower is updated in place: its countdown keeps running, and
+            // the commit re-registers the catch-up round for the leader it
+            // follows now, because the round is bound to the leader it dials.
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
                 follower.set_leader(leader_id);
-                follower
+                self.commit_follower(follower, &_guard);
             }
-            Node::Candidate(candidate) => candidate.clone().into_follower(leader_id),
-            Node::Leader(leader) => leader.clone().into_follower(leader_id),
-        };
-
-        self.stop_jobs(
-            &[
-                JobKey::HeartbeatPooling,
-                JobKey::LogReplication,
-                JobKey::ElectionCountdown,
-            ],
-            None,
-        )
-        .await;
-        self.node.store(Arc::new(Node::Follower(follower)));
-        self.start_countdown();
+            Node::Candidate(candidate) => {
+                let follower = candidate.clone().into_follower(leader_id);
+                self.install_follower(follower, &_guard).await;
+            }
+            Node::Leader(leader) => {
+                let follower = leader.clone().into_follower(leader_id);
+                self.install_follower(follower, &_guard).await;
+            }
+        }
         Ok(())
+    }
+
+    /// Handles an inbound vote request for every role.
+    ///
+    /// Votes take the transition lock for every role, including a follower that
+    /// only advances its term: the term is what an election counts against, so
+    /// a vote that slips in between the quorum and the leader install would
+    /// void an election the node has already won.
+    pub async fn process_vote(
+        self: &Arc<Self>,
+        request: ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>> {
+        let _guard = self.transition.lock().await;
+        let node = self.load();
+        let Metadata { node_id, term } = request.metadata;
+
+        match &*node {
+            Node::Follower(follower) => follower.process_vote(node_id, term),
+            Node::Candidate(candidate) => candidate.process_vote(node_id, term),
+            Node::Leader(leader) if term > leader.term() => {
+                let follower = leader.clone().into_follower_without_leader();
+                let response = follower.process_vote(node_id, term);
+                self.install_follower(follower, &_guard).await;
+                response
+            }
+            Node::Leader(leader) => Ok(ClusterMessage::new(
+                leader.node_id().clone(),
+                leader.term(),
+                VoteResponse { voted: false },
+            )),
+        }
     }
 
     /// Handles an inbound heartbeat for every role.
@@ -170,7 +203,7 @@ impl NodeSupervisor {
         if let Node::Follower(follower) = &*node {
             // Steady-state heartbeat: no term, leader or log change, and the
             // validated snapshot is still the installed one.
-            if !follower.transition_required(&request) && Arc::ptr_eq(&node, &self.load()) {
+            if !self.transition_required(follower, &request) && Arc::ptr_eq(&node, &self.load()) {
                 self.reset_or_start_countdown();
                 return Ok(());
             }
@@ -191,38 +224,34 @@ impl NodeSupervisor {
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
                 follower.process_heartbeat(request)?;
-                self.node.store(Arc::new(Node::Follower(follower)));
-                self.reset_or_start_countdown();
+                self.commit_follower(follower, &_guard);
             }
             Node::Candidate(candidate) => {
-                self.transit_to_follower(request, candidate, State::<Candidate>::into_follower)
-                    .await?
+                let mut follower = candidate.clone().into_follower(request.node_id().clone());
+                follower.process_heartbeat(request)?;
+                self.install_follower(follower, &_guard).await;
             }
             Node::Leader(leader) => {
-                self.transit_to_follower(request, leader, State::<Leader>::into_follower)
-                    .await?
+                let mut follower = leader.clone().into_follower(request.node_id().clone());
+                follower.process_heartbeat(request)?;
+                self.install_follower(follower, &_guard).await;
             }
         }
         Ok(())
     }
 
-    /// Steps a candidate or leader down to a follower that follows the sender.
-    ///
-    /// The caller must hold the transition lock: `state` is the state loaded
-    /// under that lock.
-    async fn transit_to_follower<T: StateOption>(
-        self: &Arc<Self>,
-        request: ClusterMessage<HeartbeatRequest>,
-        state: &State<T>,
-        into: fn(State<T>, NodeId) -> State<Follower>,
-    ) -> Result<()> {
-        Self::reject_stale_heartbeat(state.term(), request.metadata.term)?;
-        state.merge_term(request.metadata.term);
-        self.accept_heartbeat_after_step_down(
-            into(state.clone(), request.node_id().clone()),
-            request,
-        )
-        .await
+    /// `true` when the heartbeat changes something the shared node or the job
+    /// set depends on, so serving it without the transition lock is unsafe: a
+    /// new term, a different leader, or a catch-up round that has not started.
+    fn transition_required(
+        &self,
+        follower: &State<Follower>,
+        request: &ClusterMessage<HeartbeatRequest>,
+    ) -> bool {
+        request.metadata.term != follower.term()
+            || follower.leader_id().as_ref() != Some(request.node_id())
+            || (!self.job_registry.is_running(JobKey::LogReplication)
+                && self.local_cursor() < request.last_change)
     }
 
     /// Sends one heartbeat if this node is still the leader.
@@ -239,11 +268,10 @@ impl NodeSupervisor {
         Ok(true)
     }
 
-    pub(crate) async fn run_election_from_countdown(self: &Arc<Self>) -> ElectionOutcome {
-        self.run_election(Some(JobKey::ElectionCountdown)).await
-    }
-
-    async fn run_election(self: &Arc<Self>, origin: Option<JobKey>) -> ElectionOutcome {
+    /// On success the node is a leader and the heartbeat job is running. On
+    /// failure the node is a follower again. The countdown job is the caller and
+    /// is deliberately absent from the stop list: it survives both outcomes
+    pub(crate) async fn run_election(self: &Arc<Self>) -> ElectionOutcome {
         let _guard = self.transition.lock().await;
         let current = self.load();
         let Node::Follower(follower) = &*current else {
@@ -251,15 +279,8 @@ impl NodeSupervisor {
         };
         let follower = follower.clone();
 
-        self.stop_jobs(
-            &[
-                JobKey::ElectionCountdown,
-                JobKey::HeartbeatPooling,
-                JobKey::LogReplication,
-            ],
-            origin,
-        )
-        .await;
+        self.stop_jobs(&[JobKey::HeartbeatPooling, JobKey::LogReplication])
+            .await;
 
         let candidate = follower.into_candidate();
         self.node
@@ -273,40 +294,62 @@ impl NodeSupervisor {
             }
             Err(follower) => {
                 self.node.store(Arc::new(Node::Follower(follower)));
-                if origin != Some(JobKey::ElectionCountdown) {
-                    self.start_countdown();
-                }
                 ElectionOutcome::Lost
             }
         }
     }
 
-    async fn accept_heartbeat_after_step_down(
+    /// Stops the jobs of the role the node leaves, then commits the follower.
+    ///
+    /// All the changes have already been applied to `follower`, a detached clone,
+    /// so the stop cannot kill work the message started. The commit runs after
+    /// the stop and is what starts the follower's work.
+    async fn install_follower(
         self: &Arc<Self>,
-        mut follower: State<Follower>,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<()> {
-        self.stop_jobs(
-            &[
-                JobKey::HeartbeatPooling,
-                JobKey::LogReplication,
-                JobKey::ElectionCountdown,
-            ],
-            None,
-        )
+        follower: State<Follower>,
+        _guard: &MutexGuard<'_, ()>,
+    ) {
+        self.stop_jobs(&[
+            JobKey::HeartbeatPooling,
+            JobKey::LogReplication,
+            JobKey::ElectionCountdown,
+        ])
         .await;
-
-        follower.process_heartbeat(request)?;
-        self.node.store(Arc::new(Node::Follower(follower)));
-        self.start_countdown();
-        Ok(())
+        self.commit_follower(follower, _guard);
     }
 
-    /// Rejects a heartbeat whose term is older than the node's.
+    fn commit_follower(self: &Arc<Self>, follower: State<Follower>, _guard: &MutexGuard<()>) {
+        self.node.store(Arc::new(Node::Follower(follower.clone())));
+        self.reset_or_start_countdown();
+        self.start_replication(&follower);
+    }
+
+    /// Starts a catch-up round against the leader `follower` follows.
     ///
-    /// The term is shared by every role state and only grows, so this check
-    /// needs no transition lock. The locked path repeats it because an election
-    /// can advance the term between this read and the commit.
+    /// The round is bound to the leader it dials and to the local cursor it is
+    /// created with, so starting a new one replaces any round in progress:
+    /// `register_and_start` fences the old context and aborts its driver.
+    fn start_replication(&self, follower: &State<Follower>) {
+        let Some(leader_id) = follower.leader_id() else {
+            return;
+        };
+        let replication = LogReplicationJob::new(
+            Arc::clone(&self.cluster_nodes),
+            Arc::clone(&self.log),
+            self.local_cursor(),
+            follower.term_handle(),
+            follower.node_id().clone(),
+            leader_id,
+            self.config.replication_chunk_size,
+        );
+        self.job_registry.register_and_start(Arc::new(replication));
+    }
+
+    /// Cursor of the last local log entry, or initial value for an empty log.
+    fn local_cursor(&self) -> Cursor {
+        self.log.get_last_change().unwrap_or_default()
+    }
+
     fn reject_stale(node: &Node, request_metadata: &Metadata) -> Result<()> {
         let local_term = match node {
             Node::Follower(state) => state.term(),
@@ -350,11 +393,9 @@ impl NodeSupervisor {
         self.job_registry.register_and_start(job);
     }
 
-    async fn stop_jobs(&self, keys: &[JobKey], origin: Option<JobKey>) {
+    async fn stop_jobs(&self, keys: &[JobKey]) {
         for &key in keys {
-            if Some(key) != origin {
-                self.job_registry.stop(key).await;
-            }
+            self.job_registry.stop(key).await;
         }
     }
 }

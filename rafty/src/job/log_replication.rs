@@ -3,9 +3,8 @@ use crate::log::CommandLog;
 use crate::node_state::NodeId;
 use crate::remote_node::ClusterClient;
 use crate::transport::model::ClusterMessage;
-use crate::transport::model::log::LogReplicationRequest;
+use crate::transport::model::log::{Cursor, LogReplicationRequest};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use log::warn;
 use std::ops::Sub;
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use std::time::Duration;
 pub struct LogReplicationJob {
     cluster_client: Arc<ClusterClient>,
     log: Arc<dyn CommandLog>,
-    since: DateTime<Utc>,
+    from: Cursor,
     term: Arc<AtomicU64>,
     node_id: NodeId,
     leader_id: NodeId,
@@ -32,8 +31,8 @@ impl Job for LogReplicationJob {
             return Control::Done;
         }
 
-        let mut prev_cursor = self.since.sub(INITIAL_SHIFT);
-        let mut curr_cursor = self.since;
+        let mut prev_cursor = self.from.sub(INITIAL_SHIFT);
+        let mut curr_cursor = self.from;
         while prev_cursor < curr_cursor {
             let request = LogReplicationRequest {
                 cursor_from: curr_cursor,
@@ -75,7 +74,7 @@ impl LogReplicationJob {
     pub fn new(
         cluster_client: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
-        since: DateTime<Utc>,
+        since: Cursor,
         term: Arc<AtomicU64>,
         node_id: NodeId,
         leader_id: NodeId,
@@ -84,7 +83,7 @@ impl LogReplicationJob {
         Self {
             cluster_client,
             log,
-            since,
+            from: since,
             term,
             node_id,
             leader_id,

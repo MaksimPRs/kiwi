@@ -60,6 +60,20 @@ pub async fn settle() {
     }
 }
 
+/// Yields until `condition` holds.
+///
+/// The test task stays runnable throughout, so this never advances a paused clock:
+/// it only gives spawned tasks a chance to make progress.
+pub async fn wait_until(mut condition: impl FnMut() -> bool) {
+    for _ in 0..1024 {
+        if condition() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition did not hold in time");
+}
+
 // ---------------------------------------------------------------------------
 // Command log
 // ---------------------------------------------------------------------------
@@ -452,12 +466,23 @@ pub fn test_registry() -> Arc<JobRegistry> {
 pub type NodeHarness = (Arc<NodeSupervisor>, Arc<JobRegistry>, Arc<ArcSwap<Node>>);
 
 /// Injects the shared node handle and job registry into a new supervisor.
-pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> NodeHarness {
+///
+/// The supervisor gets the same cluster client and log the state was built
+/// with: it constructs the catch-up round those handles belong to.
+pub fn harness(
+    node: Node,
+    jobs: Arc<JobRegistry>,
+    config: Arc<NodeConfig>,
+    cluster_nodes: Arc<ClusterClient>,
+    log: Arc<dyn CommandLog>,
+) -> NodeHarness {
     let handle = Arc::new(ArcSwap::from_pointee(node));
     let supervisor = Arc::new(NodeSupervisor::new(
         Arc::clone(&handle),
         Arc::clone(&jobs),
         config,
+        cluster_nodes,
+        log,
     ));
     (supervisor, jobs, handle)
 }
@@ -485,27 +510,8 @@ pub fn follower_state(
     log: Arc<dyn CommandLog>,
     storage: Arc<dyn Storage>,
     client: Arc<ClusterClient>,
-    registry: Arc<JobRegistry>,
 ) -> State<Follower> {
-    follower_state_with_config(
-        id,
-        log,
-        storage,
-        client,
-        registry,
-        Arc::new(NodeConfig::default()),
-    )
-}
-
-pub fn follower_state_with_config(
-    id: &str,
-    log: Arc<dyn CommandLog>,
-    storage: Arc<dyn Storage>,
-    client: Arc<ClusterClient>,
-    registry: Arc<JobRegistry>,
-    config: Arc<NodeConfig>,
-) -> State<Follower> {
-    State::<Follower>::new(node_id(id), client, log, storage, registry, config)
+    State::<Follower>::new(node_id(id), client, log, storage)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +592,98 @@ impl LeaderClient for ScriptedFollower {
     ) -> ClusterMessage<HeartbeatResponse> {
         unreachable!("scripted follower is only used for log replication")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vote relay
+// ---------------------------------------------------------------------------
+
+/// A peer that grants every vote and wakes a test-supplied waiter as soon as the
+/// request arrives.
+///
+/// This lets a test act while the reply is still on its way back to the candidate,
+/// instead of racing on timing.
+#[derive(Debug)]
+pub struct VoteRelay {
+    pub id: NodeId,
+    pub counters: Arc<Counters>,
+    asked: tokio::sync::Semaphore,
+}
+
+impl VoteRelay {
+    pub fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: node_id(id),
+            counters: Arc::new(Counters::default()),
+            asked: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    /// Resolves once a vote request has arrived; permits stay available, so a
+    /// late waiter observes earlier requests too.
+    pub async fn wait_until_asked(&self) {
+        self.asked
+            .acquire()
+            .await
+            .expect("the relay is never closed")
+            .forget();
+    }
+}
+
+#[async_trait]
+impl CandidateClient for VoteRelay {
+    async fn ask_for_vote(
+        &self,
+        request: &ClusterMessage<VoteRequest>,
+    ) -> ClusterMessage<VoteResponse> {
+        self.counters.votes.fetch_add(1, Ordering::SeqCst);
+        self.counters.record_term(request.metadata.term);
+        self.asked.add_permits(1);
+        ClusterMessage::new(
+            self.id.clone(),
+            request.metadata.term,
+            VoteResponse { voted: true },
+        )
+    }
+}
+
+#[async_trait]
+impl FollowerClient for VoteRelay {
+    async fn request_log(
+        &self,
+        _: ClusterMessage<LogReplicationRequest>,
+    ) -> ClusterMessage<LogReplicationResponse> {
+        unreachable!("the vote relay is only used for elections")
+    }
+}
+
+#[async_trait]
+impl LeaderClient for VoteRelay {
+    async fn send_payload(&self, _: &ClusterMessage<Command>) -> ClusterMessage<()> {
+        unreachable!("the vote relay is only used for elections")
+    }
+
+    async fn commit(&self, _: &ClusterMessage<CommitRequest>) -> ClusterMessage<CommitResponse> {
+        unreachable!("the vote relay is only used for elections")
+    }
+
+    async fn heartbeat(
+        &self,
+        _: &ClusterMessage<HeartbeatRequest>,
+    ) -> ClusterMessage<HeartbeatResponse> {
+        unreachable!("the vote relay is only used for elections")
+    }
+}
+
+/// Builds a client for `local` whose only peer is `relay`.
+pub fn vote_relay_client(local: &str, relay: Arc<VoteRelay>) -> Arc<ClusterClient> {
+    let id = relay.id.clone();
+    let remote = RemoteNode::new(relay.clone(), relay.clone(), relay);
+    Arc::new(ClusterClient::new(
+        node_id(local),
+        Arc::new(HashMap::from([(id, remote)])),
+        Duration::from_millis(40),
+    ))
 }
 
 pub fn scripted_client(leader: &str, scripted: Arc<ScriptedFollower>) -> Arc<ClusterClient> {
