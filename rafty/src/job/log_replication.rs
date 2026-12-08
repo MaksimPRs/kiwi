@@ -74,7 +74,7 @@ impl LogReplicationJob {
     pub fn new(
         cluster_client: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
-        since: Cursor,
+        from: Cursor,
         term: Arc<AtomicU64>,
         node_id: NodeId,
         leader_id: NodeId,
@@ -83,7 +83,7 @@ impl LogReplicationJob {
         Self {
             cluster_client,
             log,
-            from: since,
+            from,
             term,
             node_id,
             leader_id,
