@@ -3,7 +3,7 @@
 
 mod support;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rafty::job::registry::JobKey;
 use rafty::log::CommandLog;
 use rafty::node_state::Node;
@@ -11,6 +11,7 @@ use rafty::supervisor::NodeConfig;
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::vote::VoteRequest;
+use rstest::rstest;
 use support::*;
 
 use crate::test_registry;
@@ -513,25 +514,60 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
     jobs.shutdown().await;
 }
 
-/// A heartbeat that finds the local log behind starts the catch-up round.
+/// A repeated heartbeat repeats the follower's term and leader, so it is served
+/// without the transition lock; only a lagging cursor restarts the catch-up
+/// round that has already finished. The first heartbeat installs the leader and
+/// starts the round its transition owns.
+#[rstest]
+#[case::behind(Some(-5), Some(0), true)]
+#[case::at_cursor(Some(0), Some(0), false)]
+#[case::ahead(Some(5), Some(0), false)]
+#[case::leader_has_no_cursor(None, None, false)]
+#[case::fresh_follower(None, Some(0), true)]
 #[tokio::test(start_paused = true)]
-async fn a_lagging_heartbeat_starts_a_catch_up_round() {
+async fn a_repeated_heartbeat_starts_a_round_only_when_the_log_is_behind(
+    #[case] local_offset_ms: Option<i64>,
+    #[case] leader_offset_ms: Option<i64>,
+    #[case] starts_round: bool,
+) {
     let now = Utc::now();
+    let local_cursor = local_offset_ms.map(|offset| now + TimeDelta::milliseconds(offset));
+    let leader_cursor = leader_offset_ms.map_or_else(Default::default, |offset| {
+        now + TimeDelta::milliseconds(offset)
+    });
+    let log = match local_cursor {
+        Some(cursor) => FakeLog::with_last_change(cursor),
+        None => FakeLog::without_last_change(),
+    };
     let leader = Arc::new(Counters::default());
-    let (supervisor, jobs, _handle) = follower_supervisor(
-        FakeLog::with_last_change(now),
-        &[("leader", Arc::clone(&leader), Behavior::hanging())],
-    );
+    let (supervisor, jobs, _handle) =
+        follower_supervisor(log, &[("leader", Arc::clone(&leader), Behavior::approve())]);
     supervisor.start().await.unwrap();
     settle().await;
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, now + Duration::from_millis(1)))
+        .process_heartbeat(heartbeat_at("leader", 1, local_cursor.unwrap_or_default()))
         .await
         .unwrap();
-    wait_until(|| leader.log_requests.load(Ordering::SeqCst) == 1).await;
+    wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
+    assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
 
-    assert!(jobs.is_running(JobKey::LogReplication));
+    supervisor
+        .process_heartbeat(heartbeat_at("leader", 1, leader_cursor))
+        .await
+        .unwrap();
+
+    if starts_round {
+        wait_until(|| leader.log_requests.load(Ordering::SeqCst) == 2).await;
+    } else {
+        settle().await;
+    }
+
+    assert_eq!(
+        leader.log_requests.load(Ordering::SeqCst),
+        usize::from(starts_round) + 1,
+        "unexpected round for local cursor {local_offset_ms:?} and leader cursor {leader_offset_ms:?}"
+    );
 
     jobs.shutdown().await;
 }
@@ -601,12 +637,15 @@ async fn a_follower_heartbeat_re_registers_the_replication_round() {
 }
 
 /// The round asks for the configured chunk size, not a hardcoded one.
+#[rstest]
+#[case::custom(7)]
+#[case::default(1000)]
 #[tokio::test(start_paused = true)]
-async fn the_catch_up_round_uses_the_configured_chunk_size() {
+async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: usize) {
     let now = Utc::now();
     let leader = ScriptedFollower::new("leader");
     let config = Arc::new(NodeConfig {
-        replication_chunk_size: 7,
+        replication_chunk_size: chunk_size,
         ..NodeConfig::default()
     });
     let jobs = test_registry();
@@ -628,15 +667,26 @@ async fn the_catch_up_round_uses_the_configured_chunk_size() {
         .unwrap();
     wait_until(|| !leader.requests().is_empty()).await;
 
-    assert_eq!(leader.requests()[0].chunk_size, 7);
+    assert_eq!(leader.requests()[0].chunk_size, chunk_size);
 
     jobs.shutdown().await;
 }
 
 /// A heartbeat from a new leader must replace the catch-up round that was
-/// started for the previous one: the job is bound to the leader it dials.
+/// started for the previous one: the job is bound to the leader it dials, so the
+/// new round asks the new leader even when its cursor does not put the follower
+/// behind.
+#[rstest]
+#[case::lagging(Some(1))]
+#[case::caught_up(None)]
 #[tokio::test(start_paused = true)]
-async fn a_new_leader_replaces_the_in_flight_replication_round() {
+async fn a_new_leader_replaces_the_in_flight_replication_round(
+    #[case] current_offset_ms: Option<i64>,
+) {
+    let now = Utc::now();
+    let current_cursor = current_offset_ms.map_or_else(Default::default, |offset| {
+        now + TimeDelta::milliseconds(offset)
+    });
     let previous = Arc::new(Counters::default());
     let current = Arc::new(Counters::default());
     let (supervisor, jobs, _handle) = follower_with_two_leaders(&previous, &current);
@@ -650,39 +700,7 @@ async fn a_new_leader_replaces_the_in_flight_replication_round() {
     wait_until(|| previous.log_requests.load(Ordering::SeqCst) == 1).await;
 
     supervisor
-        .process_heartbeat(lagging_heartbeat("leader-b", 2))
-        .await
-        .unwrap();
-    wait_until(|| current.log_requests.load(Ordering::SeqCst) == 1).await;
-
-    assert_eq!(
-        previous.log_requests.load(Ordering::SeqCst),
-        1,
-        "the round bound to the previous leader must not be retried"
-    );
-    assert!(jobs.is_running(JobKey::LogReplication));
-
-    jobs.shutdown().await;
-}
-
-/// A new leader replaces the round in flight even when its own cursor does not
-/// put the follower behind: the round was bound to the previous leader.
-#[tokio::test(start_paused = true)]
-async fn a_new_leader_replaces_the_round_even_without_lag() {
-    let previous = Arc::new(Counters::default());
-    let current = Arc::new(Counters::default());
-    let (supervisor, jobs, _handle) = follower_with_two_leaders(&previous, &current);
-    supervisor.start().await.unwrap();
-    settle().await;
-
-    supervisor
-        .process_heartbeat(lagging_heartbeat("leader-a", 1))
-        .await
-        .unwrap();
-    wait_until(|| previous.log_requests.load(Ordering::SeqCst) == 1).await;
-
-    supervisor
-        .process_heartbeat(heartbeat_at("leader-b", 2, Default::default()))
+        .process_heartbeat(heartbeat_at("leader-b", 2, current_cursor))
         .await
         .unwrap();
     wait_until(|| current.log_requests.load(Ordering::SeqCst) == 1).await;

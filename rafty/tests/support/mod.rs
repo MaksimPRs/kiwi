@@ -682,7 +682,7 @@ pub fn vote_relay_client(local: &str, relay: Arc<VoteRelay>) -> Arc<ClusterClien
     let remote = RemoteNode::new(relay.clone(), relay.clone(), relay);
     Arc::new(ClusterClient::new(
         node_id(local),
-        Arc::new(HashMap::from([(id, remote)])),
+        Arc::new(DashMap::from_iter([(id, remote)])),
         Duration::from_millis(40),
     ))
 }
