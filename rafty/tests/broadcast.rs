@@ -35,7 +35,7 @@ fn write() -> ClusterMessage<Command> {
 }
 
 #[tokio::test]
-async fn empty_cluster_reach_quorum_with_itself() {
+async fn single_node_cluster_reach_quorum_with_itself() {
     let term = AtomicU64::new(1);
     let client = cluster_client("node1", &[]);
 
@@ -47,21 +47,6 @@ async fn empty_cluster_reach_quorum_with_itself() {
             .is_ok()
     );
     assert!(client.push(write()).await.is_ok());
-}
-
-#[tokio::test]
-// #[ignore = "known bug: a single-node cluster has an empty peer set, so quorum is never reached"]
-async fn single_node_cluster_can_reach_quorum() {
-    let term = AtomicU64::new(1);
-    let client = cluster_client("node1", &[]);
-
-    assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
-    assert!(
-        client
-            .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
-            .await
-            .is_ok()
-    );
 }
 
 #[tokio::test]
@@ -184,7 +169,6 @@ async fn five_node_quorum_needs_two_remote_votes() {
 }
 
 #[tokio::test]
-// #[ignore = "known bug: broadcast_call has no timeout, so it waits forever when quorum is impossible"]
 async fn broadcast_without_quorum_terminates() {
     let approvals: Vec<_> = (0..3).map(|_| Arc::new(Counters::default())).collect();
     let hung_a = Arc::new(Counters::default());
@@ -229,11 +213,14 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
                 },
             ),
         )
-        .await
-        .expect("the leader is a known peer");
+        .await;
 
+    assert!(
+        response.is_ok(),
+        "the caller must call the leader specified in the first param"
+    );
     assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
-    assert!(response.commands.is_empty());
+    assert!(response.unwrap().commands.is_empty());
 }
 
 #[tokio::test]
@@ -255,33 +242,4 @@ async fn ask_for_log_fails_for_an_unknown_node() {
         .await;
 
     assert!(result.is_err());
-}
-
-#[tokio::test]
-async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
-    let leader = Arc::new(Counters::default());
-    let client = cluster_client(
-        "follower",
-        &[("leader", leader.clone(), Behavior::approve())],
-    );
-
-    let result = client
-        .ask_for_log(
-            node_id("leader"),
-            ClusterMessage::new(
-                node_id("follower"),
-                1,
-                LogReplicationRequest {
-                    cursor_from: Utc::now(),
-                    chunk_size: 10,
-                },
-            ),
-        )
-        .await;
-
-    assert!(
-        result.is_ok(),
-        "the caller must call the leader specified in the first param"
-    );
-    assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
 }

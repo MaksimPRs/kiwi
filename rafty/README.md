@@ -505,11 +505,11 @@ the heartbeat period come from `NodeConfig`.
 
 ### 5. Let the countdown run an election
 
-There is no separate "campaign" entry point: elections are triggered by the countdown that `start`
-installed. When its deadline passes, `ElectionCountdownJob` calls the supervisor's
-`run_election_from_countdown`, which stops the follower jobs, installs the candidate state, runs one
-election, and then installs either the leader state (starting heartbeats) or the follower state. A
-won election ends the countdown; a lost one leaves the same run timing the next attempt.
+Elections are triggered by the countdown that `start` installed jobs. When its deadline passes,
+`ElectionCountdownJob` calls the supervisor's `run_election_from_countdown`, which stops the
+follower jobs, installs the candidate state, runs one election, and then installs either the
+leader state (starting heartbeats) or the follower state. A won election ends the countdown; a
+lost one leaves the same run timing the next attempt.
 
 When a leader must step down, use:
 
@@ -521,8 +521,8 @@ From a candidate or a leader this stops heartbeat polling, stops any replication
 follower that follows `leader_id`, and starts a fresh countdown; called on a follower it only
 records the new leader. In both cases the commit re-registers the catch-up round for `leader_id`,
 because the round is bound to the leader it dials. The explicit `State::into_candidate` /
-`start_election` / `into_follower` methods still exist, but they are pure state conversions: they do
-not start or stop jobs.
+`start_election` / `into_follower` methods still exist, but they are pure state conversions: they
+do not start or stop jobs.
 
 ### 6. Write and commit through a leader
 
