@@ -189,7 +189,6 @@ pub mod membership {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ConfigurationAck {
-        pub accepted: bool,
         pub applied_index: u64,
         pub reason: Option<String>,
     }
@@ -197,7 +196,6 @@ pub mod membership {
     impl ConfigurationAck {
         pub fn accepted(applied_index: u64) -> Self {
             Self {
-                accepted: true,
                 applied_index,
                 reason: None,
             }
@@ -205,10 +203,13 @@ pub mod membership {
 
         pub fn rejected(applied_index: u64, reason: impl Into<String>) -> Self {
             Self {
-                accepted: false,
                 applied_index,
                 reason: Some(reason.into()),
             }
+        }
+
+        pub fn is_accepted(&self) -> bool {
+            self.reason.is_none()
         }
     }
 }

@@ -58,7 +58,7 @@ pub trait LeaderClient: Debug + Send + Sync {
     /// never form a quorum for a configuration change.
     async fn install_configuration(
         &self,
-        req: &ClusterMessage<ConfigurationBroadcast>,
+        req: &ClusterMessage<&ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
         ClusterMessage::new(
             req.node_id().clone(),
@@ -257,7 +257,7 @@ impl ClusterClient {
 
     /// Installs the authoritative configuration returned by the leader.
     pub fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<()> {
-        self.membership.install_snapshot(configuration.clone())?;
+        let configuration = self.membership.install_snapshot(configuration)?;
         self.reconcile_remotes(&configuration);
         Ok(())
     }
@@ -319,14 +319,14 @@ impl ClusterClient {
         if let Err(error) = self.membership.record_committed(broadcast.entry.clone()) {
             return ConfigurationAck::rejected(current.index, error.to_string());
         }
-        if let Err(error) = self
-            .membership
-            .install_snapshot(broadcast.configuration.clone())
-        {
-            return ConfigurationAck::rejected(current.index, error.to_string());
+        let installed_snapshot = self.membership.install_snapshot(expected);
+        match installed_snapshot {
+            Ok(snapshot) => {
+                self.reconcile_remotes(&snapshot);
+                ConfigurationAck::accepted(broadcast.configuration.index)
+            }
+            Err(error) => ConfigurationAck::rejected(current.index, error.to_string()),
         }
-        self.reconcile_remotes(&broadcast.configuration);
-        ConfigurationAck::accepted(broadcast.configuration.index)
     }
 
     /// Proposes, replicates and applies a membership change as leader.
@@ -343,14 +343,11 @@ impl ClusterClient {
         let current = self.membership.configuration();
         let next = current.applied(&change)?;
         let entry = ConfigurationEntry::new(next.index, term, change);
-        let message = ClusterMessage::new(
-            self.node_id.clone(),
-            term,
-            ConfigurationBroadcast {
-                entry: entry.clone(),
-                configuration: next.clone(),
-            },
-        );
+        let configuration_broadcast = ConfigurationBroadcast {
+            entry,
+            configuration: next,
+        };
+        let message = ClusterMessage::new(self.node_id.clone(), term, &configuration_broadcast);
 
         let quorum_configuration = Arc::clone(&current);
         let Some(quorum) = current.quorum_size() else {
@@ -365,7 +362,7 @@ impl ClusterClient {
         self.broadcast_call(
             &message,
             async |node, request| node.leader_client.install_configuration(request).await,
-            |ack| ack.accepted,
+            |ack| ack.is_accepted(),
             move |succeeded| {
                 succeeded
                     .filter(|id| quorum_configuration.is_voter(id))
@@ -377,11 +374,15 @@ impl ClusterClient {
         )
         .await?;
 
+        let ConfigurationBroadcast {
+            entry,
+            configuration,
+        } = configuration_broadcast;
         self.membership.record_committed(entry)?;
-        self.membership.install_snapshot(next.clone())?;
-        self.reconcile_remotes(&next);
+        let installed_configuration = self.membership.install_snapshot(configuration)?;
+        self.reconcile_remotes(&installed_configuration);
         drop(guard);
-        Ok(Arc::new(next))
+        Ok(installed_configuration)
     }
 
     fn begin_config_change(&self) -> Result<ConfigChangeGuard<'_>> {

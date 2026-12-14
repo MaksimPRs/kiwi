@@ -2,7 +2,7 @@
 
 mod support;
 
-use rafty::cluster::{ClusterMembership, ConfigChange, ConfigurationEntry};
+use rafty::cluster::{ClusterMember, ClusterMembership, ConfigChange, ConfigurationEntry};
 use rafty::node_state::{Node, State, states::Leader};
 use rafty::remote_node::ClusterClient;
 use rafty::transport::model::ClusterMessage;
@@ -32,9 +32,9 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
         "demo",
         0,
         &[
-            ("node1", "node1:1001", true),
-            ("node2", "node2:1002", true),
-            ("node3", "node3:1003", true),
+            ("node1", "node1:1001", ClusterMember::voter),
+            ("node2", "node2:1002", ClusterMember::voter),
+            ("node3", "node3:1003", ClusterMember::voter),
         ],
     );
     let client = cluster_client_with_configuration(
@@ -65,7 +65,7 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
 
     let ack = node.apply_configuration(&message);
     assert!(
-        ack.payload.accepted,
+        ack.payload.is_accepted(),
         "unexpected rejection: {:?}",
         ack.payload.reason
     );
@@ -75,7 +75,8 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
 
     // Retries of the same entry are accepted and do not advance the index.
     let replay = node.apply_configuration(&message);
-    assert!(replay.payload.accepted);
+    assert!(replay.payload.is_accepted());
+    assert_eq!(ack.metadata.term, 4);
     assert_eq!(client.configuration().index, 1);
 
     // Skipping an entry is rejected: membership would otherwise miss a change.
@@ -93,11 +94,11 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
             configuration: client.configuration().as_ref().clone(),
         },
     );
-    assert!(!node.apply_configuration(&gap).payload.accepted);
+    assert!(!node.apply_configuration(&gap).payload.is_accepted());
 
     // A message from an older term is rejected without touching membership.
     let stale = ClusterMessage::new(node_id("node3"), 1, gap.payload.clone());
-    assert!(!node.apply_configuration(&stale).payload.accepted);
+    assert!(!node.apply_configuration(&stale).payload.is_accepted());
 }
 
 #[tokio::test]

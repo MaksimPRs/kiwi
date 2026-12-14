@@ -211,8 +211,8 @@ impl<S: StateOption> State<S> {
         )
     }
 
-    pub fn cluster_nodes(&self) -> &Arc<ClusterClient> {
-        &self.cluster_nodes
+    pub fn cluster_nodes(&self) -> Arc<ClusterClient> {
+        Arc::clone(&self.cluster_nodes)
     }
 
     pub fn configuration(&self) -> Arc<ClusterConfiguration> {

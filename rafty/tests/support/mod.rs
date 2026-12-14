@@ -447,7 +447,7 @@ impl LeaderClient for Recorder {
 
     async fn install_configuration(
         &self,
-        request: &ClusterMessage<ConfigurationBroadcast>,
+        request: &ClusterMessage<&ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
         self.counters.configurations.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
@@ -739,21 +739,18 @@ pub fn address(value: &str) -> NodeAddress {
     value.parse().unwrap()
 }
 
+#[allow(clippy::type_complexity)]
 pub fn configuration(
     cluster: &str,
     index: u64,
-    members: &[(&str, &str, bool)],
+    members: &[(&str, &str, fn(NodeId, NodeAddress) -> ClusterMember)],
 ) -> ClusterConfiguration {
     ClusterConfiguration::new(
         cluster_id(cluster),
         index,
-        members.iter().map(|(id, addr, voter)| {
-            if *voter {
-                ClusterMember::voter(node_id(id), address(addr))
-            } else {
-                ClusterMember::learner(node_id(id), address(addr))
-            }
-        }),
+        members
+            .iter()
+            .map(|(id, addr, member_with)| member_with(node_id(id), address(addr))),
     )
     .unwrap()
 }
@@ -764,7 +761,7 @@ pub fn cluster_client_with_configuration(
     configuration: ClusterConfiguration,
     peers: &[(&str, Arc<Counters>, Behavior)],
 ) -> Arc<ClusterClient> {
-    let nodes = DashMap::new();
+    let nodes = DashMap::with_capacity(peers.len());
     for (id, counters, behavior) in peers {
         nodes.insert(
             node_id(id),

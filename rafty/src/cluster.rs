@@ -478,6 +478,8 @@ impl ClusterMembership {
         &self,
         snapshot: ClusterConfiguration,
     ) -> Result<Arc<ClusterConfiguration>> {
+        // TODO Possible data race: by the time current thread reaches store
+        // another thread might override the self.configuration
         let current = self.configuration();
         if snapshot.cluster_id != current.cluster_id {
             bail!(
@@ -527,10 +529,10 @@ impl ClusterMembership {
                 current.index + 1
             );
         }
-        let next = current.applied(&entry.change)?;
+        let next = Arc::new(current.applied(&entry.change)?);
         self.record_committed(entry)?;
-        self.configuration.store(Arc::new(next.clone()));
-        Ok(Arc::new(next))
+        self.configuration.store(Arc::clone(&next));
+        Ok(next)
     }
 }
 
