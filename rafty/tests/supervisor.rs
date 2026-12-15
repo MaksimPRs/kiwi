@@ -170,7 +170,7 @@ async fn step_down_stops_heartbeats_and_restarts_the_countdown() {
 
     assert_eq!(
         expect_follower(&supervisor.load()).leader_id(),
-        Some(node_id("leader-b"))
+        Some(&node_id("leader-b"))
     );
     assert!(
         !jobs.is_running(JobKey::HeartbeatPooling),
@@ -330,7 +330,7 @@ async fn in_flight_heartbeat_does_not_undo_step_down() {
 
         assert_eq!(
             expect_follower(&handle.load()).leader_id(),
-            Some(node_id("leader-b")),
+            Some(&node_id("leader-b")),
             "an in-flight heartbeat overwrote the leader chosen by step_down"
         );
 
@@ -354,7 +354,7 @@ async fn heartbeat_steps_down_a_leader_with_a_newer_term() {
     let follower = expect_follower(&handle.load());
     assert_eq!(
         follower.leader_id(),
-        Some(node_id("new-leader")),
+        Some(&node_id("new-leader")),
         "the leader must step down"
     );
     assert_eq!(follower.term(), 5);
@@ -436,7 +436,7 @@ async fn stale_heartbeat_does_not_change_the_role() {
         "unexpected error: {error}"
     );
     let follower = expect_follower(&supervisor.load());
-    assert_eq!(follower.leader_id(), Some(node_id("leader-a")));
+    assert_eq!(follower.leader_id(), Some(&node_id("leader-a")));
     assert_eq!(
         follower.term(),
         5,
@@ -471,7 +471,7 @@ async fn a_same_term_heartbeat_from_another_leader_is_rejected() {
     );
     assert_eq!(
         expect_follower(&handle.load()).leader_id(),
-        Some(node_id("leader-a")),
+        Some(&node_id("leader-a")),
         "the rejected heartbeat must not replace the installed leader"
     );
     assert!(jobs.is_running(JobKey::ElectionCountdown));
@@ -735,7 +735,7 @@ async fn step_down_retargets_the_catch_up_round() {
 
     assert_eq!(
         expect_follower(&handle.load()).leader_id(),
-        Some(node_id("leader-b"))
+        Some(&node_id("leader-b"))
     );
     assert!(jobs.is_running(JobKey::LogReplication));
 

@@ -55,13 +55,13 @@ async fn heartbeat_updates_on_leader_and_term(
     if let Some(leader) = assigned_leader.clone() {
         state.set_leader(leader);
     }
-    assert_eq!(state.leader_id(), assigned_leader);
+    assert_eq!(state.leader_id(), assigned_leader.as_ref());
 
     state
         .process_heartbeat(heartbeat(new_leader, term, Default::default()))
         .unwrap();
 
-    assert_eq!(state.leader_id(), Some(node_id(new_leader)));
+    assert_eq!(state.leader_id(), Some(&node_id(new_leader)));
     assert_eq!(state.term(), term);
 }
 
@@ -80,5 +80,51 @@ async fn heartbeat_with_a_lower_term_is_rejected() {
             .is_err()
     );
 
-    assert_eq!(state.leader_id(), Some(node_id("leader")));
+    assert_eq!(state.leader_id(), Some(&node_id("leader")));
+}
+
+/// A heartbeat in the current term must come from the leader that term
+/// installed: another sender is rejected instead of replacing it.
+#[tokio::test]
+async fn heartbeat_in_the_current_term_from_another_leader_is_rejected() {
+    let mut state = follower();
+    state
+        .process_heartbeat(heartbeat("leader-a", 4, Default::default()))
+        .unwrap();
+
+    let error = state
+        .process_heartbeat(heartbeat("impostor", 4, Default::default()))
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("does not match"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(state.leader_id(), Some(&node_id("leader-a")));
+}
+
+/// A node that took part in a term without ending up with a leader — a lost
+/// election, or a step-down for a vote — rejects a heartbeat at that same term:
+/// the leader it follows next must belong to a newer term.
+#[tokio::test]
+async fn heartbeat_in_the_current_term_without_a_known_leader_is_rejected() {
+    let mut state = follower();
+    state
+        .process_heartbeat(heartbeat("leader-a", 2, Default::default()))
+        .unwrap();
+    let mut state = state
+        .into_candidate()
+        .into_leader()
+        .into_follower_without_leader();
+
+    let error = state
+        .process_heartbeat(heartbeat("leader-b", 2, Default::default()))
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("unknown"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(state.leader_id(), None);
+    assert_eq!(state.term(), 2);
 }
