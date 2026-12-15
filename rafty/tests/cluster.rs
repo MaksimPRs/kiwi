@@ -6,6 +6,7 @@ mod support;
 use rafty::cluster::{ClusterMember, ClusterMembership, ConfigChange, ConfigurationEntry};
 use rafty::job::join::JoinJob;
 use rafty::job::registry::{Control, Job, JobContext};
+use rafty::node_state::NodeId;
 use rafty::node_state::{Node, State, states::Leader};
 use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeFactory};
 use rafty::transport::model::ClusterMessage;
@@ -140,7 +141,10 @@ async fn a_follower_redirects_the_joiner_to_its_leader() {
     let configuration = configuration(
         "demo",
         0,
-        &[("node1", "node1:1001", true), ("node2", "node2:1002", true)],
+        &[
+            ("node1", "node1:1001", ClusterMember::voter),
+            ("node2", "node2:1002", ClusterMember::voter),
+        ],
     );
     let client = cluster_client_with_configuration(
         "node1",
@@ -334,7 +338,7 @@ async fn a_learner_can_be_promoted_and_removed() {
 /// Builds a transport for a member discovered at runtime and records it.
 #[derive(Debug, Default)]
 struct RecordingFactory {
-    built: Mutex<Vec<(String, Arc<Counters>)>>,
+    built: Mutex<Vec<(NodeId, Arc<Counters>)>>,
 }
 
 #[async_trait]
@@ -344,7 +348,7 @@ impl RemoteNodeFactory for RecordingFactory {
         self.built
             .lock()
             .await
-            .push((member.id.to_string(), Arc::clone(&counters)));
+            .push((member.id.clone(), Arc::clone(&counters)));
         let recorder = Arc::new(Recorder {
             id: member.id.clone(),
             counters,
@@ -370,9 +374,9 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
         "demo",
         0,
         &[
-            ("node1", "node1:1001", true),
-            ("node2", "node2:1002", true),
-            ("node3", "node3:1003", true),
+            ("node1", "node1:1001", ClusterMember::voter),
+            ("node2", "node2:1002", ClusterMember::voter),
+            ("node3", "node3:1003", ClusterMember::voter),
         ],
     )));
     let client = Arc::new(
@@ -386,17 +390,18 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
     );
     let leader = leader_state(&client);
 
+    let node_id_to_join = node_id("node4");
     leader
-        .handle_join(join_request("demo", "node4", "node4:1004"))
+        .handle_join(join_request("demo", node_id_to_join.as_str(), "node4:1004"))
         .await
         .unwrap();
 
     let built = factory.built.lock().await;
     let (id, counters) = built
         .iter()
-        .find(|(id, _)| id == "node4")
+        .find(|(id, _)| id == &node_id_to_join)
         .expect("the new learner must get a transport");
-    assert_eq!(id, "node4");
+    assert_eq!(id, &node_id_to_join);
     assert_eq!(
         counters.configurations.load(Ordering::SeqCst),
         1,
@@ -432,9 +437,9 @@ async fn join_job_installs_the_configuration_returned_by_the_leader() {
         "demo",
         0,
         &[
-            ("node1", "node1:1001", true),
-            ("node2", "node2:1002", true),
-            ("node3", "node3:1003", true),
+            ("node1", "node1:1001", ClusterMember::voter),
+            ("node2", "node2:1002", ClusterMember::voter),
+            ("node3", "node3:1003", ClusterMember::voter),
         ],
     );
     let target = membership
@@ -480,11 +485,14 @@ async fn join_job_installs_the_configuration_returned_by_the_leader() {
 }
 
 #[tokio::test]
-async fn join_job_follows_a_redirect_and_retries_otherwise() {
+async fn join_job_follows_a_redirect_and_retries_afterwards() {
     let membership = configuration(
         "demo",
         0,
-        &[("node1", "node1:1001", true), ("node2", "node2:1002", true)],
+        &[
+            ("node1", "node1:1001", ClusterMember::voter),
+            ("node2", "node2:1002", ClusterMember::voter),
+        ],
     );
     let accepted = membership
         .applied(&ConfigChange::AddLearner {
@@ -550,7 +558,7 @@ async fn join_job_follows_a_redirect_and_retries_otherwise() {
 
 #[tokio::test]
 async fn join_job_keeps_retrying_when_every_seed_rejects() {
-    let membership = configuration("demo", 0, &[("node1", "node1:1001", true)]);
+    let membership = configuration("demo", 0, &[("node1", "node1:1001", ClusterMember::voter)]);
     let responder = JoinResponder::new(
         "node1",
         JoinResponse::Rejected {

@@ -50,10 +50,10 @@ impl Job for JoinJob {
         let mut index = 0;
 
         while index < queue.len() {
-            let seed = queue[index].clone();
+            let seed = &queue[index];
             index += 1;
 
-            let payload = match self.cluster_client.join(&seed, message.clone()).await {
+            let payload = match self.cluster_client.join(seed, message.clone()).await {
                 Ok(response) => response.payload,
                 Err(error) => {
                     warn!("[join] seed [{seed}] is not reachable: {error:#}");

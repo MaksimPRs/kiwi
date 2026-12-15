@@ -16,6 +16,7 @@ use crate::transport::model::{ClusterMessage, NodeAware};
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use dashmap::mapref::multiple::RefMulti;
 use dashmap::mapref::one::Ref;
 use futures::StreamExt;
@@ -243,10 +244,6 @@ impl ClusterClient {
         self.membership.entries()
     }
 
-    pub fn register_remote(&self, node_id: NodeId, remote: RemoteNode) {
-        self.remote_nodes.insert(node_id, remote);
-    }
-
     pub async fn heartbeat(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
         let expected = self
             .remote_nodes
@@ -459,7 +456,7 @@ impl ClusterClient {
         )
         .await?;
 
-        self.deliver_to_new_members(&message, &current, &next).await;
+        self.deliver_to_new_members(&message, &current).await;
 
         let ConfigurationBroadcast {
             entry,
@@ -483,23 +480,26 @@ impl ClusterClient {
     /// (typically the learner that just joined).
     async fn deliver_to_new_members(
         &self,
-        message: &ClusterMessage<ConfigurationBroadcast>,
+        message: &ClusterMessage<&ConfigurationBroadcast>,
         current: &ClusterConfiguration,
-        next: &ClusterConfiguration,
     ) {
-        for member in next
+        let mut deliveries = FuturesUnordered::new();
+        for member in message
+            .configuration
             .members()
             .filter(|member| !current.contains(&member.id) && member.id != self.node_id)
         {
-            let Some(remote) = self.remote_for(member).await else {
-                continue;
-            };
-            let _ = timeout(
-                self.max_timeout,
-                remote.leader_client.install_configuration(message),
-            )
-            .await;
+            deliveries.push(async move {
+                let Some(remote) = self.remote_for(member).await else {
+                    return;
+                };
+                let client = Arc::clone(&remote.leader_client);
+                // Release the shard guard before awaiting the network call.
+                drop(remote);
+                let _ = timeout(self.max_timeout, client.install_configuration(message)).await;
+            });
         }
+        while deliveries.next().await.is_some() {}
     }
 
     async fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
@@ -509,7 +509,14 @@ impl ClusterClient {
         let factory = self.factory.as_ref()?;
         match factory.create(member).await {
             Ok(remote) => {
-                self.register_remote(member.id.clone(), remote.clone());
+                match self.remote_nodes.entry(member.id.clone()) {
+                    // Another caller registered a transport for this member
+                    // while we were building one; keep the existing entry.
+                    Entry::Occupied(_) => {}
+                    Entry::Vacant(entry) => {
+                        entry.insert(remote);
+                    }
+                }
                 self.remote_nodes.get(&member.id)
             }
             Err(error) => {
@@ -524,26 +531,16 @@ impl ClusterClient {
 
     async fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
         self.remote_nodes.retain(|id, _| configuration.contains(id));
-        let Some(factory) = &self.factory else {
+        if self.factory.is_none() {
             warn!("[membership] unable to reconcile remotes. [factory] is [None]");
             return;
-        };
-        let missing = configuration
-            .members()
-            .filter(|&member| {
-                member.id != self.node_id && !self.remote_nodes.contains_key(&member.id)
-            })
-            .map(|member| (member, factory.create(member)));
-        for (member, remote) in missing {
-            match remote.await {
-                Ok(remote) => {
-                    self.remote_nodes.insert(member.id.clone(), remote);
-                }
-                Err(error) => warn!(
-                    "[membership] unable to build a transport for [{}] at [{}]: {error:#}",
-                    member.id, member.address
-                ),
-            }
+        }
+        let missing = configuration.members().filter(|&member| {
+            member.id != self.node_id && !self.remote_nodes.contains_key(&member.id)
+        });
+        for member in missing {
+            // Sharing `remote_for` ensures only one transport is registered per member.
+            let _ = self.remote_for(member).await;
         }
     }
 
