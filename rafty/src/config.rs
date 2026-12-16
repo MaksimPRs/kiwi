@@ -15,9 +15,9 @@
 use crate::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
+use crate::error::{ConfigError, ConfigValidationError, ConfigurationError, DurationError};
 use crate::node_state::NodeId;
 use crate::transport::model::membership::JoinRequest;
-use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -73,24 +73,30 @@ pub struct ConfigOverrides {
 
 impl Config {
     /// Parses and validates a YAML document.
-    pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let Root { config } = serde_saphyr::from_str(yaml)
-            .map_err(|error| anyhow::anyhow!("invalid configuration YAML: {error}"))?;
+    pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
+        let Root { config } = serde_saphyr::from_str(yaml).map_err(ConfigError::Yaml)?;
         config.validate()?;
         Ok(config)
     }
 
     /// Loads and validates a configuration file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("unable to read configuration [{}]", path.display()))?;
-        Self::from_yaml(&contents)
-            .with_context(|| format!("invalid configuration [{}]", path.display()))
+        let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_yaml(&contents).map_err(|source| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })
     }
 
     /// Applies CLI/environment overrides, then re-validates the whole configuration.
-    pub fn apply_overrides(&mut self, overrides: ConfigOverrides) -> Result<()> {
+    pub fn apply_overrides(
+        &mut self,
+        overrides: ConfigOverrides,
+    ) -> Result<(), ConfigValidationError> {
         if let Some(cluster_id) = overrides.cluster_id {
             self.cluster_id = cluster_id;
         }
@@ -116,7 +122,7 @@ impl Config {
     /// and an empty configuration can never form a quorum by accident. The seed
     /// addresses still live in [`Config::nodes`] and are used to build the transports
     /// the join job dials.
-    pub fn initial_configuration(&self) -> Result<ClusterConfiguration> {
+    pub fn initial_configuration(&self) -> Result<ClusterConfiguration, ConfigurationError> {
         let members = if self.bootstrap {
             self.nodes
                 .iter()
@@ -129,7 +135,7 @@ impl Config {
     }
 
     /// The membership this node starts with. See [`Config::initial_configuration`].
-    pub fn initial_membership(&self) -> Result<Arc<ClusterMembership>> {
+    pub fn initial_membership(&self) -> Result<Arc<ClusterMembership>, ConfigurationError> {
         Ok(Arc::new(ClusterMembership::new(
             self.initial_configuration()?,
         )))
@@ -157,76 +163,75 @@ impl Config {
         )
     }
 
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.node_id.as_str().trim().is_empty(),
-            "current-node must not be empty"
-        );
-        ensure!(
-            self.listen.is_dialable(),
-            "listen address [{}] must include a non-zero port",
-            self.listen
-        );
-        ensure!(
-            self.advertise.is_dialable(),
-            "advertise address [{}] must include a non-zero port",
-            self.advertise
-        );
-        ensure!(
-            !matches!(self.advertise.host(), "0.0.0.0" | "::"),
-            "advertise address [{}] is a wildcard; other nodes cannot dial it",
-            self.advertise
-        );
-        ensure!(
-            !self.nodes.is_empty(),
-            "at least one node must be configured"
-        );
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if self.node_id.as_str().trim().is_empty() {
+            return Err(ConfigValidationError::EmptyNodeId);
+        }
+        if !self.listen.is_dialable() {
+            return Err(ConfigValidationError::ListenNotDialable {
+                address: self.listen.clone(),
+            });
+        }
+        if !self.advertise.is_dialable() {
+            return Err(ConfigValidationError::AdvertiseNotDialable {
+                address: self.advertise.clone(),
+            });
+        }
+        if matches!(self.advertise.host(), "0.0.0.0" | "::") {
+            return Err(ConfigValidationError::WildcardAdvertise {
+                address: self.advertise.clone(),
+            });
+        }
+        if self.nodes.is_empty() {
+            return Err(ConfigValidationError::NoNodes);
+        }
 
         let mut addresses = HashSet::new();
         for (id, address) in &self.nodes {
-            ensure!(!id.as_str().trim().is_empty(), "node id must not be empty");
-            ensure!(
-                address.is_dialable(),
-                "node [{id}] has a non-dialable address [{address}]"
-            );
-            ensure!(
-                addresses.insert(address),
-                "duplicate node address [{address}]"
-            );
+            if id.as_str().trim().is_empty() {
+                return Err(ConfigValidationError::EmptyNodeKey);
+            }
+            if !address.is_dialable() {
+                return Err(ConfigValidationError::NodeNotDialable {
+                    node_id: id.clone(),
+                    address: address.clone(),
+                });
+            }
+            if !addresses.insert(address) {
+                return Err(ConfigValidationError::DuplicateNodeAddress {
+                    address: address.clone(),
+                });
+            }
         }
 
         match self.nodes.get(&self.node_id) {
             Some(address) if address != &self.advertise => {
-                bail!(
-                    "current node [{}] is configured at [{}] but advertises [{}]",
-                    self.node_id,
-                    address,
-                    self.advertise
-                );
+                return Err(ConfigValidationError::AdvertiseMismatch {
+                    node_id: self.node_id.clone(),
+                    configured: address.clone(),
+                    advertised: self.advertise.clone(),
+                });
             }
             None if self.bootstrap => {
-                bail!(
-                    "bootstrap node [{}] must be present in the nodes list",
-                    self.node_id
-                );
+                return Err(ConfigValidationError::BootstrapNodeMissing {
+                    node_id: self.node_id.clone(),
+                });
             }
             _ => {}
         }
 
-        ensure!(
-            !self.heartbeat_interval.is_zero(),
-            "heartbeat-interval must be greater than zero"
-        );
-        ensure!(
-            self.election_timeout > self.heartbeat_interval,
-            "election-timeout [{:?}] must be greater than heartbeat-interval [{:?}]",
-            self.election_timeout,
-            self.heartbeat_interval
-        );
-        ensure!(
-            !self.request_timeout.is_zero(),
-            "request-timeout must be greater than zero"
-        );
+        if self.heartbeat_interval.is_zero() {
+            return Err(ConfigValidationError::ZeroHeartbeatInterval);
+        }
+        if self.election_timeout <= self.heartbeat_interval {
+            return Err(ConfigValidationError::ElectionTimeoutTooShort {
+                election_timeout: self.election_timeout,
+                heartbeat_interval: self.heartbeat_interval,
+            });
+        }
+        if self.request_timeout.is_zero() {
+            return Err(ConfigValidationError::ZeroRequestTimeout);
+        }
         Ok(())
     }
 }
@@ -269,10 +274,10 @@ where
 /// between components and between a number and its unit, so `1h 35m` and `1 h 35 m`
 /// are equivalent to `1h35m`. Every component needs an explicit unit; only an input
 /// consisting solely of digits is treated as milliseconds.
-pub fn parse_duration(value: &str) -> Result<Duration> {
+pub fn parse_duration(value: &str) -> Result<Duration, DurationError> {
     let value = value.trim();
     if value.is_empty() {
-        bail!("duration must not be empty");
+        return Err(DurationError::Empty);
     }
 
     if value
@@ -281,7 +286,9 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
     {
         let millis: NonZeroU64 = value
             .parse()
-            .map_err(|_| anyhow!("invalid duration [{value}]: expected a positive number"))?;
+            .map_err(|_| DurationError::NotAPositiveNumber {
+                value: value.to_owned(),
+            })?;
         return Ok(Duration::from_millis(millis.get()));
     }
 
@@ -294,7 +301,9 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
         let (unit, rest) = extract_unit(value, remaining, number)?;
         remaining = rest.trim_start();
 
-        let too_large = || anyhow!("invalid duration [{value}]: value is too large");
+        let too_large = || DurationError::TooLarge {
+            value: value.to_owned(),
+        };
         let component = match unit {
             "ns" => Duration::from_nanos(number),
             "us" => Duration::from_micros(number),
@@ -302,7 +311,12 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
             "s" => Duration::from_secs(number),
             "m" => Duration::from_secs(number.checked_mul(60).ok_or_else(too_large)?),
             "h" => Duration::from_secs(number.checked_mul(3_600).ok_or_else(too_large)?),
-            other => bail!("invalid duration [{value}]: unknown unit [{other}]"),
+            other => {
+                return Err(DurationError::UnknownUnit {
+                    value: value.to_owned(),
+                    unit: other.to_owned(),
+                });
+            }
         };
         duration = duration.checked_add(component).ok_or_else(too_large)?;
     }
@@ -310,25 +324,37 @@ pub fn parse_duration(value: &str) -> Result<Duration> {
     Ok(duration)
 }
 
-fn extract_number<'a>(value: &'a str, remaining: &'a str) -> Result<(u64, &'a str)> {
+fn extract_number<'a>(value: &'a str, remaining: &'a str) -> Result<(u64, &'a str), DurationError> {
     let number_end = remaining
         .find(|chr: char| !chr.is_ascii_digit())
         .unwrap_or(remaining.len());
     if number_end == 0 {
-        bail!("invalid duration [{value}]: expected a positive number");
+        return Err(DurationError::NotAPositiveNumber {
+            value: value.to_owned(),
+        });
     }
-    let number: NonZeroU64 = remaining[..number_end]
-        .parse()
-        .map_err(|_| anyhow!("invalid duration [{value}]: expected a positive number"))?;
+    let number: NonZeroU64 =
+        remaining[..number_end]
+            .parse()
+            .map_err(|_| DurationError::NotAPositiveNumber {
+                value: value.to_owned(),
+            })?;
     Ok((number.get(), &remaining[number_end..]))
 }
 
-fn extract_unit<'a>(value: &'a str, remaining: &'a str, number: u64) -> Result<(&'a str, &'a str)> {
+fn extract_unit<'a>(
+    value: &'a str,
+    remaining: &'a str,
+    number: u64,
+) -> Result<(&'a str, &'a str), DurationError> {
     let unit_end = remaining
         .find(|chr: char| !chr.is_ascii_alphabetic())
         .unwrap_or(remaining.len());
     if unit_end == 0 {
-        bail!("invalid duration [{value}]: expected a unit after [{number}]");
+        return Err(DurationError::MissingUnit {
+            value: value.to_owned(),
+            number,
+        });
     }
     Ok(remaining.split_at(unit_end))
 }
@@ -442,7 +468,7 @@ config:
     fn cluster_client(
         config: &Config,
         remote_nodes: DashMap<NodeId, RemoteNode>,
-    ) -> Result<Arc<ClusterClient>> {
+    ) -> Result<Arc<ClusterClient>, ConfigurationError> {
         Ok(Arc::new(ClusterClient::with_membership(
             config.node_id.clone(),
             config.initial_membership()?,

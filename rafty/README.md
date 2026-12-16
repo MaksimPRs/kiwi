@@ -91,7 +91,7 @@ atomic container like `ArcSwap`; callers match on the role before acting:
 ```rust
 let node = node.load();
 let Node::Leader(leader) = &*node else {
-    return Err(anyhow!("this operation requires a leader"));
+    return Err("this operation requires a leader"); // your application error
 };
 leader.push(command).await?;
 ```
@@ -367,6 +367,7 @@ which makes a single-node cluster usable.
 | `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, and builds, starts, and stops the role jobs. |
 | `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, and `LogReplicationJob`. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
+| `error` | Typed `thiserror` errors for every fallible operation, plus the crate-level `Error` and `Result` aliases. |
 | `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, commit, log, and vote payloads. |
 | `log` | The `CommandLog` trait and an unimplemented `InMemoryCommandLog`. |
 | `storage` | The `Storage` trait and an unimplemented `InMemoryStorage`. |
@@ -387,6 +388,46 @@ Wire types:
 - `Payload` is `Integer`, `Float`, `String`, `DateTime`, or `Object` (WIP).
 - `Key` and `NodeId` are cheap `Arc<str>` wrappers.
 
+## Errors
+
+`rafty` exposes typed errors from `rafty::error` instead of `anyhow::Error`. Every fallible
+operation returns the error type for its domain:
+
+| Area | Error type |
+| --- | --- |
+| Cluster id and address parsing | `ClusterIdError`, `NodeAddressError` |
+| Cluster configuration and membership | `ConfigurationError`, `MembershipError`, `JournalError` |
+| Bootstrap configuration | `ConfigError`, `ConfigValidationError`, `DurationError` |
+| Pluggable ports | `LogError`, `StorageError`, `RemoteNodeError` |
+| Cluster RPCs and membership changes | `ClusterClientError` |
+| Typed node state operations | `NodeStateError` |
+| Supervisor operations | `SupervisorError` |
+
+Callers can match on the variant they care about, and the `Display` implementation still carries
+the context needed for logs:
+
+```rust
+use rafty::error::SupervisorError;
+
+match supervisor.process_heartbeat(heartbeat).await {
+    Ok(()) => {}
+    Err(SupervisorError::StaleHeartbeat {
+        request_term,
+        local_term,
+    }) => {
+        // Reject the stale heartbeat and keep the local term.
+    }
+    Err(error) => return Err(error.into()),
+}
+```
+
+`rafty::error::Error` aggregates every domain for applications that prefer one error type at
+their boundary, and `rafty::error::Result<T>` is the matching result alias. The port traits
+(`CommandLog`, `Storage`, `ConfigurationJournal`, and `RemoteNodeFactory`) return their own
+typed wrapper; implementations wrap custom failures with `LogError::new(...)`,
+`StorageError::new(...)`, `JournalError::new(...)`, or `RemoteNodeError::new(...)`, which
+preserves the original error as the source.
+
 ## Usage
 
 The crate exposes traits for its external dependencies and in-memory implementations. To customize
@@ -404,17 +445,19 @@ The integration tests use small in-memory fakes for all of these;
 ### 1. Implement the log and storage ports
 
 ```rust
+use rafty::error::{LogError, StorageError};
+
 pub trait CommandLog: Debug + Send + Sync {
-    fn push(&self, cmd: Command) -> Result<()>;
-    fn push_all(&self, cmds: Vec<Command>) -> Result<()>;
-    fn commit(&self, key: Key) -> Result<Payload>;
-    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>>;
+    fn push(&self, cmd: Command) -> Result<(), LogError>;
+    fn push_all(&self, cmds: Vec<Command>) -> Result<(), LogError>;
+    fn commit(&self, key: Key) -> Result<Payload, LogError>;
+    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>, LogError>;
     fn get_last_change(&self) -> Option<DateTime<Utc>>;
 }
 
 pub trait Storage: Debug + Send + Sync {
-    fn push(&self, key: Key, payload: Payload) -> Result<()>;
-    fn get(&self, key: Key) -> Result<Option<Payload>>;
+    fn push(&self, key: Key, payload: Payload) -> Result<(), StorageError>;
+    fn get(&self, key: Key) -> Result<Option<Payload>, StorageError>;
 }
 ```
 
@@ -536,7 +579,7 @@ use rafty::transport::model::command::{Command, Payload};
 // clone, so no ArcSwap guard is held across the await.
 let node = node.load();
 let Node::Leader(leader) = &*node else {
-    return Err(anyhow!("this operation requires a leader"));
+    return Err("this operation requires a leader"); // your application error
 };
 let key = Key::new("greeting");
 

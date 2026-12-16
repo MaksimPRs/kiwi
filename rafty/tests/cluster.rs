@@ -4,6 +4,7 @@
 mod support;
 
 use rafty::cluster::{ClusterMember, ClusterMembership, ConfigChange, ConfigurationEntry};
+use rafty::error::RemoteNodeError;
 use rafty::job::join::JoinJob;
 use rafty::job::registry::{Control, Job, JobContext};
 use rafty::node_state::NodeId;
@@ -343,7 +344,7 @@ struct RecordingFactory {
 
 #[async_trait]
 impl RemoteNodeFactory for RecordingFactory {
-    async fn create(&self, member: &ClusterMember) -> anyhow::Result<RemoteNode> {
+    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
         let counters = Arc::new(Counters::default());
         self.built
             .lock()

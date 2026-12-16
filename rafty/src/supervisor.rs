@@ -15,6 +15,7 @@
 //! neither, so [`NodeSupervisor::process_heartbeat`] serves it without the
 //! lock.
 
+use crate::error::SupervisorError;
 use crate::job::election_countdown::ElectionCountdownJob;
 use crate::job::heartbeat_polling::HeartbeatPollingJob;
 use crate::job::log_replication::LogReplicationJob;
@@ -26,7 +27,6 @@ use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::Cursor;
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Metadata, NodeAware};
-use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use std::ops::Mul;
 use std::range::RangeInclusive;
@@ -100,7 +100,7 @@ impl NodeSupervisor {
     ///
     /// For a follower this is the election countdown; for a leader it is the
     /// heartbeat job. Starting twice replaces the previous run.
-    pub async fn start(self: &Arc<Self>) -> Result<()> {
+    pub async fn start(self: &Arc<Self>) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
         let current = self.load();
 
@@ -128,7 +128,7 @@ impl NodeSupervisor {
     ///
     /// This is the demotion path that does not need a heartbeat: a leader can
     /// yield the role without another node having to claim it.
-    pub async fn step_down(self: &Arc<Self>, leader_id: NodeId) -> Result<()> {
+    pub async fn step_down(self: &Arc<Self>, leader_id: NodeId) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
         let current = self.load();
 
@@ -162,19 +162,19 @@ impl NodeSupervisor {
     pub async fn process_vote(
         self: &Arc<Self>,
         request: ClusterMessage<VoteRequest>,
-    ) -> Result<ClusterMessage<VoteResponse>> {
+    ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
         let _guard = self.transition.lock().await;
         let node = self.load();
         let Metadata { node_id, term } = request.metadata;
 
         match &*node {
-            Node::Follower(follower) => follower.process_vote(node_id, term),
-            Node::Candidate(candidate) => candidate.process_vote(node_id, term),
+            Node::Follower(follower) => Ok(follower.process_vote(node_id, term)?),
+            Node::Candidate(candidate) => Ok(candidate.process_vote(node_id, term)?),
             Node::Leader(leader) if term > leader.term() => {
                 let follower = leader.clone().into_follower_without_leader();
-                let response = follower.process_vote(node_id, term);
+                let response = follower.process_vote(node_id, term)?;
                 self.install_follower(follower, &_guard).await;
-                response
+                Ok(response)
             }
             Node::Leader(leader) => Ok(ClusterMessage::new(
                 leader.node_id().clone(),
@@ -196,7 +196,7 @@ impl NodeSupervisor {
     pub async fn process_heartbeat(
         self: &Arc<Self>,
         request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<()> {
+    ) -> Result<(), SupervisorError> {
         let node = self.load();
         Self::reject_stale(&node, &request.metadata)?;
 
@@ -215,7 +215,7 @@ impl NodeSupervisor {
     async fn process_heartbeat_locked(
         self: &Arc<Self>,
         request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<()> {
+    ) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
         let node = self.load();
         Self::reject_stale(&node, &request.metadata)?;
@@ -259,7 +259,7 @@ impl NodeSupervisor {
     /// Returns `Ok(false)` when the node has already left the leader role, so a
     /// polling job can stop. Transport errors are returned as `Err`; they are
     /// transient and must not stop the polling loop.
-    pub async fn send_heartbeat(&self) -> Result<bool> {
+    pub async fn send_heartbeat(&self) -> Result<bool, SupervisorError> {
         let node = self.load();
         let Node::Leader(leader) = &*node else {
             return Ok(false);
@@ -350,7 +350,7 @@ impl NodeSupervisor {
         self.log.get_last_change().unwrap_or_default()
     }
 
-    fn reject_stale(node: &Node, request_metadata: &Metadata) -> Result<()> {
+    fn reject_stale(node: &Node, request_metadata: &Metadata) -> Result<(), SupervisorError> {
         let local_term = match node {
             Node::Follower(state) => state.term(),
             Node::Candidate(state) => state.term(),
@@ -359,11 +359,12 @@ impl NodeSupervisor {
         Self::reject_stale_heartbeat(local_term, request_metadata.term)
     }
 
-    fn reject_stale_heartbeat(local_term: u64, request_term: u64) -> Result<()> {
+    fn reject_stale_heartbeat(local_term: u64, request_term: u64) -> Result<(), SupervisorError> {
         if request_term < local_term {
-            Err(anyhow!(
-                "Request's heartbeat term {request_term} is lower than node's term {local_term}"
-            ))
+            Err(SupervisorError::StaleHeartbeat {
+                request_term,
+                local_term,
+            })
         } else {
             Ok(())
         }

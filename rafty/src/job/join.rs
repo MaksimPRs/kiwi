@@ -56,7 +56,7 @@ impl Job for JoinJob {
             let payload = match self.cluster_client.join(seed, message.clone()).await {
                 Ok(response) => response.payload,
                 Err(error) => {
-                    warn!("[join] seed [{seed}] is not reachable: {error:#}");
+                    warn!("[join] seed [{seed}] is not reachable: {error}");
                     continue;
                 }
             };
@@ -75,7 +75,7 @@ impl Job for JoinJob {
                         configuration.index
                     );
                     if let Err(error) = self.cluster_client.install_snapshot(configuration).await {
-                        warn!("[join] unable to install the configuration: {error:#}");
+                        warn!("[join] unable to install the configuration: {error}");
                         return Control::Continue;
                     }
                     return Control::Done;

@@ -1,4 +1,5 @@
 use crate::cluster::{ClusterConfiguration, ConfigChange};
+use crate::error::{ClusterClientError, NodeStateError};
 use crate::log::CommandLog;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::ClusterClient;
@@ -10,7 +11,6 @@ use crate::transport::model::membership::{
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, Key, NodeAware};
-use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering::{Equal, Greater, Less};
@@ -88,7 +88,7 @@ impl Node {
     pub async fn handle_join(
         &self,
         request: ClusterMessage<JoinRequest>,
-    ) -> Result<ClusterMessage<JoinResponse>> {
+    ) -> Result<ClusterMessage<JoinResponse>, NodeStateError> {
         match self {
             Node::Follower(state) => Ok(state.handle_join(request)),
             Node::Candidate(state) => Ok(state.handle_join(request)),
@@ -159,24 +159,25 @@ impl<S: StateOption> State<S> {
     async fn _push(
         &self,
         command: Command,
-        nodes_notification_fn: impl AsyncFn(&ClusterClient, ClusterMessage<Command>) -> Result<()>,
-    ) -> Result<()> {
+        nodes_notification_fn: impl AsyncFn(
+            &ClusterClient,
+            ClusterMessage<Command>,
+        ) -> Result<(), ClusterClientError>,
+    ) -> Result<(), NodeStateError> {
         match command.get_type() {
             CommandType::Read => Ok(()),
             CommandType::Write | CommandType::Modify => {
                 // FIXME [RAFTY-8] get rid of cloning
                 let command_to_log = command.clone();
-                let result = self.log.push(command_to_log);
-                if result.is_ok() {
-                    // FIXME [RAFTY-9] Decouple notifications to other nodes from the thread, responsible for main logic
-                    let message = ClusterMessage::new(
-                        self.node_id.clone(),
-                        self.term.load(Ordering::Relaxed),
-                        command,
-                    );
-                    nodes_notification_fn(self.cluster_nodes.as_ref(), message).await?
-                }
-                result
+                self.log.push(command_to_log)?;
+                // FIXME [RAFTY-9] Decouple notifications to other nodes from the thread, responsible for main logic
+                let message = ClusterMessage::new(
+                    self.node_id.clone(),
+                    self.term.load(Ordering::Relaxed),
+                    command,
+                );
+                nodes_notification_fn(self.cluster_nodes.as_ref(), message).await?;
+                Ok(())
             }
         }
     }
@@ -184,8 +185,11 @@ impl<S: StateOption> State<S> {
     async fn _commit(
         &self,
         key: Key,
-        nodes_notification_fn: impl AsyncFn(&ClusterClient, ClusterMessage<CommitRequest>) -> Result<()>,
-    ) -> Result<()> {
+        nodes_notification_fn: impl AsyncFn(
+            &ClusterClient,
+            ClusterMessage<CommitRequest>,
+        ) -> Result<(), ClusterClientError>,
+    ) -> Result<(), NodeStateError> {
         let request = ClusterMessage::new(
             self.node_id.clone(),
             self.term.load(Ordering::Relaxed),
@@ -202,9 +206,9 @@ impl<S: StateOption> State<S> {
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
-    ) -> Result<ClusterMessage<VoteResponse>> {
+    ) -> Result<ClusterMessage<VoteResponse>, NodeStateError> {
         if !self.cluster_nodes.exists(&candidate_id) {
-            return Err(anyhow!("Node [{candidate_id}] not found."));
+            return Err(NodeStateError::UnknownCandidate { candidate_id });
         }
         let current_term = self.term.fetch_max(proposed_term, Ordering::Relaxed);
         let payload = VoteResponse {
@@ -309,11 +313,11 @@ impl State<Follower> {
         self._join_response(response)
     }
 
-    pub async fn push(&self, command: Command) -> Result<()> {
+    pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         self._push(command, async |_, _| Ok(())).await
     }
 
-    pub async fn commit(&self, key: Key) -> Result<()> {
+    pub async fn commit(&self, key: Key) -> Result<(), NodeStateError> {
         self._commit(key, async |_, _| Ok(())).await
     }
 
@@ -321,7 +325,7 @@ impl State<Follower> {
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
-    ) -> Result<ClusterMessage<VoteResponse>> {
+    ) -> Result<ClusterMessage<VoteResponse>, NodeStateError> {
         self._process_vote(candidate_id, proposed_term)
     }
 
@@ -334,21 +338,29 @@ impl State<Follower> {
 
     /// Merges the heartbeat's term and records its sender as the leader.
     #[rustfmt::skip]
-    pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
+    pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<(), NodeStateError> {
         let previous_term = self
             .term
             .fetch_max(request.metadata.term, Ordering::Relaxed);
         match (previous_term.cmp(&request.metadata.term), &self.state.leader_id) {
             (Greater, _) => {
                 let req_term = request.metadata.term;
-                Err(anyhow!("Node's heartbeat term [{previous_term}] is greater than request's [{req_term}]"))?
+                return Err(NodeStateError::HeartbeatTermTooLow {
+                    local_term: previous_term,
+                    request_term: req_term,
+                });
             }
             (Equal, Some(leader_id)) if leader_id != request.node_id() => {
                 let req_node_id = request.node_id();
-                Err(anyhow!("Leader's id [{req_node_id}] from request does not match to local [{leader_id}]"))?;
+                return Err(NodeStateError::HeartbeatLeaderMismatch {
+                    leader_id: leader_id.clone(),
+                    sender: req_node_id.clone(),
+                });
             }
             (Equal, Some(_)) => {}
-            (Equal, None) => Err(anyhow!("Leader's id is unknown for the term [{previous_term}]"))?,
+            (Equal, None) => {
+                return Err(NodeStateError::HeartbeatLeaderUnknown { term: previous_term });
+            }
             (Less, _) => self.set_leader(request.node_id().clone()),
         }
         Ok(())
@@ -409,7 +421,7 @@ impl State<Candidate> {
         &self,
         candidate_id: NodeId,
         proposed_term: u64,
-    ) -> Result<ClusterMessage<VoteResponse>> {
+    ) -> Result<ClusterMessage<VoteResponse>, NodeStateError> {
         self._process_vote(candidate_id, proposed_term)
     }
 }
@@ -428,15 +440,15 @@ impl State<Leader> {
         self._into(Follower { leader_id: None })
     }
 
-    pub async fn push(&self, command: Command) -> Result<()> {
+    pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         self._push(command, ClusterClient::push).await
     }
 
-    pub async fn commit(&self, key: Key) -> Result<()> {
+    pub async fn commit(&self, key: Key) -> Result<(), NodeStateError> {
         self._commit(key, ClusterClient::commit).await
     }
 
-    pub async fn send_heartbeat(&self) -> Result<()> {
+    pub async fn send_heartbeat(&self) -> Result<(), NodeStateError> {
         let request = HeartbeatRequest {
             timestamp: Utc::now(),
             last_change: self.log.get_last_change().unwrap_or_default(),
@@ -450,7 +462,9 @@ impl State<Leader> {
             Duration::from_secs(2),
             self.cluster_nodes.heartbeat(message),
         )
-        .await?
+        .await
+        .map_err(NodeStateError::HeartbeatTimedOut)??;
+        Ok(())
     }
 
     /// Admits a node as a learner and replicates the new configuration.
@@ -460,7 +474,7 @@ impl State<Leader> {
     pub async fn handle_join(
         &self,
         request: ClusterMessage<JoinRequest>,
-    ) -> Result<ClusterMessage<JoinResponse>> {
+    ) -> Result<ClusterMessage<JoinResponse>, NodeStateError> {
         let payload = &request.payload;
         let current = self.configuration();
 
@@ -513,25 +527,33 @@ impl State<Leader> {
     }
 
     /// Promotes a caught-up learner to a voter.
-    pub async fn promote_member(&self, node_id: NodeId) -> Result<Arc<ClusterConfiguration>> {
+    pub async fn promote_member(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
         if node_id == self.node_id {
-            bail!("the leader is already a voter");
+            return Err(NodeStateError::LeaderAlreadyVoter);
         }
         if !self.configuration().is_learner(&node_id) {
-            bail!("node [{node_id}] is not a learner");
+            return Err(NodeStateError::NotALearner { node_id });
         }
-        self.cluster_nodes
+        Ok(self
+            .cluster_nodes
             .change_configuration(ConfigChange::Promote { node_id }, self.term())
-            .await
+            .await?)
     }
 
     /// Removes a member and replicates the new configuration.
-    pub async fn remove_member(&self, node_id: NodeId) -> Result<Arc<ClusterConfiguration>> {
+    pub async fn remove_member(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
         if node_id == self.node_id {
-            bail!("the leader must step down before removing itself");
+            return Err(NodeStateError::LeaderCannotRemoveItself);
         }
-        self.cluster_nodes
+        Ok(self
+            .cluster_nodes
             .change_configuration(ConfigChange::Remove { node_id }, self.term())
-            .await
+            .await?)
     }
 }
