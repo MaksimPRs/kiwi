@@ -31,6 +31,7 @@ use rafty::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
 use rafty::transport::model::vote::{VoteRequest, VoteResponse};
+use rafty::validation::Valid;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -784,7 +785,7 @@ pub fn configuration(
     cluster: &str,
     index: u64,
     members: &[(&str, &str, fn(NodeId, NodeAddress) -> ClusterMember)],
-) -> ClusterConfiguration {
+) -> Valid<ClusterConfiguration> {
     ClusterConfiguration::new(
         cluster_id(cluster),
         index,
@@ -798,7 +799,7 @@ pub fn configuration(
 /// Builds a client whose membership is explicit rather than derived from peer ids.
 pub fn cluster_client_with_configuration(
     local: &str,
-    configuration: ClusterConfiguration,
+    configuration: Valid<ClusterConfiguration>,
     peers: &[(&str, Arc<Counters>, Behavior)],
 ) -> Arc<ClusterClient> {
     let nodes = DashMap::with_capacity(peers.len());

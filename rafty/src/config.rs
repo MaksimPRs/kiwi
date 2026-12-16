@@ -10,7 +10,7 @@
 //! [`NodeAddress`] values.
 //!
 //! Command-line and environment overrides live in the binary (`clap`), not here; see
-//! [`Config::apply_overrides`].
+//! `Valid<Config>::apply_overrides`.
 
 use crate::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigurationError,
@@ -18,13 +18,16 @@ use crate::cluster::{
 };
 use crate::node_state::NodeId;
 use crate::transport::model::membership::JoinRequest;
+use crate::validation::{Unvalidated, Valid, Validate};
 use serde::{Deserialize, Deserializer, de};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+
+mod validation;
 
 const DEFAULT_CLUSTER_ID: &str = "rafty";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -142,14 +145,13 @@ pub enum ConfigError {
 
 impl Config {
     /// Parses and validates a YAML document.
-    pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
+    pub fn from_yaml(yaml: &str) -> Result<Valid<Self>, ConfigError> {
         let Root { config } = serde_saphyr::from_str(yaml).map_err(ConfigError::Yaml)?;
-        config.validate()?;
-        Ok(config)
+        Ok(Unvalidated::new(config).validate()?)
     }
 
     /// Loads and validates a configuration file.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Valid<Self>, ConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
@@ -161,29 +163,6 @@ impl Config {
         })
     }
 
-    /// Applies CLI/environment overrides, then re-validates the whole configuration.
-    pub fn apply_overrides(
-        &mut self,
-        overrides: ConfigOverrides,
-    ) -> Result<(), ConfigValidationError> {
-        if let Some(cluster_id) = overrides.cluster_id {
-            self.cluster_id = cluster_id;
-        }
-        if let Some(node_id) = overrides.node_id {
-            self.node_id = node_id;
-        }
-        if let Some(listen) = overrides.listen {
-            self.listen = listen;
-        }
-        if let Some(advertise) = overrides.advertise {
-            self.advertise = advertise;
-        }
-        if let Some(bootstrap) = overrides.bootstrap {
-            self.bootstrap = bootstrap;
-        }
-        self.validate()
-    }
-
     /// The configuration every node is born with.
     ///
     /// A bootstrapping node starts with every listed node as a voter. A joining node
@@ -191,7 +170,7 @@ impl Config {
     /// and an empty configuration can never form a quorum by accident. The seed
     /// addresses still live in [`Config::nodes`] and are used to build the transports
     /// the join job dials.
-    pub fn initial_configuration(&self) -> Result<ClusterConfiguration, ConfigurationError> {
+    pub fn initial_configuration(&self) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
         let members = if self.bootstrap {
             self.nodes
                 .iter()
@@ -231,77 +210,34 @@ impl Config {
             self.advertise.clone(),
         )
     }
+}
 
-    pub fn validate(&self) -> Result<(), ConfigValidationError> {
-        if self.node_id.as_str().trim().is_empty() {
-            return Err(ConfigValidationError::EmptyNodeId);
+impl Valid<Config> {
+    /// Applies CLI/environment overrides, then re-validates the whole configuration.
+    ///
+    /// The validated value is consumed: an invalid override cannot leave the caller
+    /// holding a configuration that failed validation.
+    pub fn apply_overrides(
+        self,
+        overrides: ConfigOverrides,
+    ) -> Result<Self, ConfigValidationError> {
+        let mut config = self.into_inner();
+        if let Some(cluster_id) = overrides.cluster_id {
+            config.cluster_id = cluster_id;
         }
-        if !self.listen.is_dialable() {
-            return Err(ConfigValidationError::ListenNotDialable {
-                address: self.listen.clone(),
-            });
+        if let Some(node_id) = overrides.node_id {
+            config.node_id = node_id;
         }
-        if !self.advertise.is_dialable() {
-            return Err(ConfigValidationError::AdvertiseNotDialable {
-                address: self.advertise.clone(),
-            });
+        if let Some(listen) = overrides.listen {
+            config.listen = listen;
         }
-        if matches!(self.advertise.host(), "0.0.0.0" | "::") {
-            return Err(ConfigValidationError::WildcardAdvertise {
-                address: self.advertise.clone(),
-            });
+        if let Some(advertise) = overrides.advertise {
+            config.advertise = advertise;
         }
-        if self.nodes.is_empty() {
-            return Err(ConfigValidationError::NoNodes);
+        if let Some(bootstrap) = overrides.bootstrap {
+            config.bootstrap = bootstrap;
         }
-
-        let mut addresses = HashSet::new();
-        for (id, address) in &self.nodes {
-            if id.as_str().trim().is_empty() {
-                return Err(ConfigValidationError::EmptyNodeKey);
-            }
-            if !address.is_dialable() {
-                return Err(ConfigValidationError::NodeNotDialable {
-                    node_id: id.clone(),
-                    address: address.clone(),
-                });
-            }
-            if !addresses.insert(address) {
-                return Err(ConfigValidationError::DuplicateNodeAddress {
-                    address: address.clone(),
-                });
-            }
-        }
-
-        match self.nodes.get(&self.node_id) {
-            Some(address) if address != &self.advertise => {
-                return Err(ConfigValidationError::AdvertiseMismatch {
-                    node_id: self.node_id.clone(),
-                    configured: address.clone(),
-                    advertised: self.advertise.clone(),
-                });
-            }
-            None if self.bootstrap => {
-                return Err(ConfigValidationError::BootstrapNodeMissing {
-                    node_id: self.node_id.clone(),
-                });
-            }
-            _ => {}
-        }
-
-        if self.heartbeat_interval.is_zero() {
-            return Err(ConfigValidationError::ZeroHeartbeatInterval);
-        }
-        if self.election_timeout <= self.heartbeat_interval {
-            return Err(ConfigValidationError::ElectionTimeoutTooShort {
-                election_timeout: self.election_timeout,
-                heartbeat_interval: self.heartbeat_interval,
-            });
-        }
-        if self.request_timeout.is_zero() {
-            return Err(ConfigValidationError::ZeroRequestTimeout);
-        }
-        Ok(())
+        Unvalidated::new(config).validate()
     }
 }
 
@@ -692,8 +628,8 @@ config:
 
     #[test]
     fn overrides_are_applied_before_validation() {
-        let mut config = Config::from_yaml(REFERENCE).unwrap();
-        config
+        let config = Config::from_yaml(REFERENCE).unwrap();
+        let config = config
             .apply_overrides(ConfigOverrides {
                 node_id: Some(NodeId::new("node2")),
                 advertise: Some("node2:1002".parse().unwrap()),
