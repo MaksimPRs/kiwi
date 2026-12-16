@@ -18,7 +18,7 @@ use crate::cluster::{
 };
 use crate::node_state::NodeId;
 use crate::transport::model::membership::JoinRequest;
-use crate::validation::{Unvalidated, Valid, Validate};
+use crate::validation::{Unvalidated, Valid};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
