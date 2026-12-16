@@ -9,18 +9,22 @@
 //!   [`ConfigurationEntry`] and applied to a [`ClusterMembership`].
 //!
 //! [`ClusterMembership::new`] is the state a node is born with (the static config from
-//! `config.yaml`). From then on, the only ways it changes are a replicated
-//! [`ConfigurationEntry`] or a join snapshot received from the leader.
+//! `config.yaml`) and requires an already-validated configuration. From then on, the
+//! only ways it changes are a replicated [`ConfigurationEntry`] or a join snapshot
+//! received from the leader.
 
 use crate::node_state::NodeId;
+use crate::validation::{Unvalidated, Valid, ValidateWith};
 use arc_swap::ArcSwap;
 use http::uri::Authority;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+mod validation;
 
 /// An invalid [`ClusterId`].
 #[derive(Debug, Error)]
@@ -271,7 +275,7 @@ impl ClusterConfiguration {
         cluster_id: ClusterId,
         index: u64,
         members: impl IntoIterator<Item = ClusterMember>,
-    ) -> Result<Self, ConfigurationError> {
+    ) -> Result<Valid<Self>, ConfigurationError> {
         let mut by_id = HashMap::new();
         for member in members {
             let node_id = member.id.clone();
@@ -284,28 +288,7 @@ impl ClusterConfiguration {
             index,
             members: by_id,
         };
-        configuration.validate()?;
-        Ok(configuration)
-    }
-
-    pub fn validate(&self) -> Result<(), ConfigurationError> {
-        let mut addresses = HashSet::with_capacity(self.members.len());
-        for (id, member) in &self.members {
-            if id != &member.id {
-                return Err(ConfigurationError::MemberIdMismatch {
-                    key: id.clone(),
-                    member_id: member.id.clone(),
-                });
-            }
-            // Placeholder addresses (used by in-process transports) are not dialable and
-            // are allowed to repeat. Real addresses must be unique.
-            if member.address.is_dialable() && !addresses.insert(member.address.clone()) {
-                return Err(ConfigurationError::DuplicateAddress {
-                    address: member.address.clone(),
-                });
-            }
-        }
-        Ok(())
+        Unvalidated::new(configuration).validate()
     }
 
     pub fn members(&self) -> impl Iterator<Item = &ClusterMember> {
@@ -356,73 +339,26 @@ impl ClusterConfiguration {
 
     /// Computes the configuration produced by `change` without mutating `self`.
     ///
-    /// This is the validation used by both the leader (before broadcasting) and the
-    /// follower (before installing).
+    /// The change is validated against `self` and the resulting configuration is
+    /// wrapped in a [`ConfigurationPlan`]. Applying the plan is infallible.
     pub fn applied(&self, change: &ConfigChange) -> Result<Self, ConfigurationError> {
-        let mut next = self.clone();
-        next.index = self
-            .index
-            .checked_add(1)
-            .ok_or(ConfigurationError::IndexOverflow)?;
+        Ok(self.validated_plan(change)?.into_configuration())
+    }
 
-        match change {
-            ConfigChange::AddLearner { node_id, address } => {
-                if next.members.contains_key(node_id) {
-                    return Err(ConfigurationError::NodeAlreadyMember {
-                        node_id: node_id.clone(),
-                    });
-                }
-                if !address.is_dialable() {
-                    return Err(ConfigurationError::NonDialableAddress {
-                        node_id: node_id.clone(),
-                        address: address.clone(),
-                    });
-                }
-                if next
-                    .members
-                    .values()
-                    .any(|member| &member.address == address)
-                {
-                    return Err(ConfigurationError::AddressAlreadyUsed {
-                        address: address.clone(),
-                    });
-                }
-                next.members.insert(
-                    node_id.clone(),
-                    ClusterMember::learner(node_id.clone(), address.clone()),
-                );
-            }
-            ConfigChange::Promote { node_id } => {
-                let member = next.members.get_mut(node_id).ok_or_else(|| {
-                    ConfigurationError::NotAMember {
-                        node_id: node_id.clone(),
-                    }
-                })?;
-                if member.is_voter() {
-                    return Err(ConfigurationError::AlreadyVoter {
-                        node_id: node_id.clone(),
-                    });
-                }
-                member.role = MemberRole::Voter;
-            }
-            ConfigChange::Remove { node_id } => {
-                let member =
-                    next.members
-                        .get(node_id)
-                        .ok_or_else(|| ConfigurationError::NotAMember {
-                            node_id: node_id.clone(),
-                        })?;
-                if member.is_voter() && next.voter_count() == 1 {
-                    return Err(ConfigurationError::LastVoter {
-                        node_id: node_id.clone(),
-                    });
-                }
-                next.members.remove(node_id);
-            }
-        }
-
-        next.validate()?;
-        Ok(next)
+    /// Validates `change` against `self` and computes the resulting configuration.
+    ///
+    /// This is the validation used by both the leader (before broadcasting) and the
+    /// follower (before installing). All change-specific rules live in the
+    /// [`ValidateWith`] implementation for [`ConfigChange`].
+    pub fn validated_plan(
+        &self,
+        change: &ConfigChange,
+    ) -> Result<ConfigurationChangePlan, ConfigurationError> {
+        // Configurations may be built from public fields, so establish the starting
+        // invariant before relying on the change rules to preserve it.
+        let current = Unvalidated::new(self.clone()).validate()?;
+        let next = change.apply(current)?;
+        Ok(ConfigurationChangePlan { next })
     }
 }
 
@@ -440,6 +376,71 @@ pub enum ConfigChange {
     Remove {
         node_id: NodeId,
     },
+}
+
+impl ConfigChange {
+    /// Applies this change to a validated configuration and returns the validated
+    /// result.
+    ///
+    /// The change-specific rules are checked against `current` first. The index is
+    /// derived from that configuration, the mutation is applied, and the result is
+    /// validated again; no invalid configuration can be wrapped as [`Valid`].
+    fn apply(
+        &self,
+        current: Valid<ClusterConfiguration>,
+    ) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
+        self.validate_with(current.as_ref())?;
+        let mut next = current.into_inner();
+        next.index = next
+            .index
+            .checked_add(1)
+            .ok_or(ConfigurationError::IndexOverflow)?;
+        match self {
+            ConfigChange::AddLearner { node_id, address } => {
+                next.members.insert(
+                    node_id.clone(),
+                    ClusterMember::learner(node_id.clone(), address.clone()),
+                );
+            }
+            ConfigChange::Promote { node_id } => {
+                let member = next
+                    .members
+                    .get_mut(node_id)
+                    .expect("a validated promote target is a member");
+                member.role = MemberRole::Voter;
+            }
+            ConfigChange::Remove { node_id } => {
+                next.members.remove(node_id);
+            }
+        }
+        Unvalidated::new(next).validate()
+    }
+}
+
+/// The validated result of applying a [`ConfigChange`] to a [`ClusterConfiguration`].
+///
+/// A plan proves that the change was checked against a particular configuration. It is
+/// the context-bound alternative to a bare [`Valid<ConfigChange>`]: the caller can apply
+/// the resulting configuration without repeating the transition checks.
+#[derive(Debug, Clone)]
+pub struct ConfigurationChangePlan {
+    next: Valid<ClusterConfiguration>,
+}
+
+impl ConfigurationChangePlan {
+    /// The next configuration, already validated.
+    pub fn configuration(&self) -> &ClusterConfiguration {
+        self.next.as_ref()
+    }
+
+    /// Consumes the plan and returns the next configuration.
+    pub fn into_configuration(self) -> ClusterConfiguration {
+        self.next.into_inner()
+    }
+
+    pub(crate) fn into_validated(self) -> Valid<ClusterConfiguration> {
+        self.next
+    }
 }
 
 /// A Raft configuration entry.
@@ -548,9 +549,9 @@ pub struct ClusterMembership {
 }
 
 impl ClusterMembership {
-    pub fn new(configuration: ClusterConfiguration) -> Self {
+    pub fn new(configuration: Valid<ClusterConfiguration>) -> Self {
         Self {
-            configuration: ArcSwap::from_pointee(configuration),
+            configuration: ArcSwap::from_pointee(configuration.into_inner()),
             // Configuration changes are rare, so keeping them in memory by default
             // makes the applied entries inspectable without any extra wiring.
             journal: Some(Arc::new(InMemoryConfigurationJournal::default())),
@@ -558,19 +559,19 @@ impl ClusterMembership {
     }
 
     /// Creates a membership that does not keep a history of applied entries.
-    pub fn without_journal(configuration: ClusterConfiguration) -> Self {
+    pub fn without_journal(configuration: Valid<ClusterConfiguration>) -> Self {
         Self {
-            configuration: ArcSwap::from_pointee(configuration),
+            configuration: ArcSwap::from_pointee(configuration.into_inner()),
             journal: None,
         }
     }
 
     pub fn with_journal(
-        configuration: ClusterConfiguration,
+        configuration: Valid<ClusterConfiguration>,
         journal: Arc<dyn ConfigurationJournal>,
     ) -> Self {
         Self {
-            configuration: ArcSwap::from_pointee(configuration),
+            configuration: ArcSwap::from_pointee(configuration.into_inner()),
             journal: Some(journal),
         }
     }
@@ -598,22 +599,18 @@ impl ClusterMembership {
         // TODO Possible data race: by the time current thread reaches store
         // another thread might override the self.configuration
         let current = self.configuration();
-        if snapshot.cluster_id != current.cluster_id {
-            return Err(MembershipError::ClusterMismatch {
-                snapshot_cluster_id: snapshot.cluster_id.clone(),
-                local_cluster_id: current.cluster_id.clone(),
-            });
-        }
-        if snapshot.index < current.index {
-            return Err(MembershipError::StaleSnapshot {
-                snapshot_index: snapshot.index,
-                current_index: current.index,
-            });
-        }
-        snapshot.validate()?;
-        let arc_ref = Arc::new(snapshot);
-        self.configuration.store(Arc::clone(&arc_ref));
-        Ok(arc_ref)
+        let snapshot = Unvalidated::new(snapshot).validate_with(current.as_ref())?;
+        Ok(self.install_validated(snapshot))
+    }
+
+    /// Installs a configuration whose validation already produced a `Valid` proof.
+    pub(crate) fn install_validated(
+        &self,
+        configuration: Valid<ClusterConfiguration>,
+    ) -> Arc<ClusterConfiguration> {
+        let configuration = Arc::new(configuration.into_inner());
+        self.configuration.store(Arc::clone(&configuration));
+        configuration
     }
 
     /// Records an entry that has been committed by a quorum.
@@ -646,10 +643,9 @@ impl ClusterMembership {
                 expected: current.index + 1,
             });
         }
-        let next = Arc::new(current.applied(&entry.change)?);
+        let next = current.validated_plan(&entry.change)?;
         self.record_committed(entry)?;
-        self.configuration.store(Arc::clone(&next));
-        Ok(next)
+        Ok(self.install_validated(next.into_validated()))
     }
 }
 
@@ -669,7 +665,7 @@ mod tests {
         ClusterId::new("test").unwrap()
     }
 
-    fn three_voters() -> ClusterConfiguration {
+    fn three_voters() -> Valid<ClusterConfiguration> {
         ClusterConfiguration::new(
             cluster_id(),
             0,
@@ -752,6 +748,35 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_carries_the_validated_next_configuration() {
+        let current = three_voters();
+        let change = ConfigChange::AddLearner {
+            node_id: id("node4"),
+            address: address("node4:1004"),
+        };
+
+        let plan = current.validated_plan(&change).unwrap();
+        assert_eq!(plan.configuration().index, 1);
+        assert!(plan.configuration().is_learner(&id("node4")));
+        assert_eq!(plan.into_configuration(), current.applied(&change).unwrap());
+    }
+
+    #[test]
+    fn a_plan_rejects_an_invalid_starting_configuration() {
+        let mut current = three_voters().into_inner();
+        current.members.get_mut(&id("node1")).unwrap().id = id("other");
+
+        let error = current
+            .validated_plan(&ConfigChange::AddLearner {
+                node_id: id("node4"),
+                address: address("node4:1004"),
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, ConfigurationError::MemberIdMismatch { .. }));
+    }
+
+    #[test]
     fn membership_ignores_replayed_entries_and_rejects_gaps() {
         let membership = ClusterMembership::new(three_voters());
         let entry = ConfigurationEntry::new(
@@ -785,7 +810,7 @@ mod tests {
 
     #[test]
     fn configuration_round_trips_through_json() {
-        let configuration = three_voters();
+        let configuration = three_voters().into_inner();
         let json = serde_json::to_string(&configuration).unwrap();
         let decoded: ClusterConfiguration = serde_json::from_str(&json).unwrap();
 
@@ -814,7 +839,7 @@ mod tests {
     #[test]
     fn snapshot_from_another_cluster_is_rejected() {
         let membership = ClusterMembership::new(three_voters());
-        let mut snapshot = three_voters();
+        let mut snapshot = three_voters().into_inner();
         snapshot.cluster_id = ClusterId::new("other").unwrap();
 
         assert!(matches!(

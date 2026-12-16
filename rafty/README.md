@@ -363,10 +363,13 @@ which makes a single-node cluster usable.
 
 | Module | Contents |
 | --- | --- |
+| `config` | `Config`, YAML loading, static bootstrap configuration, and `ConfigValidationError`. |
+| `cluster` | `ClusterId`, `NodeAddress`, `ClusterConfiguration`, `ConfigChange`, `ConfigurationPlan`, and `ClusterMembership`. |
 | `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions and role-scoped operations live here. |
 | `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, and builds, starts, and stops the role jobs. |
 | `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, and `LogReplicationJob`. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
+| `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
 | `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, commit, log, and vote payloads. |
 | `log` | The `CommandLog` trait and an unimplemented `InMemoryCommandLog`. |
@@ -429,6 +432,43 @@ their boundary, and `rafty::error::Result<T>` is the matching result alias. The 
 typed wrapper; implementations wrap custom failures with `LogError::new(...)`,
 `StorageError::new(...)`, `JournalError::new(...)`, or `RemoteNodeError::new(...)`, which
 preserves the original error as the source.
+
+## Validation
+
+Validation is kept out of business methods. Shared machinery lives in `rafty::validation`:
+
+- `Validate` checks a value that is valid on its own.
+- `ValidateWith<C>` checks a value relative to a context; a tuple can be the context type.
+- `Unvalidated<T>` wraps a value before checking it. `Unvalidated::validate()` returns a
+  `Valid<T>` only after the check succeeds, and `Unvalidated::validate_with(context)` does the
+  same for contextual checks.
+
+The trait implementations live in `src/config/validation.rs` and
+`src/cluster/validation.rs`, next to but separate from the operations. `Valid<T>` has no
+mutable access, no `Deserialize` implementation, and no unchecked constructor, so
+validation cannot be bypassed by mutating, deserializing, or manually constructing a
+validated value.
+
+Context-dependent checks produce plans rather than a bare `Valid<T>`. A `Valid<ConfigChange>`
+would not record which `ClusterConfiguration` it was checked against; a `ConfigurationPlan`
+does. `ClusterConfiguration::change_plan(&change)` validates the change against the current
+configuration and returns a plan containing the already-validated next configuration. The
+leader and follower install from that plan, so the preconditions are not checked again.
+
+Current entry points:
+
+- `Config::from_yaml` and `Config::load` return `Valid<Config>`. `Valid<Config>::apply_overrides`
+  consumes the value and revalidates it, so a failed override cannot leave a validated
+  configuration behind.
+- `ClusterConfiguration::new` returns `Valid<ClusterConfiguration>`, and `ClusterMembership`
+  constructors require it. Incoming snapshots are checked with
+  `ValidateWith<ClusterConfiguration>` (cluster id, stale index, structural validity) before
+  installation.
+- `ConfigChange::validate_with(&current)` holds the membership transition rules;
+  `ConfigChange::apply` consumes a `Valid<ClusterConfiguration>`, checks the change against
+  it, applies the validated change, and revalidates the result before returning `Valid`.
+  `ClusterConfiguration::applied` remains a convenience that returns the plan's next
+  configuration.
 
 ## Usage
 
@@ -724,10 +764,15 @@ waits for the task to be dropped.
 ├── Cargo.toml          # workspace and shared dependency versions
 ├── rafty/
 │   ├── src/
+│   │   ├── config.rs
+│   │   ├── config/validation.rs
+│   │   ├── cluster.rs
+│   │   ├── cluster/validation.rs
 │   │   ├── node_state.rs
 │   │   ├── supervisor.rs # role transitions and job wiring
 │   │   ├── job/        # registry and the three built-in jobs
 │   │   ├── remote_node.rs
+│   │   ├── validation.rs
 │   │   ├── transport/  # message envelope and wire models
 │   │   ├── log.rs
 │   │   └── storage.rs

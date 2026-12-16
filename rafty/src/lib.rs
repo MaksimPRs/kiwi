@@ -8,5 +8,6 @@ pub mod remote_node;
 pub mod storage;
 pub mod supervisor;
 pub mod transport;
+pub mod validation;
 
 pub use error::{Error, Result};

@@ -429,13 +429,13 @@ impl ClusterClient {
             );
         }
 
-        let expected = match current.applied(&broadcast.entry.change) {
-            Ok(expected) => expected,
+        let plan = match current.validated_plan(&broadcast.entry.change) {
+            Ok(plan) => plan,
             Err(error) => {
                 return ConfigurationAck::rejected(current.index, error.to_string());
             }
         };
-        if expected != broadcast.configuration {
+        if plan.configuration() != &broadcast.configuration {
             return ConfigurationAck::rejected(
                 current.index,
                 "broadcast configuration does not match its entry",
@@ -445,14 +445,9 @@ impl ClusterClient {
         if let Err(error) = self.membership.record_committed(broadcast.entry.clone()) {
             return ConfigurationAck::rejected(current.index, error.to_string());
         }
-        let installed_snapshot = self.membership.install_snapshot(expected);
-        match installed_snapshot {
-            Ok(snapshot) => {
-                self.reconcile_remotes(&snapshot).await;
-                ConfigurationAck::accepted(broadcast.configuration.index)
-            }
-            Err(error) => ConfigurationAck::rejected(current.index, error.to_string()),
-        }
+        let snapshot = self.membership.install_validated(plan.into_validated());
+        self.reconcile_remotes(&snapshot).await;
+        ConfigurationAck::accepted(broadcast.configuration.index)
     }
 
     /// Proposes, replicates and applies a membership change as leader.
@@ -467,7 +462,8 @@ impl ClusterClient {
         let guard = self.begin_config_change()?;
 
         let current = self.membership.configuration();
-        let next = current.applied(&change)?;
+        let plan = current.validated_plan(&change)?;
+        let next = plan.configuration().clone();
         let entry = ConfigurationEntry::new(next.index, term, change);
         let configuration_broadcast = ConfigurationBroadcast {
             entry,
@@ -502,12 +498,9 @@ impl ClusterClient {
 
         self.deliver_to_new_members(&message, &current).await;
 
-        let ConfigurationBroadcast {
-            entry,
-            configuration,
-        } = configuration_broadcast;
-        self.membership.record_committed(entry)?;
-        let installed_configuration = self.membership.install_snapshot(configuration)?;
+        self.membership
+            .record_committed(configuration_broadcast.entry)?;
+        let installed_configuration = self.membership.install_validated(plan.into_validated());
         self.reconcile_remotes(&installed_configuration).await;
         drop(guard);
         Ok(installed_configuration)
