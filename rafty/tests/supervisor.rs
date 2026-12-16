@@ -6,8 +6,8 @@ mod support;
 use chrono::{DateTime, TimeDelta, Utc};
 use rafty::job::registry::JobKey;
 use rafty::log::CommandLog;
-use rafty::node_state::Node;
-use rafty::supervisor::NodeConfig;
+use rafty::node_state::{Node, NodeStateError};
+use rafty::supervisor::{NodeConfig, SupervisorError};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::vote::VoteRequest;
@@ -431,10 +431,13 @@ async fn stale_heartbeat_does_not_change_the_role() {
         .await
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("lower than node's term"),
-        "unexpected error: {error}"
-    );
+    assert!(matches!(
+        error,
+        SupervisorError::StaleHeartbeat {
+            request_term: 1,
+            local_term: 5
+        }
+    ));
     let follower = expect_follower(&supervisor.load());
     assert_eq!(follower.leader_id(), Some(&node_id("leader-a")));
     assert_eq!(
@@ -465,10 +468,13 @@ async fn a_same_term_heartbeat_from_another_leader_is_rejected() {
         .await
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("does not match"),
-        "unexpected error: {error}"
-    );
+    assert!(matches!(
+        &error,
+        SupervisorError::Node(NodeStateError::HeartbeatLeaderMismatch {
+            leader_id,
+            sender
+        }) if leader_id == &node_id("leader-a") && sender == &node_id("leader-b")
+    ));
     assert_eq!(
         expect_follower(&handle.load()).leader_id(),
         Some(&node_id("leader-a")),
@@ -501,10 +507,13 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
         .await
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("lower than node's term"),
-        "unexpected error: {error}"
-    );
+    assert!(matches!(
+        error,
+        SupervisorError::StaleHeartbeat {
+            request_term: 0,
+            local_term: 1
+        }
+    ));
     assert!(
         is_leader(&handle.load()),
         "a stale heartbeat must not force a step down"

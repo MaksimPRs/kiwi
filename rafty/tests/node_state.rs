@@ -2,7 +2,7 @@
 
 mod support;
 
-use rafty::node_state::{State, states::Follower};
+use rafty::node_state::{NodeStateError, State, states::Follower};
 use support::*;
 
 use std::sync::Arc;
@@ -116,9 +116,16 @@ async fn vote_from_an_unknown_candidate_is_rejected() {
     let state = plain_follower();
 
     let error = state.process_vote(node_id("whoever"), 1).unwrap_err();
-    let message = format!("{error:#}");
 
-    assert!(message.contains("whoever"), "unexpected message: {message}");
+    assert!(matches!(
+        &error,
+        NodeStateError::UnknownCandidate { candidate_id }
+            if candidate_id == &node_id("whoever")
+    ));
+    assert!(
+        error.to_string().contains("whoever"),
+        "unexpected message: {error}"
+    );
     assert_eq!(
         state.term(),
         0,

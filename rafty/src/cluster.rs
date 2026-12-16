@@ -13,7 +13,6 @@
 //! [`ConfigurationEntry`] or a join snapshot received from the leader.
 
 use crate::node_state::NodeId;
-use anyhow::{Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use http::uri::Authority;
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+/// An invalid [`ClusterId`].
+#[derive(Debug, Error)]
+pub enum ClusterIdError {
+    #[error("cluster id must not be empty")]
+    Empty,
+}
 
 /// Identifier of a Raft cluster.
 ///
@@ -32,7 +39,7 @@ use std::sync::{Arc, Mutex};
 pub struct ClusterId(Arc<str>);
 
 impl ClusterId {
-    pub fn new(value: impl Into<String>) -> Result<Self> {
+    pub fn new(value: impl Into<String>) -> Result<Self, ClusterIdError> {
         value.into().parse()
     }
 
@@ -48,21 +55,21 @@ impl Display for ClusterId {
 }
 
 impl FromStr for ClusterId {
-    type Err = anyhow::Error;
+    type Err = ClusterIdError;
 
-    fn from_str(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self, ClusterIdError> {
         let value = value.trim();
         if value.is_empty() {
-            bail!("cluster id must not be empty");
+            return Err(ClusterIdError::Empty);
         }
         Ok(Self(Arc::from(value)))
     }
 }
 
 impl TryFrom<String> for ClusterId {
-    type Error = anyhow::Error;
+    type Error = ClusterIdError;
 
-    fn try_from(value: String) -> Result<Self> {
+    fn try_from(value: String) -> Result<Self, ClusterIdError> {
         value.parse()
     }
 }
@@ -71,6 +78,23 @@ impl From<ClusterId> for String {
     fn from(value: ClusterId) -> Self {
         value.as_str().to_owned()
     }
+}
+
+/// An invalid [`NodeAddress`].
+#[derive(Debug, Error)]
+pub enum NodeAddressError {
+    #[error("node address host must not be empty")]
+    EmptyHostInput,
+    #[error("invalid node address [{value}]: {source}")]
+    Invalid {
+        value: String,
+        #[source]
+        source: http::uri::InvalidUri,
+    },
+    #[error("invalid node address [{value}]: host must not be empty")]
+    EmptyHost { value: String },
+    #[error("invalid node address [{value}]: expected host:port")]
+    MissingPort { value: String },
 }
 
 /// A dialable `host:port` pair.
@@ -83,10 +107,10 @@ impl From<ClusterId> for String {
 pub struct NodeAddress(Authority);
 
 impl NodeAddress {
-    pub fn new(host: impl AsRef<str>, port: u16) -> Result<Self> {
+    pub fn new(host: impl AsRef<str>, port: u16) -> Result<Self, NodeAddressError> {
         let host = host.as_ref().trim();
         if host.is_empty() {
-            bail!("node address host must not be empty");
+            return Err(NodeAddressError::EmptyHostInput);
         }
         let rendered = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{port}")
@@ -127,27 +151,32 @@ impl Display for NodeAddress {
 }
 
 impl FromStr for NodeAddress {
-    type Err = anyhow::Error;
+    type Err = NodeAddressError;
 
-    fn from_str(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self, NodeAddressError> {
         let value = value.trim();
-        let authority: Authority = value
-            .parse()
-            .map_err(|error| anyhow!("invalid node address [{value}]: {error}"))?;
+        let authority: Authority = value.parse().map_err(|source| NodeAddressError::Invalid {
+            value: value.to_owned(),
+            source,
+        })?;
         if authority.host().is_empty() {
-            bail!("invalid node address [{value}]: host must not be empty");
+            return Err(NodeAddressError::EmptyHost {
+                value: value.to_owned(),
+            });
         }
         if authority.port_u16().is_none() {
-            bail!("invalid node address [{value}]: expected host:port");
+            return Err(NodeAddressError::MissingPort {
+                value: value.to_owned(),
+            });
         }
         Ok(Self(authority))
     }
 }
 
 impl TryFrom<String> for NodeAddress {
-    type Error = anyhow::Error;
+    type Error = NodeAddressError;
 
-    fn try_from(value: String) -> Result<Self> {
+    fn try_from(value: String) -> Result<Self, NodeAddressError> {
         value.parse()
     }
 }
@@ -198,6 +227,34 @@ impl ClusterMember {
     }
 }
 
+/// A malformed or inconsistent cluster configuration.
+#[derive(Debug, Error)]
+pub enum ConfigurationError {
+    #[error("duplicate node id [{node_id}] in cluster configuration")]
+    DuplicateNodeId { node_id: NodeId },
+    #[error("member key [{key}] does not match member id [{member_id}]")]
+    MemberIdMismatch { key: NodeId, member_id: NodeId },
+    #[error("duplicate node address [{address}]")]
+    DuplicateAddress { address: NodeAddress },
+    #[error("configuration index overflow")]
+    IndexOverflow,
+    #[error("node [{node_id}] is already a member")]
+    NodeAlreadyMember { node_id: NodeId },
+    #[error("node [{node_id}] has a non-dialable address [{address}]")]
+    NonDialableAddress {
+        node_id: NodeId,
+        address: NodeAddress,
+    },
+    #[error("address [{address}] is already used by another member")]
+    AddressAlreadyUsed { address: NodeAddress },
+    #[error("node [{node_id}] is not a member")]
+    NotAMember { node_id: NodeId },
+    #[error("node [{node_id}] is already a voter")]
+    AlreadyVoter { node_id: NodeId },
+    #[error("cannot remove the last voter [{node_id}]")]
+    LastVoter { node_id: NodeId },
+}
+
 /// The full membership of a cluster at a given configuration index.
 ///
 /// The index is the Raft log index of the entry that produced this configuration.
@@ -214,11 +271,12 @@ impl ClusterConfiguration {
         cluster_id: ClusterId,
         index: u64,
         members: impl IntoIterator<Item = ClusterMember>,
-    ) -> Result<Self> {
+    ) -> Result<Self, ConfigurationError> {
         let mut by_id = HashMap::new();
         for member in members {
-            if by_id.insert(member.id.clone(), member).is_some() {
-                bail!("duplicate node id in cluster configuration");
+            let node_id = member.id.clone();
+            if by_id.insert(node_id.clone(), member).is_some() {
+                return Err(ConfigurationError::DuplicateNodeId { node_id });
             }
         }
         let configuration = Self {
@@ -230,16 +288,21 @@ impl ClusterConfiguration {
         Ok(configuration)
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<(), ConfigurationError> {
         let mut addresses = HashSet::with_capacity(self.members.len());
         for (id, member) in &self.members {
             if id != &member.id {
-                bail!("member key [{id}] does not match member id [{}]", member.id);
+                return Err(ConfigurationError::MemberIdMismatch {
+                    key: id.clone(),
+                    member_id: member.id.clone(),
+                });
             }
             // Placeholder addresses (used by in-process transports) are not dialable and
             // are allowed to repeat. Real addresses must be unique.
             if member.address.is_dialable() && !addresses.insert(member.address.clone()) {
-                bail!("duplicate node address [{}]", member.address);
+                return Err(ConfigurationError::DuplicateAddress {
+                    address: member.address.clone(),
+                });
             }
         }
         Ok(())
@@ -295,27 +358,34 @@ impl ClusterConfiguration {
     ///
     /// This is the validation used by both the leader (before broadcasting) and the
     /// follower (before installing).
-    pub fn applied(&self, change: &ConfigChange) -> Result<Self> {
+    pub fn applied(&self, change: &ConfigChange) -> Result<Self, ConfigurationError> {
         let mut next = self.clone();
         next.index = self
             .index
             .checked_add(1)
-            .ok_or_else(|| anyhow!("configuration index overflow"))?;
+            .ok_or(ConfigurationError::IndexOverflow)?;
 
         match change {
             ConfigChange::AddLearner { node_id, address } => {
                 if next.members.contains_key(node_id) {
-                    bail!("node [{node_id}] is already a member");
+                    return Err(ConfigurationError::NodeAlreadyMember {
+                        node_id: node_id.clone(),
+                    });
                 }
                 if !address.is_dialable() {
-                    bail!("node [{node_id}] has a non-dialable address [{address}]");
+                    return Err(ConfigurationError::NonDialableAddress {
+                        node_id: node_id.clone(),
+                        address: address.clone(),
+                    });
                 }
                 if next
                     .members
                     .values()
                     .any(|member| &member.address == address)
                 {
-                    bail!("address [{address}] is already used by another member");
+                    return Err(ConfigurationError::AddressAlreadyUsed {
+                        address: address.clone(),
+                    });
                 }
                 next.members.insert(
                     node_id.clone(),
@@ -323,22 +393,29 @@ impl ClusterConfiguration {
                 );
             }
             ConfigChange::Promote { node_id } => {
-                let member = next
-                    .members
-                    .get_mut(node_id)
-                    .ok_or_else(|| anyhow!("node [{node_id}] is not a member"))?;
+                let member = next.members.get_mut(node_id).ok_or_else(|| {
+                    ConfigurationError::NotAMember {
+                        node_id: node_id.clone(),
+                    }
+                })?;
                 if member.is_voter() {
-                    bail!("node [{node_id}] is already a voter");
+                    return Err(ConfigurationError::AlreadyVoter {
+                        node_id: node_id.clone(),
+                    });
                 }
                 member.role = MemberRole::Voter;
             }
             ConfigChange::Remove { node_id } => {
-                let member = next
-                    .members
-                    .get(node_id)
-                    .ok_or_else(|| anyhow!("node [{node_id}] is not a member"))?;
+                let member =
+                    next.members
+                        .get(node_id)
+                        .ok_or_else(|| ConfigurationError::NotAMember {
+                            node_id: node_id.clone(),
+                        })?;
                 if member.is_voter() && next.voter_count() == 1 {
-                    bail!("cannot remove the last voter [{node_id}]");
+                    return Err(ConfigurationError::LastVoter {
+                        node_id: node_id.clone(),
+                    });
                 }
                 next.members.remove(node_id);
             }
@@ -387,15 +464,31 @@ impl ConfigurationEntry {
     }
 }
 
+/// A failure reported by a [`ConfigurationJournal`] implementation.
+#[derive(Debug, Error)]
+pub enum JournalError {
+    #[error("configuration journal is poisoned")]
+    Poisoned,
+    #[error("configuration journal operation failed: {0}")]
+    Operation(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl JournalError {
+    /// Wraps an implementation-specific error, preserving it as the source.
+    pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Operation(error.into())
+    }
+}
+
 /// Optional durable record of committed configuration entries.
 ///
 /// The repository has no durable log yet, so the default journal is in-memory. The
 /// trait exists so a persistent implementation can be plugged in without changing the
 /// membership code.
 pub trait ConfigurationJournal: Debug + Send + Sync {
-    fn record(&self, entry: ConfigurationEntry) -> Result<()>;
+    fn record(&self, entry: ConfigurationEntry) -> Result<(), JournalError>;
     // TODO Consider returning slice instead
-    fn entries(&self) -> Result<Vec<ConfigurationEntry>>;
+    fn entries(&self) -> Result<Vec<ConfigurationEntry>, JournalError>;
 }
 
 #[derive(Debug, Default)]
@@ -404,21 +497,44 @@ pub struct InMemoryConfigurationJournal {
 }
 
 impl ConfigurationJournal for InMemoryConfigurationJournal {
-    fn record(&self, entry: ConfigurationEntry) -> Result<()> {
+    fn record(&self, entry: ConfigurationEntry) -> Result<(), JournalError> {
         self.entries
             .lock()
-            .map_err(|_| anyhow!("configuration journal is poisoned"))?
+            .map_err(|_| JournalError::Poisoned)?
             .push(entry);
         Ok(())
     }
 
-    fn entries(&self) -> Result<Vec<ConfigurationEntry>> {
+    fn entries(&self) -> Result<Vec<ConfigurationEntry>, JournalError> {
         Ok(self
             .entries
             .lock()
-            .map_err(|_| anyhow!("configuration journal is poisoned"))?
+            .map_err(|_| JournalError::Poisoned)?
             .clone())
     }
+}
+
+/// A failed membership snapshot or configuration-entry application.
+#[derive(Debug, Error)]
+pub enum MembershipError {
+    #[error(
+        "configuration belongs to cluster [{snapshot_cluster_id}], local cluster is [{local_cluster_id}]"
+    )]
+    ClusterMismatch {
+        snapshot_cluster_id: ClusterId,
+        local_cluster_id: ClusterId,
+    },
+    #[error("refusing stale configuration snapshot: index {snapshot_index} < {current_index}")]
+    StaleSnapshot {
+        snapshot_index: u64,
+        current_index: u64,
+    },
+    #[error("configuration entry gap: got index {got}, expected {expected}")]
+    EntryGap { got: u64, expected: u64 },
+    #[error(transparent)]
+    Configuration(#[from] ConfigurationError),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
 }
 
 /// Thread-safe holder for the currently applied [`ClusterConfiguration`].
@@ -464,11 +580,12 @@ impl ClusterMembership {
     }
 
     /// Committed configuration entries applied to this membership, oldest first.
-    pub fn entries(&self) -> Result<Vec<ConfigurationEntry>> {
+    pub fn entries(&self) -> Result<Vec<ConfigurationEntry>, MembershipError> {
         match &self.journal {
             Some(journal) => journal.entries(),
             None => Ok(Vec::with_capacity(0)),
         }
+        .map_err(MembershipError::from)
     }
 
     /// Replaces the configuration with an authoritative snapshot (e.g. from a join
@@ -477,23 +594,21 @@ impl ClusterMembership {
     pub fn install_snapshot(
         &self,
         snapshot: ClusterConfiguration,
-    ) -> Result<Arc<ClusterConfiguration>> {
+    ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
         // TODO Possible data race: by the time current thread reaches store
         // another thread might override the self.configuration
         let current = self.configuration();
         if snapshot.cluster_id != current.cluster_id {
-            bail!(
-                "refusing configuration for cluster [{}] on cluster [{}]",
-                snapshot.cluster_id,
-                current.cluster_id
-            );
+            return Err(MembershipError::ClusterMismatch {
+                snapshot_cluster_id: snapshot.cluster_id.clone(),
+                local_cluster_id: current.cluster_id.clone(),
+            });
         }
         if snapshot.index < current.index {
-            bail!(
-                "refusing stale configuration snapshot: index {} < {}",
-                snapshot.index,
-                current.index
-            );
+            return Err(MembershipError::StaleSnapshot {
+                snapshot_index: snapshot.index,
+                current_index: current.index,
+            });
         }
         snapshot.validate()?;
         let arc_ref = Arc::new(snapshot);
@@ -505,7 +620,7 @@ impl ClusterMembership {
     ///
     /// [`ClusterMembership::apply`] records automatically; this is for the leader path,
     /// where the configuration is installed as a snapshot after the quorum ack.
-    pub fn record_committed(&self, entry: ConfigurationEntry) -> Result<()> {
+    pub fn record_committed(&self, entry: ConfigurationEntry) -> Result<(), MembershipError> {
         if let Some(journal) = &self.journal {
             journal.record(entry)?;
         }
@@ -517,17 +632,19 @@ impl ClusterMembership {
     /// Returns the current configuration unchanged when the entry was already applied
     /// (at-least-once delivery) and fails when entries were skipped, because applying a
     /// later change without its predecessor could corrupt membership.
-    pub fn apply(&self, entry: ConfigurationEntry) -> Result<Arc<ClusterConfiguration>> {
+    pub fn apply(
+        &self,
+        entry: ConfigurationEntry,
+    ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
         let current = self.configuration();
         if entry.index <= current.index {
             return Ok(current);
         }
         if entry.index != current.index + 1 {
-            bail!(
-                "configuration entry gap: got index {}, expected {}",
-                entry.index,
-                current.index + 1
-            );
+            return Err(MembershipError::EntryGap {
+                got: entry.index,
+                expected: current.index + 1,
+            });
         }
         let next = Arc::new(current.applied(&entry.change)?);
         self.record_committed(entry)?;
@@ -612,7 +729,10 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(error.to_string().contains("last voter"));
+        assert!(matches!(
+            error,
+            ConfigurationError::LastVoter { node_id } if node_id == id("node1")
+        ));
     }
 
     #[test]
@@ -624,7 +744,11 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(error.to_string().contains("already used"));
+        assert!(matches!(
+            error,
+            ConfigurationError::AddressAlreadyUsed { address }
+                if address.to_string() == "node2:1002"
+        ));
     }
 
     #[test]
@@ -650,7 +774,13 @@ mod tests {
                 node_id: id("node4"),
             },
         );
-        assert!(membership.apply(gap).is_err());
+        assert!(matches!(
+            membership.apply(gap),
+            Err(MembershipError::EntryGap {
+                got: 3,
+                expected: 2
+            })
+        ));
     }
 
     #[test]
@@ -687,7 +817,10 @@ mod tests {
         let mut snapshot = three_voters();
         snapshot.cluster_id = ClusterId::new("other").unwrap();
 
-        assert!(membership.install_snapshot(snapshot).is_err());
+        assert!(matches!(
+            membership.install_snapshot(snapshot),
+            Err(MembershipError::ClusterMismatch { .. })
+        ));
     }
 
     #[test]

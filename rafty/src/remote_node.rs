@@ -1,6 +1,6 @@
 use crate::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigChange,
-    ConfigurationEntry, NodeAddress,
+    ConfigurationEntry, ConfigurationError, MembershipError, NodeAddress,
 };
 use crate::node_state::NodeId;
 use crate::transport::model::command::Command;
@@ -13,10 +13,8 @@ use crate::transport::model::membership::{
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, NodeAware};
-use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
 use dashmap::mapref::multiple::RefMulti;
 use dashmap::mapref::one::Ref;
 use futures::StreamExt;
@@ -28,6 +26,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use thiserror::Error;
 use tokio::time::timeout;
 
 #[async_trait]
@@ -84,13 +83,27 @@ pub trait JoinClient: Debug + Send + Sync {
     async fn join(&self, req: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse>;
 }
 
+/// A failure reported while building a remote-node transport.
+#[derive(Debug, Error)]
+pub enum RemoteNodeError {
+    #[error("unable to create remote node transport: {0}")]
+    Create(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl RemoteNodeError {
+    /// Wraps an implementation-specific error, preserving it as the source.
+    pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Create(error.into())
+    }
+}
+
 /// Builds a transport for a member that was added at runtime.
 ///
 /// The membership layer knows *who* the peers are and *where* they live; this factory
 /// turns an address into role-specific HTTP clients.
 #[async_trait]
 pub trait RemoteNodeFactory: Debug + Send + Sync {
-    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode>;
+    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
 }
 
 #[derive(Debug)]
@@ -158,6 +171,31 @@ impl Drop for ConfigChangeGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// A failure of a cluster RPC or membership operation.
+#[derive(Debug, Error)]
+pub enum ClusterClientError {
+    #[error("leader with id [{leader_id}] not found")]
+    LeaderNotFound { leader_id: NodeId },
+    #[error("seed node [{seed}] is not known to this node")]
+    SeedUnknown { seed: NodeId },
+    #[error("join request to [{seed}] timed out")]
+    JoinTimedOut { seed: NodeId },
+    #[error("another configuration change is already in progress")]
+    ConfigurationChangeInProgress,
+    #[error("cannot change the configuration of a cluster without voters")]
+    NoVotersForConfigurationChange,
+    #[error("cluster has no voters; the node has not joined yet")]
+    NoVoters,
+    #[error("remote call failed: {0}")]
+    RemoteCallFailed(#[from] tokio::time::error::Elapsed),
+    #[error("quorum has not been achieved for request: {request}")]
+    QuorumNotReached { request: String },
+    #[error(transparent)]
+    Configuration(#[from] ConfigurationError),
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
 }
 
 #[derive(Debug)]
@@ -240,11 +278,14 @@ impl ClusterClient {
     }
 
     /// Committed configuration entries, oldest first.
-    pub fn configuration_history(&self) -> Result<Vec<ConfigurationEntry>> {
-        self.membership.entries()
+    pub fn configuration_history(&self) -> Result<Vec<ConfigurationEntry>, ClusterClientError> {
+        Ok(self.membership.entries()?)
     }
 
-    pub async fn heartbeat(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<()> {
+    pub async fn heartbeat(
+        &self,
+        request: ClusterMessage<HeartbeatRequest>,
+    ) -> Result<(), ClusterClientError> {
         let expected = self
             .remote_nodes
             .iter()
@@ -261,7 +302,7 @@ impl ClusterClient {
         .map(|_| ())
     }
 
-    pub async fn push(&self, request: ClusterMessage<Command>) -> Result<()> {
+    pub async fn push(&self, request: ClusterMessage<Command>) -> Result<(), ClusterClientError> {
         self.broadcast_call_quorum(
             &request,
             async |node, command| node.leader_client.send_payload(command).await,
@@ -271,7 +312,10 @@ impl ClusterClient {
         .map(|_| ())
     }
 
-    pub async fn commit(&self, request: ClusterMessage<CommitRequest>) -> Result<()> {
+    pub async fn commit(
+        &self,
+        request: ClusterMessage<CommitRequest>,
+    ) -> Result<(), ClusterClientError> {
         self.broadcast_call_quorum(
             &request,
             async |node, req| node.leader_client.commit(req).await,
@@ -285,7 +329,7 @@ impl ClusterClient {
         &self,
         term: &AtomicU64,
         request: ClusterMessage<VoteRequest>,
-    ) -> Result<()> {
+    ) -> Result<(), ClusterClientError> {
         self.broadcast_call_quorum(
             &request,
             async |node, req| node.candidate_client.ask_for_vote(req).await,
@@ -299,12 +343,9 @@ impl ClusterClient {
         &self,
         leader_id: NodeId,
         request: ClusterMessage<LogReplicationRequest>,
-    ) -> Result<LogReplicationResponse> {
+    ) -> Result<LogReplicationResponse, ClusterClientError> {
         let Some(leader_node) = self.remote_nodes.get(&leader_id) else {
-            return Err(anyhow!(
-                "leader with id [{:?}] not found",
-                request.node_id()
-            ));
+            return Err(ClusterClientError::LeaderNotFound { leader_id });
         };
         let message = leader_node.follower_client.request_log(request).await;
         Ok(message.payload)
@@ -327,18 +368,21 @@ impl ClusterClient {
         &self,
         seed: &NodeId,
         request: ClusterMessage<Arc<JoinRequest>>,
-    ) -> Result<ClusterMessage<JoinResponse>> {
+    ) -> Result<ClusterMessage<JoinResponse>, ClusterClientError> {
         let remote = self
             .remote_nodes
             .get(seed)
-            .ok_or_else(|| anyhow!("seed node [{seed}] is not known to this node"))?;
+            .ok_or_else(|| ClusterClientError::SeedUnknown { seed: seed.clone() })?;
         timeout(self.max_timeout, remote.join_client.join(&request))
             .await
-            .map_err(|_| anyhow!("join request to [{seed}] timed out"))
+            .map_err(|_| ClusterClientError::JoinTimedOut { seed: seed.clone() })
     }
 
     /// Installs the authoritative configuration returned by the leader.
-    pub async fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<()> {
+    pub async fn install_snapshot(
+        &self,
+        configuration: ClusterConfiguration,
+    ) -> Result<(), ClusterClientError> {
         let configuration = self.membership.install_snapshot(configuration)?;
         self.reconcile_remotes(&configuration).await;
         Ok(())
@@ -419,7 +463,7 @@ impl ClusterClient {
         &self,
         change: ConfigChange,
         term: u64,
-    ) -> Result<Arc<ClusterConfiguration>> {
+    ) -> Result<Arc<ClusterConfiguration>, ClusterClientError> {
         let guard = self.begin_config_change()?;
 
         let current = self.membership.configuration();
@@ -433,7 +477,7 @@ impl ClusterClient {
 
         let quorum_configuration = Arc::clone(&current);
         let Some(quorum) = current.quorum_size() else {
-            bail!("cannot change the configuration of a cluster without voters");
+            return Err(ClusterClientError::NoVotersForConfigurationChange);
         };
         let needed = if current.is_voter(&self.node_id) {
             quorum.saturating_sub(1)
@@ -469,10 +513,10 @@ impl ClusterClient {
         Ok(installed_configuration)
     }
 
-    fn begin_config_change(&self) -> Result<ConfigChangeGuard<'_>> {
+    fn begin_config_change(&self) -> Result<ConfigChangeGuard<'_>, ClusterClientError> {
         self.config_change_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| anyhow!("another configuration change is already in progress"))?;
+            .map_err(|_| ClusterClientError::ConfigurationChangeInProgress)?;
         Ok(ConfigChangeGuard(&self.config_change_in_flight))
     }
 
@@ -506,22 +550,16 @@ impl ClusterClient {
         if let Some(remote) = self.remote_nodes.get(&member.id) {
             return Some(remote);
         }
-        let factory = self.factory.as_ref()?;
-        match factory.create(member).await {
-            Ok(remote) => {
-                match self.remote_nodes.entry(member.id.clone()) {
-                    // Another caller registered a transport for this member
-                    // while we were building one; keep the existing entry.
-                    Entry::Occupied(_) => {}
-                    Entry::Vacant(entry) => {
-                        entry.insert(remote);
-                    }
-                }
-                self.remote_nodes.get(&member.id)
-            }
+        match self.factory.as_ref()?.create(member).await {
+            Ok(remote) => Some(
+                self.remote_nodes
+                    .entry(member.id.clone())
+                    .or_insert(remote)
+                    .downgrade(),
+            ),
             Err(error) => {
                 warn!(
-                    "[membership] unable to build a transport for [{}] at [{}]: {error:#}",
+                    "[membership] unable to build a transport for [{}] at [{}]: {error}",
                     member.id, member.address
                 );
                 None
@@ -549,7 +587,7 @@ impl ClusterClient {
         request: &Req,
         remote_call_fn: RemCall,
         success_predicate: SuccessPred,
-    ) -> Result<HashMap<NodeId, Resp>>
+    ) -> Result<HashMap<NodeId, Resp>, ClusterClientError>
     where
         RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
@@ -558,7 +596,7 @@ impl ClusterClient {
         let Some(quorum) = configuration.quorum_size() else {
             // A node that has not joined yet has no voters. Treating that as "quorum
             // already reached" would let it win an election or commit changes alone.
-            bail!("cluster has no voters; the node has not joined yet")
+            return Err(ClusterClientError::NoVoters);
         };
         let needed = if configuration.is_voter(&self.node_id) {
             quorum.saturating_sub(1)
@@ -585,7 +623,7 @@ impl ClusterClient {
         success_criteria: SuccessPred,
         quorum_predicate: QuorumPred,
         tolerate_errors: bool,
-    ) -> Result<HashMap<NodeId, Resp>>
+    ) -> Result<HashMap<NodeId, Resp>, ClusterClientError>
     where
         RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
@@ -609,7 +647,7 @@ impl ClusterClient {
                 Err(error) if tolerate_errors => {
                     warn!("[broadcast] remote call did not finish in time: {error}")
                 }
-                Err(error) => return Err(anyhow!("remote call failed: {error}")),
+                Err(error) => return Err(ClusterClientError::RemoteCallFailed(error)),
             }
             // Configuration broadcasts must reach every member, so they keep collecting
             // responses even after a quorum has been reached (`tolerate_errors` is the
@@ -622,9 +660,9 @@ impl ClusterClient {
         if quorum_predicate(succeeded_requests.keys()) {
             Ok(succeeded_requests)
         } else {
-            Err(anyhow!(
-                "Batch request failed. Quorum hasn't been achieved for request: {request:?}"
-            ))
+            Err(ClusterClientError::QuorumNotReached {
+                request: format!("{request:?}"),
+            })
         }
     }
 }

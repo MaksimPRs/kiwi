@@ -8,7 +8,7 @@ use rafty::job::join::JoinJob;
 use rafty::job::registry::{Control, Job, JobContext};
 use rafty::node_state::NodeId;
 use rafty::node_state::{Node, State, states::Leader};
-use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeFactory};
+use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeError, RemoteNodeFactory};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::membership::{ConfigurationBroadcast, JoinRequest, JoinResponse};
 use rafty::transport::model::vote::VoteRequest;
@@ -343,7 +343,7 @@ struct RecordingFactory {
 
 #[async_trait]
 impl RemoteNodeFactory for RecordingFactory {
-    async fn create(&self, member: &ClusterMember) -> anyhow::Result<RemoteNode> {
+    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
         let counters = Arc::new(Counters::default());
         self.built
             .lock()

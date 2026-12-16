@@ -6,8 +6,8 @@
 mod support;
 
 use chrono::{DateTime, Utc};
-use rafty::node_state::State;
 use rafty::node_state::states::Follower;
+use rafty::node_state::{NodeStateError, State};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use rstest::rstest;
@@ -96,6 +96,11 @@ async fn heartbeat_in_the_current_term_from_another_leader_is_rejected() {
         .process_heartbeat(heartbeat("impostor", 4, Default::default()))
         .unwrap_err();
 
+    assert!(matches!(
+        &error,
+        NodeStateError::HeartbeatLeaderMismatch { leader_id, sender }
+            if leader_id == &node_id("leader-a") && sender == &node_id("impostor")
+    ));
     assert!(
         error.to_string().contains("does not match"),
         "unexpected error: {error}"
@@ -121,10 +126,10 @@ async fn heartbeat_in_the_current_term_without_a_known_leader_is_rejected() {
         .process_heartbeat(heartbeat("leader-b", 2, Default::default()))
         .unwrap_err();
 
-    assert!(
-        error.to_string().contains("unknown"),
-        "unexpected error: {error}"
-    );
+    assert!(matches!(
+        error,
+        NodeStateError::HeartbeatLeaderUnknown { term: 2 }
+    ));
     assert_eq!(state.leader_id(), None);
     assert_eq!(state.term(), 2);
 }

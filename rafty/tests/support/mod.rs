@@ -5,7 +5,6 @@
 
 #![allow(dead_code)]
 
-use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -14,12 +13,12 @@ use rafty::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
 use rafty::job::registry::JobRegistry;
-use rafty::log::CommandLog;
+use rafty::log::{CommandLog, LogError};
 use rafty::node_state::{Node, NodeId, State, states::Follower};
 use rafty::remote_node::{
     CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode,
 };
-use rafty::storage::Storage;
+use rafty::storage::{Storage, StorageError};
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::Key;
@@ -163,18 +162,18 @@ impl FakeLog {
 }
 
 impl CommandLog for FakeLog {
-    fn push(&self, cmd: Command) -> Result<()> {
+    fn push(&self, cmd: Command) -> Result<(), LogError> {
         if self.fail_push.load(Ordering::SeqCst) {
-            return Err(anyhow!("injected push failure"));
+            return Err(LogError::new("injected push failure"));
         }
         let timestamp = cmd.timestamp().unwrap_or_else(Utc::now);
         self.commands.lock().unwrap().push((timestamp, cmd));
         Ok(())
     }
 
-    fn push_all(&self, cmds: Vec<Command>) -> Result<()> {
+    fn push_all(&self, cmds: Vec<Command>) -> Result<(), LogError> {
         if self.fail_push_all.load(Ordering::SeqCst) {
-            return Err(anyhow!("injected push_all failure"));
+            return Err(LogError::new("injected push_all failure"));
         }
         for cmd in cmds {
             self.push(cmd)?;
@@ -182,9 +181,9 @@ impl CommandLog for FakeLog {
         Ok(())
     }
 
-    fn commit(&self, key: Key) -> Result<Payload> {
+    fn commit(&self, key: Key) -> Result<Payload, LogError> {
         if self.fail_commit.load(Ordering::SeqCst) {
-            return Err(anyhow!("injected commit failure"));
+            return Err(LogError::new("injected commit failure"));
         }
         self.commands
             .lock()
@@ -195,10 +194,10 @@ impl CommandLog for FakeLog {
                 Command::Set(stored_key, payload, _) if *stored_key == key => Some(payload.clone()),
                 _ => None,
             })
-            .ok_or_else(|| anyhow!("no value logged for key [{key:?}]"))
+            .ok_or_else(|| LogError::new(format!("no value logged for key [{key:?}]")))
     }
 
-    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>> {
+    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>, LogError> {
         Ok(self
             .commands
             .lock()
@@ -248,16 +247,16 @@ impl FakeStorage {
 }
 
 impl Storage for FakeStorage {
-    fn push(&self, key: Key, payload: Payload) -> Result<()> {
+    fn push(&self, key: Key, payload: Payload) -> Result<(), StorageError> {
         if self.fail.load(Ordering::SeqCst) {
-            return Err(anyhow!("injected storage failure"));
+            return Err(StorageError::new("injected storage failure"));
         }
         self.values.lock().unwrap().insert(key, payload);
         self.pushes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn get(&self, key: Key) -> Result<Option<Payload>> {
+    fn get(&self, key: Key) -> Result<Option<Payload>, StorageError> {
         Ok(self.values.lock().unwrap().get(&key).cloned())
     }
 }
