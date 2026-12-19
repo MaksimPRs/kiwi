@@ -3,11 +3,24 @@
 mod support;
 
 use rafty::node_state::{NodeStateError, State, states::Follower};
+use rafty::transport::model::ClusterMessage;
+use rafty::transport::model::vote::VoteRequest;
 use support::*;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
+    ClusterMessage::new(
+        node_id(from),
+        term,
+        VoteRequest {
+            last_index: 0,
+            last_term: 0,
+        },
+    )
+}
 
 fn plain_follower() -> State<Follower> {
     follower_state(
@@ -46,7 +59,7 @@ async fn transitions_preserve_node_id_and_share_the_term() {
 
     // The term lives behind a shared pointer: bumping it through one handle is visible
     // through every other handle derived from the same node.
-    let _ = follower.process_vote(node_id("peer"), 7);
+    let _ = follower.process_vote(vote_request("peer", 7));
     assert_eq!(candidate.term(), 7);
 
     let leader = candidate.into_leader();
@@ -68,7 +81,7 @@ async fn candidate_and_leader_can_step_down_to_a_known_leader() {
 async fn vote_from_higher_term_is_granted_and_advances_the_term() {
     let state = follower_with_candidates(&["peer"]);
 
-    let response = state.process_vote(node_id("peer"), 5).unwrap();
+    let response = state.process_vote(vote_request("peer", 5)).unwrap();
 
     assert!(response.payload.voted);
     assert_eq!(state.term(), 5);
@@ -81,17 +94,17 @@ async fn vote_from_higher_term_is_granted_and_advances_the_term() {
 async fn second_vote_in_the_same_term_is_denied() {
     let state = follower_with_candidates(&["peer-a", "peer-b"]);
 
-    assert!(state.process_vote(node_id("peer-a"), 5).unwrap().payload.voted);
-    assert!(!state.process_vote(node_id("peer-b"), 5).unwrap().payload.voted);
+    assert!(state.process_vote(vote_request("peer-a", 5)).unwrap().payload.voted);
+    assert!(!state.process_vote(vote_request("peer-b", 5)).unwrap().payload.voted);
     assert_eq!(state.term(), 5);
 }
 
 #[tokio::test]
 async fn vote_from_lower_term_is_denied() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), 10);
+    let _ = state.process_vote(vote_request("peer", 10));
 
-    let response = state.process_vote(node_id("peer"), 3).unwrap();
+    let response = state.process_vote(vote_request("peer", 3)).unwrap();
 
     assert!(!response.payload.voted);
     assert_eq!(state.term(), 10);
@@ -100,9 +113,9 @@ async fn vote_from_lower_term_is_denied() {
 #[tokio::test]
 async fn vote_response_reports_the_responders_term() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), 10);
+    let _ = state.process_vote(vote_request("peer", 10));
 
-    let response = state.process_vote(node_id("peer"), 3).unwrap();
+    let response = state.process_vote(vote_request("peer", 3)).unwrap();
 
     assert!(!response.payload.voted);
     assert_eq!(
@@ -115,7 +128,7 @@ async fn vote_response_reports_the_responders_term() {
 async fn vote_from_an_unknown_candidate_is_rejected() {
     let state = plain_follower();
 
-    let error = state.process_vote(node_id("whoever"), 1).unwrap_err();
+    let error = state.process_vote(vote_request("whoever", 1)).unwrap_err();
 
     assert!(matches!(
         &error,
@@ -139,14 +152,14 @@ async fn candidate_vote_uses_the_same_term_bookkeeping() {
 
     assert!(
         candidate
-            .process_vote(node_id("candidate2"), 2)
+            .process_vote(vote_request("candidate2", 2))
             .unwrap()
             .payload
             .voted
     );
     assert!(
         !candidate
-            .process_vote(node_id("candidate2"), 2)
+            .process_vote(vote_request("candidate2", 2))
             .unwrap()
             .payload
             .voted
@@ -209,7 +222,7 @@ async fn vote_responses_from_a_superseded_term_are_ignored() {
     // The yes-vote for term 1 is on its way back when a vote request for a
     // higher term reaches this node and advances the shared term.
     wait_until(|| peer.votes.load(Ordering::SeqCst) == 1).await;
-    let higher = probe.process_vote(node_id("node2"), 2).unwrap();
+    let higher = probe.process_vote(vote_request("node2", 2)).unwrap();
     assert!(higher.payload.voted);
     assert_eq!(higher.metadata.term, 2);
 
@@ -262,7 +275,7 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
     // The yes-vote has already been counted when the vote request for a higher
     // term reaches this node, so the win belongs to a term the node left.
     relay.wait_until_asked().await;
-    let higher = probe.process_vote(node_id("node2"), 2).unwrap();
+    let higher = probe.process_vote(vote_request("node2", 2)).unwrap();
     assert!(higher.payload.voted);
 
     let follower = election
@@ -327,7 +340,7 @@ async fn election_times_out_when_peers_do_not_answer() {
 #[ignore = "known bug: AtomicU64::fetch_add wraps, so a term at u64::MAX becomes 0"]
 async fn term_does_not_wrap_around() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), u64::MAX);
+    let _ = state.process_vote(vote_request("peer", u64::MAX));
     let observer = state.clone();
     let candidate = state.into_candidate();
 

@@ -2,39 +2,42 @@
 //!
 //! Everything here is deliberately small and inspectable: the fakes record what the node
 //! asked them to do, can be told to fail, and can simulate slow or unresponsive peers.
+//! The default log and storage double wrap the real `InMemoryCommandLog` and
+//! `InMemoryStorage` so tests exercise the reference implementations.
 
 #![allow(dead_code)]
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use rafty::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
 use rafty::job::registry::JobRegistry;
-use rafty::log::{CommandLog, LogError};
-use rafty::node_state::{Node, NodeId, State, states::Follower};
+use rafty::log::{
+    AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogIndex, LogSnapshot, Term,
+};
+use rafty::node_state::{Node, NodeId, State, states::Follower, states::Leader};
 use rafty::remote_node::{
     CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode,
 };
-use rafty::storage::{Storage, StorageError};
+use rafty::storage::{InMemoryStorage, Storage, StorageError};
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::Key;
-use rafty::transport::model::command::{Command, Payload, TimeAware};
-use rafty::transport::model::common::{
-    CommitRequest, CommitResponse, HeartbeatRequest, HeartbeatResponse,
+use rafty::transport::model::command::{Command, Payload};
+use rafty::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
+use rafty::transport::model::log::{
+    AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
-use rafty::transport::model::log::{LogReplicationRequest, LogReplicationResponse};
 use rafty::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
 use rafty::transport::model::vote::{VoteRequest, VoteResponse};
 use rafty::validation::Valid;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 pub const PERIOD: Duration = Duration::from_millis(150);
@@ -49,6 +52,8 @@ pub fn range_config(min: Duration, max: Duration, heartbeat_period: Duration) ->
         election_timeout: (min..=max).into(),
         heartbeat_period,
         replication_chunk_size: 1024,
+        snapshot_threshold: 1000,
+        snapshot_interval: Duration::from_secs(3600),
     })
 }
 
@@ -81,30 +86,27 @@ pub async fn wait_until(mut condition: impl FnMut() -> bool) {
     panic!("condition did not hold in time");
 }
 
+/// Reads the term of the role currently installed in a node snapshot.
+pub fn node_term(node: &Node) -> Term {
+    match node {
+        Node::Follower(state) => state.term(),
+        Node::Candidate(state) => state.term(),
+        Node::Leader(state) => state.term(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Command log
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+/// A real in-memory log with injectable failures.
+#[derive(Debug, Default)]
 pub struct FakeLog {
-    commands: Mutex<Vec<(DateTime<Utc>, Command)>>,
-    fail_push: AtomicBool,
-    fail_push_all: AtomicBool,
-    fail_commit: AtomicBool,
-    /// `None` -> derive from the stored commands; `Some(override)` -> return it verbatim.
-    last_change_override: Mutex<Option<Option<DateTime<Utc>>>>,
-}
-
-impl Default for FakeLog {
-    fn default() -> Self {
-        Self {
-            commands: Mutex::new(Vec::new()),
-            fail_push: AtomicBool::new(false),
-            fail_push_all: AtomicBool::new(false),
-            fail_commit: AtomicBool::new(false),
-            last_change_override: Mutex::new(None),
-        }
-    }
+    inner: InMemoryCommandLog,
+    fail_append: AtomicBool,
+    fail_append_entries: AtomicBool,
+    fail_compact: AtomicBool,
+    fail_install_snapshot: AtomicBool,
 }
 
 impl FakeLog {
@@ -112,112 +114,113 @@ impl FakeLog {
         Arc::new(Self::default())
     }
 
-    pub fn with_last_change(timestamp: DateTime<Utc>) -> Arc<Self> {
-        let log = Self::default();
-        *log.last_change_override.lock().unwrap() = Some(Some(timestamp));
-        Arc::new(log)
+    pub fn append_entry(&self, term: Term, command: Command) -> LogIndex {
+        self.inner
+            .append(term, command)
+            .expect("test append succeeds")
     }
 
-    pub fn without_last_change() -> Arc<Self> {
-        let log = Self::default();
-        *log.last_change_override.lock().unwrap() = Some(None);
-        Arc::new(log)
-    }
-
-    pub fn fail_push(&self) -> &Self {
-        self.fail_push.store(true, Ordering::SeqCst);
+    pub fn fail_append(&self) -> &Self {
+        self.fail_append.store(true, Ordering::SeqCst);
         self
     }
 
-    pub fn fail_push_all(&self) -> &Self {
-        self.fail_push_all.store(true, Ordering::SeqCst);
+    pub fn fail_append_entries(&self) -> &Self {
+        self.fail_append_entries.store(true, Ordering::SeqCst);
         self
     }
 
-    pub fn fail_commit(&self) -> &Self {
-        self.fail_commit.store(true, Ordering::SeqCst);
+    pub fn fail_compact(&self) -> &Self {
+        self.fail_compact.store(true, Ordering::SeqCst);
         self
     }
 
-    pub fn push_count(&self) -> usize {
-        self.commands.lock().unwrap().len()
+    pub fn fail_install_snapshot(&self) -> &Self {
+        self.fail_install_snapshot.store(true, Ordering::SeqCst);
+        self
     }
 
-    pub fn commands(&self) -> Vec<Command> {
-        self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, command)| command.clone())
-            .collect()
-    }
-
-    pub fn timestamps(&self) -> Vec<DateTime<Utc>> {
-        self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(timestamp, _)| *timestamp)
-            .collect()
+    pub fn retained_len(&self) -> usize {
+        self.inner.retained_len()
     }
 }
 
 impl CommandLog for FakeLog {
-    fn push(&self, cmd: Command) -> Result<(), LogError> {
-        if self.fail_push.load(Ordering::SeqCst) {
-            return Err(LogError::new("injected push failure"));
+    fn append(&self, term: Term, command: Command) -> Result<LogIndex, LogError> {
+        if self.fail_append.load(Ordering::SeqCst) {
+            return Err(LogError::new("injected append failure"));
         }
-        let timestamp = cmd.timestamp().unwrap_or_else(Utc::now);
-        self.commands.lock().unwrap().push((timestamp, cmd));
-        Ok(())
+        self.inner.append(term, command)
     }
 
-    fn push_all(&self, cmds: Vec<Command>) -> Result<(), LogError> {
-        if self.fail_push_all.load(Ordering::SeqCst) {
-            return Err(LogError::new("injected push_all failure"));
-        }
-        for cmd in cmds {
-            self.push(cmd)?;
-        }
-        Ok(())
+    fn last_index(&self) -> LogIndex {
+        self.inner.last_index()
     }
 
-    fn commit(&self, key: Key) -> Result<Payload, LogError> {
-        if self.fail_commit.load(Ordering::SeqCst) {
-            return Err(LogError::new("injected commit failure"));
-        }
-        self.commands
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|(_, command)| match command {
-                Command::Set(stored_key, payload, _) if *stored_key == key => Some(payload.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| LogError::new(format!("no value logged for key [{key:?}]")))
+    fn last_term(&self) -> Term {
+        self.inner.last_term()
     }
 
-    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>, LogError> {
-        Ok(self
-            .commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(timestamp, _)| *timestamp > since)
-            .map(|(_, command)| command.clone())
-            .collect())
+    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError> {
+        self.inner.term_at(index)
     }
 
-    fn get_last_change(&self) -> Option<DateTime<Utc>> {
-        if let Some(overridden) = *self.last_change_override.lock().unwrap() {
-            return overridden;
+    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError> {
+        self.inner.entry(index)
+    }
+
+    fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError> {
+        self.inner.entries_after(from, limit)
+    }
+
+    fn append_entries(
+        &self,
+        prev_index: LogIndex,
+        prev_term: Term,
+        entries: Vec<LogEntry>,
+    ) -> Result<AppendOutcome, LogError> {
+        if self.fail_append_entries.load(Ordering::SeqCst) {
+            return Err(LogError::new("injected append_entries failure"));
         }
-        self.commands
-            .lock()
-            .unwrap()
-            .last()
-            .map(|(timestamp, _)| *timestamp)
+        self.inner.append_entries(prev_index, prev_term, entries)
+    }
+
+    fn truncate_after(&self, index: LogIndex) -> Result<(), LogError> {
+        self.inner.truncate_after(index)
+    }
+
+    fn commit_index(&self) -> LogIndex {
+        self.inner.commit_index()
+    }
+
+    fn advance_commit(&self, index: LogIndex) -> Result<(), LogError> {
+        self.inner.advance_commit(index)
+    }
+
+    fn last_applied(&self) -> LogIndex {
+        self.inner.last_applied()
+    }
+
+    fn advance_applied(&self, index: LogIndex) -> Result<(), LogError> {
+        self.inner.advance_applied(index)
+    }
+
+    fn snapshot(&self) -> Result<Option<LogSnapshot>, LogError> {
+        self.inner.snapshot()
+    }
+
+    fn compact(&self, snapshot: LogSnapshot) -> Result<(), LogError> {
+        if self.fail_compact.load(Ordering::SeqCst) {
+            return Err(LogError::new("injected compact failure"));
+        }
+        self.inner.compact(snapshot)
+    }
+
+    fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), LogError> {
+        if self.fail_install_snapshot.load(Ordering::SeqCst) {
+            return Err(LogError::new("injected install_snapshot failure"));
+        }
+        self.inner.install_snapshot(snapshot)
     }
 }
 
@@ -225,40 +228,50 @@ impl CommandLog for FakeLog {
 // Storage
 // ---------------------------------------------------------------------------
 
+/// The real in-memory storage with injectable apply failures.
 #[derive(Debug, Default)]
 pub struct FakeStorage {
-    values: Mutex<HashMap<Key, Payload>>,
-    pushes: AtomicUsize,
+    inner: InMemoryStorage,
     fail: AtomicBool,
+    applies: AtomicUsize,
 }
 
 impl FakeStorage {
-    pub fn fail_push(&self) -> &Self {
+    pub fn fail_apply(&self) -> &Self {
         self.fail.store(true, Ordering::SeqCst);
         self
     }
 
-    pub fn push_count(&self) -> usize {
-        self.pushes.load(Ordering::SeqCst)
+    pub fn allow_apply(&self) -> &Self {
+        self.fail.store(false, Ordering::SeqCst);
+        self
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.values.lock().unwrap().is_empty()
+    pub fn apply_count(&self) -> usize {
+        self.applies.load(Ordering::SeqCst)
     }
 }
 
 impl Storage for FakeStorage {
-    fn push(&self, key: Key, payload: Payload) -> Result<(), StorageError> {
+    fn apply(&self, command: &Command) -> Result<(), StorageError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(StorageError::new("injected storage failure"));
         }
-        self.values.lock().unwrap().insert(key, payload);
-        self.pushes.fetch_add(1, Ordering::SeqCst);
+        self.inner.apply(command)?;
+        self.applies.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     fn get(&self, key: Key) -> Result<Option<Payload>, StorageError> {
-        Ok(self.values.lock().unwrap().get(&key).cloned())
+        self.inner.get(key)
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, StorageError> {
+        self.inner.snapshot()
+    }
+
+    fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError> {
+        self.inner.restore(snapshot)
     }
 }
 
@@ -271,11 +284,11 @@ pub struct Counters {
     pub heartbeats: AtomicUsize,
     pub votes: AtomicUsize,
     pub log_requests: AtomicUsize,
-    pub payloads: AtomicUsize,
-    pub commits: AtomicUsize,
+    pub appends: AtomicUsize,
     pub configurations: AtomicUsize,
     pub joins: AtomicUsize,
     terms: Mutex<Vec<u64>>,
+    vote_requests: Mutex<Vec<VoteRequest>>,
 }
 
 impl Counters {
@@ -287,12 +300,19 @@ impl Counters {
         self.terms.lock().unwrap().clone()
     }
 
+    pub fn record_vote_request(&self, request: &VoteRequest) {
+        self.vote_requests.lock().unwrap().push(request.clone());
+    }
+
+    pub fn vote_requests(&self) -> Vec<VoteRequest> {
+        self.vote_requests.lock().unwrap().clone()
+    }
+
     pub fn total(&self) -> usize {
         self.heartbeats.load(Ordering::SeqCst)
             + self.votes.load(Ordering::SeqCst)
             + self.log_requests.load(Ordering::SeqCst)
-            + self.payloads.load(Ordering::SeqCst)
-            + self.commits.load(Ordering::SeqCst)
+            + self.appends.load(Ordering::SeqCst)
             + self.configurations.load(Ordering::SeqCst)
             + self.joins.load(Ordering::SeqCst)
     }
@@ -302,6 +322,8 @@ impl Counters {
 pub struct Behavior {
     pub voted: bool,
     pub accepts_configuration: bool,
+    pub accepts_append: bool,
+    pub append_hang: bool,
     pub delay: Option<Duration>,
     pub hang: bool,
 }
@@ -311,6 +333,8 @@ impl Default for Behavior {
         Self {
             voted: true,
             accepts_configuration: true,
+            accepts_append: true,
+            append_hang: false,
             delay: None,
             hang: false,
         }
@@ -325,6 +349,20 @@ impl Behavior {
     pub fn reject() -> Self {
         Self {
             voted: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn rejecting_append() -> Self {
+        Self {
+            accepts_append: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn hanging_append() -> Self {
+        Self {
+            append_hang: true,
             ..Self::default()
         }
     }
@@ -369,6 +407,19 @@ impl Recorder {
     }
 }
 
+fn empty_replication_response(prev_index: LogIndex, prev_term: Term) -> LogReplicationResponse {
+    LogReplicationResponse {
+        success: true,
+        entries: Vec::new(),
+        leader_commit: 0,
+        conflict_index: None,
+        conflict_term: None,
+        leader_last_index: prev_index,
+        leader_last_term: prev_term,
+        snapshot: None,
+    }
+}
+
 #[async_trait]
 impl CandidateClient for Recorder {
     async fn ask_for_vote(
@@ -377,6 +428,7 @@ impl CandidateClient for Recorder {
     ) -> ClusterMessage<VoteResponse> {
         self.counters.votes.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
+        self.counters.record_vote_request(&request.payload);
         self.pause().await;
         ClusterMessage::new(
             self.id.clone(),
@@ -400,35 +452,30 @@ impl FollowerClient for Recorder {
         ClusterMessage::new(
             self.id.clone(),
             request.metadata.term,
-            LogReplicationResponse {
-                cursor_id: request.payload.cursor_from,
-                commands: Vec::new(),
-            },
+            empty_replication_response(request.payload.prev_index, request.payload.prev_term),
         )
     }
 }
 
 #[async_trait]
 impl LeaderClient for Recorder {
-    async fn send_payload(&self, payload: &ClusterMessage<Command>) -> ClusterMessage<()> {
-        self.counters.payloads.fetch_add(1, Ordering::SeqCst);
-        self.counters.record_term(payload.metadata.term);
-        self.pause().await;
-        ClusterMessage::new(self.id.clone(), payload.metadata.term, ())
-    }
-
-    async fn commit(
+    async fn append_entries(
         &self,
-        request: &ClusterMessage<CommitRequest>,
-    ) -> ClusterMessage<CommitResponse> {
-        self.counters.commits.fetch_add(1, Ordering::SeqCst);
+        request: &ClusterMessage<AppendEntriesRequest>,
+    ) -> ClusterMessage<AppendEntriesResponse> {
+        self.counters.appends.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
+        if self.behavior.append_hang {
+            futures::future::pending::<()>().await;
+        }
         ClusterMessage::new(
             self.id.clone(),
             request.metadata.term,
-            CommitResponse {
-                key: request.payload.key.clone(),
+            AppendEntriesResponse {
+                success: self.behavior.accepts_append,
+                conflict_index: None,
+                conflict_term: None,
             },
         )
     }
@@ -440,13 +487,7 @@ impl LeaderClient for Recorder {
         self.counters.heartbeats.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
-        ClusterMessage::new(
-            self.id.clone(),
-            request.metadata.term,
-            HeartbeatResponse {
-                timestamp: Utc::now(),
-            },
-        )
+        ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {})
     }
 
     async fn install_configuration(
@@ -577,6 +618,14 @@ pub fn expect_follower(node: &Node) -> State<Follower> {
     }
 }
 
+/// Clones the leader state out of the shared node; panics in any other role.
+pub fn expect_leader(node: &Node) -> State<Leader> {
+    match node {
+        Node::Leader(leader) => leader.clone(),
+        other => panic!("expected a leader, got {other:?}"),
+    }
+}
+
 pub fn follower_state(
     id: &str,
     log: Arc<dyn CommandLog>,
@@ -594,7 +643,7 @@ pub fn follower_state(
 pub struct ScriptedFollower {
     pub id: NodeId,
     requests: Mutex<Vec<LogReplicationRequest>>,
-    responses: Mutex<VecDeque<LogReplicationResponse>>,
+    responses: Mutex<VecDeque<(Option<Term>, LogReplicationResponse)>>,
 }
 
 impl ScriptedFollower {
@@ -606,14 +655,55 @@ impl ScriptedFollower {
         })
     }
 
-    pub fn enqueue(&self, cursor_id: DateTime<Utc>, commands: Vec<Command>) {
+    pub fn enqueue(&self, response: LogReplicationResponse) {
+        self.responses.lock().unwrap().push_back((None, response));
+    }
+
+    /// Enqueues a response whose metadata carries `term` instead of the
+    /// request's term, so a test can simulate a leader that has moved on.
+    pub fn enqueue_with_term(&self, term: Term, response: LogReplicationResponse) {
         self.responses
             .lock()
             .unwrap()
-            .push_back(LogReplicationResponse {
-                cursor_id,
-                commands,
-            });
+            .push_back((Some(term), response));
+    }
+
+    pub fn enqueue_entries(
+        &self,
+        entries: Vec<LogEntry>,
+        leader_commit: LogIndex,
+        leader_last_index: LogIndex,
+        leader_last_term: Term,
+    ) {
+        self.enqueue(LogReplicationResponse {
+            success: true,
+            entries,
+            leader_commit,
+            conflict_index: None,
+            conflict_term: None,
+            leader_last_index,
+            leader_last_term,
+            snapshot: None,
+        });
+    }
+
+    pub fn enqueue_snapshot(
+        &self,
+        snapshot: LogSnapshot,
+        leader_commit: LogIndex,
+        leader_last_index: LogIndex,
+        leader_last_term: Term,
+    ) {
+        self.enqueue(LogReplicationResponse {
+            success: false,
+            entries: Vec::new(),
+            leader_commit,
+            conflict_index: None,
+            conflict_term: None,
+            leader_last_index,
+            leader_last_term,
+            snapshot: Some(snapshot),
+        });
     }
 
     pub fn requests(&self) -> Vec<LogReplicationRequest> {
@@ -628,16 +718,25 @@ impl FollowerClient for ScriptedFollower {
         request: ClusterMessage<LogReplicationRequest>,
     ) -> ClusterMessage<LogReplicationResponse> {
         self.requests.lock().unwrap().push(request.payload.clone());
-        let response =
+        let (response_term, response) =
             self.responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(LogReplicationResponse {
-                    cursor_id: request.payload.cursor_from,
-                    commands: Vec::new(),
+                .unwrap_or_else(|| {
+                    (
+                        None,
+                        empty_replication_response(
+                            request.payload.prev_index,
+                            request.payload.prev_term,
+                        ),
+                    )
                 });
-        ClusterMessage::new(self.id.clone(), request.metadata.term, response)
+        ClusterMessage::new(
+            self.id.clone(),
+            response_term.unwrap_or(request.metadata.term),
+            response,
+        )
     }
 }
 
@@ -650,11 +749,10 @@ impl CandidateClient for ScriptedFollower {
 
 #[async_trait]
 impl LeaderClient for ScriptedFollower {
-    async fn send_payload(&self, _: &ClusterMessage<Command>) -> ClusterMessage<()> {
-        unreachable!("scripted follower is only used for log replication")
-    }
-
-    async fn commit(&self, _: &ClusterMessage<CommitRequest>) -> ClusterMessage<CommitResponse> {
+    async fn append_entries(
+        &self,
+        _: &ClusterMessage<AppendEntriesRequest>,
+    ) -> ClusterMessage<AppendEntriesResponse> {
         unreachable!("scripted follower is only used for log replication")
     }
 
@@ -664,6 +762,140 @@ impl LeaderClient for ScriptedFollower {
     ) -> ClusterMessage<HeartbeatResponse> {
         unreachable!("scripted follower is only used for log replication")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor-backed peer transport
+// ---------------------------------------------------------------------------
+
+/// Routes the remote role RPCs directly to another node's supervisor handlers.
+///
+/// This lets a test wire a real follower to a real leader without a network
+/// implementation: `request_log` reaches `handle_log_request`, `append_entries`
+/// reaches `process_append_entries`, and so on.
+#[derive(Debug)]
+pub struct SupervisorPeer {
+    pub id: NodeId,
+    supervisor: Weak<NodeSupervisor>,
+}
+
+impl SupervisorPeer {
+    pub fn new(id: &str, supervisor: &Arc<NodeSupervisor>) -> Arc<Self> {
+        Arc::new(Self {
+            id: node_id(id),
+            supervisor: Arc::downgrade(supervisor),
+        })
+    }
+
+    fn upgrade(&self) -> Option<Arc<NodeSupervisor>> {
+        self.supervisor.upgrade()
+    }
+}
+
+#[async_trait]
+impl CandidateClient for SupervisorPeer {
+    async fn ask_for_vote(
+        &self,
+        request: &ClusterMessage<VoteRequest>,
+    ) -> ClusterMessage<VoteResponse> {
+        match self.upgrade() {
+            Some(supervisor) => match supervisor.process_vote(request.clone()).await {
+                Ok(response) => response,
+                Err(_) => ClusterMessage::new(
+                    self.id.clone(),
+                    node_term(&supervisor.load()),
+                    VoteResponse { voted: false },
+                ),
+            },
+            None => ClusterMessage::new(
+                self.id.clone(),
+                request.metadata.term,
+                VoteResponse { voted: false },
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl FollowerClient for SupervisorPeer {
+    async fn request_log(
+        &self,
+        request: ClusterMessage<LogReplicationRequest>,
+    ) -> ClusterMessage<LogReplicationResponse> {
+        match self.upgrade() {
+            Some(supervisor) => supervisor.handle_log_request(request).await,
+            None => ClusterMessage::new(
+                self.id.clone(),
+                request.metadata.term,
+                LogReplicationResponse {
+                    success: false,
+                    entries: Vec::new(),
+                    leader_commit: 0,
+                    conflict_index: None,
+                    conflict_term: None,
+                    leader_last_index: 0,
+                    leader_last_term: 0,
+                    snapshot: None,
+                },
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl LeaderClient for SupervisorPeer {
+    async fn append_entries(
+        &self,
+        request: &ClusterMessage<AppendEntriesRequest>,
+    ) -> ClusterMessage<AppendEntriesResponse> {
+        match self.upgrade() {
+            Some(supervisor) => supervisor.process_append_entries(request.clone()).await,
+            None => ClusterMessage::new(
+                self.id.clone(),
+                request.metadata.term,
+                AppendEntriesResponse {
+                    success: false,
+                    conflict_index: None,
+                    conflict_term: None,
+                },
+            ),
+        }
+    }
+
+    async fn heartbeat(
+        &self,
+        request: &ClusterMessage<HeartbeatRequest>,
+    ) -> ClusterMessage<HeartbeatResponse> {
+        match self.upgrade() {
+            Some(supervisor) => {
+                let _ = supervisor.process_heartbeat(request.clone()).await;
+                ClusterMessage::new(
+                    self.id.clone(),
+                    node_term(&supervisor.load()),
+                    HeartbeatResponse {},
+                )
+            }
+            None => {
+                ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {})
+            }
+        }
+    }
+}
+
+/// Builds a client whose only peer is a supervisor-backed transport.
+pub fn supervisor_peer_client(
+    local: &str,
+    peer_id: &str,
+    peer: &Arc<NodeSupervisor>,
+) -> Arc<ClusterClient> {
+    let transport = SupervisorPeer::new(peer_id, peer);
+    let remote = RemoteNode::new(transport.clone(), transport.clone(), transport);
+    let nodes = DashMap::from_iter([(node_id(peer_id), remote)]);
+    Arc::new(ClusterClient::new(
+        node_id(local),
+        Arc::new(nodes),
+        Duration::from_millis(40),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -731,11 +963,10 @@ impl FollowerClient for VoteRelay {
 
 #[async_trait]
 impl LeaderClient for VoteRelay {
-    async fn send_payload(&self, _: &ClusterMessage<Command>) -> ClusterMessage<()> {
-        unreachable!("the vote relay is only used for elections")
-    }
-
-    async fn commit(&self, _: &ClusterMessage<CommitRequest>) -> ClusterMessage<CommitResponse> {
+    async fn append_entries(
+        &self,
+        _: &ClusterMessage<AppendEntriesRequest>,
+    ) -> ClusterMessage<AppendEntriesResponse> {
         unreachable!("the vote relay is only used for elections")
     }
 

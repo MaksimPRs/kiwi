@@ -1,28 +1,31 @@
+//! Follower catch-up trigger.
+//!
+//! The job is a thin wrapper over [`NodeSupervisor`]: it asks the supervisor to
+//! catch up from the leader it follows. The supervisor owns the bounded loop,
+//! the job-liveness checks, and the term/role validation of each response.
+
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
-use crate::log::CommandLog;
 use crate::node_state::NodeId;
-use crate::remote_node::ClusterClient;
-use crate::transport::model::ClusterMessage;
-use crate::transport::model::log::{Cursor, LogReplicationRequest};
+use crate::supervisor::NodeSupervisor;
 use async_trait::async_trait;
 use log::warn;
-use std::ops::Sub;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Weak;
 
 #[derive(Debug)]
 pub struct LogReplicationJob {
-    cluster_client: Arc<ClusterClient>,
-    log: Arc<dyn CommandLog>,
-    from: Cursor,
-    term: Arc<AtomicU64>,
-    node_id: NodeId,
+    supervisor: Weak<NodeSupervisor>,
     leader_id: NodeId,
-    chunk_size: usize,
 }
 
-const INITIAL_SHIFT: Duration = Duration::from_nanos(1);
+impl LogReplicationJob {
+    /// Creates a one-shot catch-up round against `leader_id`.
+    pub fn new(supervisor: Weak<NodeSupervisor>, leader_id: NodeId) -> Self {
+        Self {
+            supervisor,
+            leader_id,
+        }
+    }
+}
 
 #[async_trait]
 impl Job for LogReplicationJob {
@@ -31,32 +34,15 @@ impl Job for LogReplicationJob {
             return Control::Done;
         }
 
-        let mut prev_cursor = self.from.sub(INITIAL_SHIFT);
-        let mut curr_cursor = self.from;
-        while prev_cursor < curr_cursor {
-            let request = LogReplicationRequest {
-                cursor_from: curr_cursor,
-                chunk_size: self.chunk_size,
-            };
-            let message = ClusterMessage::new(
-                self.node_id.clone(),
-                self.term.load(Ordering::Relaxed),
-                request,
+        let Some(supervisor) = self.supervisor.upgrade() else {
+            return Control::Done;
+        };
+
+        if let Err(error) = supervisor.catch_up(context, &self.leader_id).await {
+            warn!(
+                "[log replication] catch-up against [{}] failed: {error}",
+                self.leader_id
             );
-            let Ok(response) = self
-                .cluster_client
-                .ask_for_log(self.leader_id.clone(), message)
-                .await
-            else {
-                warn!("[log replication] request failed");
-                return Control::Done;
-            };
-            if !context.is_current() {
-                return Control::Done;
-            }
-            prev_cursor = curr_cursor;
-            curr_cursor = response.cursor_id;
-            let _ = self.log.push_all(response.commands);
         }
         Control::Done
     }
@@ -67,27 +53,5 @@ impl Job for LogReplicationJob {
 
     fn trigger(&self) -> Trigger {
         Trigger::Once
-    }
-}
-
-impl LogReplicationJob {
-    pub fn new(
-        cluster_client: Arc<ClusterClient>,
-        log: Arc<dyn CommandLog>,
-        from: Cursor,
-        term: Arc<AtomicU64>,
-        node_id: NodeId,
-        leader_id: NodeId,
-        chunk_size: usize,
-    ) -> Self {
-        Self {
-            cluster_client,
-            log,
-            from,
-            term,
-            node_id,
-            leader_id,
-            chunk_size,
-        }
     }
 }

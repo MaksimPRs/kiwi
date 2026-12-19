@@ -1,60 +1,61 @@
 # rafty
 
 `rafty` is an asynchronous Rust library that implements the consensus core of the
-[Raft](https://thesecretlivesofdata.com/raft/) algorithm: leader election, heartbeats, quorum RPCs, log
-replication, and application of committed commands to storage.
+[Raft](https://thesecretlivesofdata.com/raft/) algorithm: leader election, heartbeats, quorum RPCs,
+indexed log replication, commit tracking, snapshots, log compaction, and application of committed
+commands to storage.
 
 The crate is deliberately **request-unaware**. It knows about node roles, terms, peers, a
-replicated command log, materialized storage, and the background jobs that drive them. It knows
-nothing about HTTP, client sessions, dependency injection, or a particular serialization format.
-A server such as an HTTP layer is expected to own the `Node` handle, match it to the current role,
-and call the appropriate consensus operations.
+replicated indexed log, materialized storage, snapshots, and the background jobs that drive them. It
+knows nothing about HTTP, client sessions, dependency injection, or a particular serialization
+format. A server such as an HTTP layer is expected to own the `Node` handle, match it to the current
+role, and call the appropriate consensus operations.
 
-> **Status: early prototype.** This is library-only code. The `CommandLog` and `Storage`
-> implementations are stubs, there is no network transport, persistence, cluster configuration
-> loader, or binary in this checkout. See [Current limitations](#current-limitations-wip) before
-> relying on it for anything durable.
+> **Status: library only.** The reference `InMemoryCommandLog` and `InMemoryStorage` are fully
+> implemented, including indexed entries, commit/apply cursors, snapshots, and compaction. There is
+> still no persistence, network transport, binary, or read-index protocol in this checkout. See
+> [Current limitations](#current-limitations-wip) before relying on it for anything durable.
 
 ## How Raft is modelled here
 
 A Raft cluster keeps a replicated log consistent by electing a single leader for a term and having
-that leader replicate commands to a quorum of followers. The implementation is split into three
+that leader replicate entries to a quorum of followers. The implementation is split into three
 ideas:
 
 1. **A typed state machine.** Each node is in exactly one role, and each role exposes only the
    operations that are valid in it. Invalid operations are rejected by the type system: each role
    is a separate state type, and the erased `Node` is matched on its current variant.
-2. **A shared node handle.** The current state should live behind any container, which provides
-   atomic replacements of the state, so request handlers can read it without a lock while
-   background jobs replace it. On way to achieve that is to use `ArcSwap` struct from
-   [arc-swap](https://crates.io/crates/arc-swap) crate.
-3. **Registry-driven background work.** Timers are not hidden inside the node. They are `Job`s
-   owned by a `JobRegistry`; each job executes one bounded unit of work when the registry says so.
-   The registry owns the task, the timers, and cancellation.
+2. **A shared node handle.** The current state lives behind any container that provides atomic
+   replacements of the state, so request handlers can read it without a lock while background jobs
+   replace it. One way to achieve that is `ArcSwap` from [arc-swap](https://crates.io/crates/arc-swap).
+3. **Registry-driven background work.** Timers are not hidden inside the node. They are `Job`s owned
+   by a `JobRegistry`; each job executes one bounded unit of work when the registry says so. The
+   registry owns the task, the timers, and cancellation.
 
 ```mermaid
 flowchart LR
     Caller["Request handlers / future HTTP layer"]
 
     subgraph Core["rafty"]
-        Supervisor["NodeSupervisor<br/>owns role transitions"]
+        Supervisor["NodeSupervisor<br/>role transitions · inbound RPCs · snapshots"]
         Handle["Shared node handle<br/>ArcSwap Node"]
         State["Typed state<br/>Follower / Candidate / Leader"]
-        Log["CommandLog trait"]
-        Store["Storage trait"]
+        Log["CommandLog trait<br/>indexed entries · commit/apply · snapshot"]
+        Store["Storage trait<br/>apply · get · snapshot/restore"]
         Jobs["JobRegistry"]
         Election["ElectionCountdownJob"]
         Heartbeat["HeartbeatPollingJob"]
         Replication["LogReplicationJob"]
+        Snapshot["SnapshotJob"]
         Cluster["ClusterClient"]
         Remote["RemoteNode per peer"]
     end
 
     Caller -->|"match on Node role"| Handle
-    Caller -->|"start / step_down / process_heartbeat / process_vote"| Supervisor
+    Caller -->|"heartbeat · vote · append · log request · snapshot"| Supervisor
     Supervisor -->|"commit state, stop/start jobs"| Handle
     Supervisor --> Jobs
-    Supervisor -->|"injects the client + log into the round"| Replication
+    Supervisor -->|"injects itself into the catch-up round"| Replication
     Handle --> State
     State --> Log
     State --> Store
@@ -62,21 +63,25 @@ flowchart LR
     Jobs --> Election
     Jobs --> Heartbeat
     Jobs --> Replication
+    Jobs --> Snapshot
     Election -->|"run_election"| Supervisor
     Heartbeat -->|"send_heartbeat"| Supervisor
+    Snapshot -->|"maybe_snapshot"| Supervisor
     Cluster --> Remote
     Remote --> Peers["Peer RPC clients<br/>Candidate / Follower / Leader"]
-    Replication --> Log
+    Replication -->|"catch_up"| Supervisor
 ```
 
 ### Roles and typed states
 
 `State<S>` carries:
+
 - the node identity;
 - the cluster client;
-- the log;
+- the log (and its commit/apply/snapshot metadata);
 - the storage;
-- and the current term.
+- the current term;
+- and the shared apply and leader-write serialization primitives.
 
 It carries no job machinery: no job registry, no `NodeConfig`, and no method that starts a job.
 Which job runs belongs to `NodeSupervisor`.
@@ -85,7 +90,7 @@ Which job runs belongs to `NodeSupervisor`.
 Only operations that make sense in that role are implemented, so the compiler prevents, for
 example, sending a leader heartbeat from a follower state.
 
-`Node` is the erased, publicly matchable union of the three states. It is the handle stored in
+`Node` is the erased, publicly matchable union of the three states. It is the handle stored in an
 atomic container like `ArcSwap`; callers match on the role before acting:
 
 ```rust
@@ -105,40 +110,76 @@ stateDiagram-v2
     Follower --> Candidate: election timeout / into_candidate()
     Candidate --> Leader: start_election() wins a quorum
     Candidate --> Follower: election rejected or timed out
-    Leader --> Follower: heartbeat / explicit step_down(leader_id)
-    Follower --> Follower: heartbeat / catch-up replication
+    Leader --> Follower: heartbeat / append / log request / explicit step_down(leader_id)
+    Follower --> Follower: heartbeat / append entries / catch-up replication
     note right of Leader
-        NodeSupervisor steps a leader down on
-        an equal or newer heartbeat term. The
-        raw State API still requires an
+        NodeSupervisor steps a leader down on an
+        equal or newer-term heartbeat or append.
+        The raw State API still requires an
         explicit transition.
     end note
     note right of Follower
-        A steady-state heartbeat (same term,
-        same leader, no catch-up) only re-arms
-        the countdown: NodeSupervisor serves it
-        without the transition lock.
+        A steady-state heartbeat (same term and
+        leader, matching log, nothing new to commit
+        or apply) only re-arms the countdown.
     end note
 ```
 
-A node is always constructed as a `Follower`; the other states are reached through
-transitions. The transition consumes `self` and returns the next typed state, reusing the same
-`node_id`, shared `term`, `log`, `storage`, and `cluster client`.
+A node is always constructed as a `Follower`; the other states are reached through transitions.
+The transition consumes `self` and returns the next typed state, reusing the same `node_id`, shared
+`term`, `log`, `storage`, and `cluster client`.
 
 `State::into_*` is a pure value conversion. A transition becomes visible only when
 `NodeSupervisor` commits it to the `ArcSwap`; the supervisor then stops the jobs of the old role and
 starts the jobs of the new one. Stale states (clones taken before the commit) can still be converted,
-but they cannot rewrite the job set.
+but they cannot rewrite the job set. A committed role transition also increments a shared role
+generation, so a leader that was replaced — even at the same term — cannot commit an in-flight write.
 
 Role changes and writes to the shared node are serialized by the supervisor's transition mutex.
 Inbound heartbeats are not all equal: `process_heartbeat` validates the term once without the lock
-(a heartbeat older than the local term is rejected for every role), then picks a path. A steady-state
-follower heartbeat — same term, sender already recorded as leader, no catch-up to start — does not
-change the shared node at all; it is served lock-free by re-arming the countdown. Before doing so it
-checks that the node it validated is still the installed one (`Arc::ptr_eq`) and falls back to the
-locked path if a transition committed in between. The lock is taken when the heartbeat carries a new
-term or leader, has to start a catch-up round, or forces a candidate or leader to step down; the
-locked path re-loads the node, because the term may have advanced since validation.
+(a heartbeat older than the local term is rejected for every role), then picks a path. A
+steady-state follower heartbeat — same term, sender already recorded as leader, `(last_index,
+last_term)` matching the follower's log, no new commit, and no pending apply — does not change the
+shared node at all; it is served lock-free by re-arming the countdown. Before doing so it checks
+that the node it validated is still the installed one (`Arc::ptr_eq`) and falls back to the locked
+path if a transition committed in between. The lock is taken when the heartbeat carries a new term
+or leader, has to advance commit or apply, or has to start (or keep) a catch-up round; the locked
+path re-loads the node, because the term may have advanced since validation.
+
+### Indexed log, commit, apply, snapshots and compaction
+
+The log is a Raft log, not a timestamp-cursored command history:
+
+- `LogIndex` is 1-based (`0` means "no entry"); `Term` is the leader epoch. A `LogEntry` carries
+  `{ index, term, command }`. Command timestamps are application data only.
+- Entries are contiguous. Without a snapshot they are `1..=last_index`; with a snapshot at `S` the
+  retained entries are `S+1..=last_index`.
+- `CommandLog` owns the volatile consensus metadata: `commit_index`, `last_applied`, and the latest
+  `LogSnapshot`. `advance_commit` and `advance_applied` are monotonic and enforce their bounds.
+- `append_entries(prev_index, prev_term, entries)` verifies the prefix before touching the log. A
+  prefix rejection returns `AppendOutcome::Rejected { conflict_index, conflict_term }` without
+  mutation; a conflicting suffix is truncated only above `commit_index`. Truncating committed
+  entries is an error.
+- Applying is driven by the shared cursors: while `last_applied < commit_index`, the node reads
+  entry `last_applied + 1`, calls `Storage::apply`, and advances the applied cursor. A failed apply
+  stops at that entry without advancing, leaving it committed for a later retry.
+- A snapshot is `{ last_included_index, last_included_term, data }`. `Storage::snapshot` produces
+  the opaque bytes and `Storage::restore` replaces the state from them. `CommandLog::compact`
+  stores a snapshot taken at an applied index and discards entries at or below it.
+  `install_snapshot` replaces the log with a leader's snapshot and sets `commit_index` and
+  `last_applied` to its index.
+- Compaction is physical. `InMemoryCommandLog` drains the covered prefix out of its entry vector
+  and shrinks it, so the retained tail is bounded by the snapshot threshold rather than by the
+  historical maximum log length.
+
+Applying, snapshot capture, snapshot installation, and leader log mutations/reads (append/commit
+in `push`, the heartbeat snapshot, and `serve_log_request`) share one apply lock in the node
+context, so a snapshot is captured at exactly one applied index, no entry is dropped before the
+snapshot bytes exist, and a leader serves one consistent log/snapshot view while a write is in
+flight. The lock is never held across an `await`.
+
+`Command::Get` is never logged; `Command::Update` is reserved and unsupported, and applying it is a
+typed error. `Command::Commit` and the commit RPC are gone: a commit is now a log index.
 
 ### Terms and elections
 
@@ -147,13 +188,17 @@ through one handle is immediately visible through the others. It starts at zero.
 
 An election works as follows:
 
-- `State<Candidate>::start_election` increments the term once and broadcasts `VoteRequest` to the
-  configured peers with a fixed 500 ms timeout.
-- A peer grants a vote when the requested term is higher than its current term; a vote in the same
-  or an older term is denied. Unknown candidates are rejected without touching the term.
-- If enough peers voted for the same candidate, node transitions to a `State<Leader>`. Otherwise it returns to a
-  `State<Follower>` with no known leader, and the election may be retried by the countdown job.
-  Leader assigned later with subsequent `heartbeat` messages
+- `State<Candidate>::start_election` increments the term once and broadcasts `VoteRequest`
+  `{ last_index, last_term }` to the configured peers with a fixed 500 ms timeout. The request is
+  built from the candidate's log, including its snapshot boundary when it has no retained entries.
+- A peer grants a vote only when the requested term is higher than its current term and the
+  candidate's log is at least as up-to-date as its own: compare the last term first, then the last
+  index. A vote in the same or an older term is denied; unknown candidates are rejected without
+  touching the term. A higher-term request still advances the local term even when the candidate's
+  log is stale and the vote is denied.
+- If enough peers voted for the same candidate, the node transitions to a `State<Leader>`. Otherwise
+  it returns to a `State<Follower>` with no known leader, and the election may be retried by the
+  countdown job. A leader is assigned later by subsequent `heartbeat`/`append_entries` messages.
 - A vote reply only counts while its term still equals the node's current term. If a vote request for
   a higher term arrives while the replies are in flight, that term is adopted and the pending
   replies for the old term are dropped, so a candidate cannot win an election it no longer holds.
@@ -176,12 +221,12 @@ sequenceDiagram
     participant Cluster as ClusterClient
     participant Peers as Remote peers
 
-    Timer->>Supervisor: run_election_from_countdown()
+    Timer->>Supervisor: run_election()
     Supervisor->>Supervisor: lock transition
     Supervisor->>Handle: commit Candidate
     Supervisor->>Candidate: start_election()
     Candidate->>Candidate: term += 1
-    Candidate->>Cluster: ask_for_vote(VoteRequest)
+    Candidate->>Cluster: ask_for_vote(VoteRequest { last_index, last_term })
     Cluster->>Peers: broadcast with per-call timeout
     Peers-->>Cluster: VoteResponse
     Cluster-->>Candidate: quorum reached or error
@@ -201,24 +246,81 @@ machine. Its delay is redrawn from a range on every reset (`AfterQuiet` trigger)
 split votes are reduced. The job asks `NodeSupervisor` to run the transition, so the job never
 replaces the shared node itself.
 
-### Heartbeats and catch-up replication
+### Heartbeats, replication and commit propagation
 
-A leader periodically broadcasts a `HeartbeatRequest` containing its last changed timestamp. On the
-receiving node, `NodeSupervisor::process_heartbeat` decides whether anything besides the election
-deadline has to change: a steady-state follower heartbeat re-arms the countdown without the
-transition lock, while a heartbeat with a new term or leader, or one that finds the follower behind,
-takes the lock. `State<Follower>::process_heartbeat` merges the term upwards and records the sender
-as the leader; a heartbeat in the current term is accepted only from the leader that term already
-installed, so a different sender — or any sender while no leader is known for that term — is
-rejected. The supervisor then builds and starts the catch-up round, because job wiring is
-its responsibility, not the state's. The commit registers a one-shot `LogReplicationJob` that pulls
-commands from the leader in chunks until the cursor stops moving.
+A leader periodically broadcasts a `HeartbeatRequest` carrying `last_index`, `last_term`, and
+`commit_index`. On the receiving node, `NodeSupervisor::process_heartbeat` applies the term/leader
+rules, then decides what to do:
 
-The round is bound to the leader it dials and to the local cursor it was created with. Every commit on
-the locked path (re)starts it: a round that is already in flight is replaced, and a round that is not
-needed asks the leader for entries after the local cursor and stops on the empty reply. That costs one
-rare request and keeps the commit free of job-registry and cursor checks; the lock-free path already
-keeps steady-state heartbeats away from it.
+- A follower whose `(last_index, last_term)` matches the heartbeat has a matching log and advances
+  its commit index to `min(leader_commit, last_index)` and applies. A heartbeat whose position
+  differs does not advance commit; the supervisor starts (or keeps) the follower catch-up round.
+  Being behind, ahead with an uncommitted suffix, or having a different term at the same index all
+  count as a mismatch.
+- A candidate or leader receiving a valid equal-or-newer heartbeat steps down to a follower
+  following the sender and resets its countdown.
+- `State<Follower>::process_heartbeat` merges the term upwards and records the sender as leader.
+  Any non-stale leader message (request term at least the local term) records the sender as the
+  leader for the current term, replacing an older or same-term recorded leader; only a lower-term
+  message is rejected.
+
+A leader write is a single append/replicate/commit/apply operation, not a separate `commit` call:
+
+1. `Get` is a no-op; reserved `Update` is rejected with a typed error.
+2. Writes are serialized so two appends cannot be replicated out of order.
+3. The leader checks that the shared term still equals the term it was elected in and that it is
+   still the installed leader; if not, it fails without appending. Otherwise it appends the
+   command with its elected term (never a term learned after the election) and gets its index.
+4. It broadcasts `AppendEntriesRequest { prev_index, prev_term, entries, leader_commit }` to the
+   peers with the elected term in the message metadata.
+5. If a quorum accepts and the node is still the leader at the same term and role generation, it
+   advances `commit_index` to the entry's index and applies the committed prefix.
+6. If a quorum is not reached, or the term/role changed while the RPC was in flight, the entry
+   stays in the log uncommitted and unapplied and the call returns an error. A later leader may
+   truncate it.
+
+A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
+not-leader error for write commands.
+
+`NodeSupervisor::process_append_entries` is the inbound push handler. It applies the same
+term/leader/liveness rules as heartbeats (a stale term is rejected without touching the log, a
+higher term is raised, and a candidate/leader steps down), verifies the prefix, appends entries
+without truncating committed ones, advances commit to `min(leader_commit, matched index)`, and
+applies. A rejected prefix returns the conflict hint and still refreshes the leader/term/countdown
+state; it starts the catch-up round when it is not already running.
+
+#### Follower catch-up
+
+`LogReplicationJob` is a thin trigger over `NodeSupervisor::catch_up`. Each request asks the leader
+for entries after `prev_index = local.last_index` with `prev_term = term_at(prev_index)` and the
+configured chunk size. The supervisor re-checks the job liveness, that the node is still a follower
+following that leader, the response sender, the response term, and that the local log did not change
+while the request was in flight before applying a response. One `execute` processes bounded chunks
+until caught up, a failure, or no progress:
+
+- **Snapshot present:** verify the term rules, restore `Storage` from the snapshot bytes, install
+  the snapshot into the log (which sets commit/applied to its index), and continue from the
+  snapshot boundary.
+- **Success with entries:** append through the prefix-checked log API, advance commit to
+  `min(leader_commit, last matched index)`, apply, and continue while the leader is ahead.
+- **Success without entries:** advance commit to `min(leader_commit, verified index)` and apply;
+  stop when the log matches the leader.
+- **Rejection/conflict:** resolve only the uncommitted suffix. If the leader has fewer entries, the
+  follower truncates entries above `leader_last_index`, never crossing `commit_index`. If terms
+  disagree, it retries from a lower previous index (one step at a time) until the common prefix is
+  found. A conflict that would require truncating committed entries is an error, not a silent
+  rewrite.
+- **Stale/higher term:** reject a stale response; raise the local term on a higher one as
+  appropriate. A response from a role or leader that no longer matches the node is discarded.
+
+The leader-side handler, `NodeSupervisor::handle_log_request`, checks terms first and answers only
+when this node is the leader for the request term. If the follower's `prev_index` is below the
+leader's snapshot boundary, or at the boundary with a different term, it returns the latest
+snapshot. If the follower is beyond the leader's last index, it reports the leader's last index/term
+as the conflict. If the terms at `prev_index` disagree, it returns a conflict that lets the follower
+retry lower. Otherwise it returns up to `chunk_size` entries after `prev_index`, the leader's commit
+index, and the leader's last index/term. A non-leader returns a failure carrying its current term
+and log bounds.
 
 ```mermaid
 sequenceDiagram
@@ -232,85 +334,58 @@ sequenceDiagram
     participant Jobs as JobRegistry
     participant Rep as LogReplicationJob
     participant Log as CommandLog
+    participant Store as Storage
 
     HB->>Supervisor: send_heartbeat()
-    Supervisor->>Cluster: heartbeat(last_change)
+    Supervisor->>Cluster: heartbeat(last_index, last_term, commit_index)
     Cluster->>Peer: HeartbeatRequest to every peer
 
     Note over Peer,Supervisor: on the receiving node
     Peer->>Supervisor: process_heartbeat(request)
     Supervisor->>Supervisor: validate term · no lock (stale → Err, nothing changes)
-    alt steady-state follower: same term and leader, no catch-up to start
+    alt steady-state follower: same term/leader, matching log, no commit/apply change
         Supervisor->>Jobs: re-arm ElectionCountdown · no lock, no node write
-    else transition required
+    else transition or catch-up required
         Supervisor->>Supervisor: lock transition, re-load the node
         opt candidate or leader on an equal or newer term
             Supervisor->>Supervisor: step down to follower
             Supervisor->>Jobs: stop leader jobs
         end
         Supervisor->>Follower: clone, fetch_max(term), record leader
-        Supervisor->>Handle: store updated follower
+        Supervisor->>Log: matching? advance_commit + apply
+        Supervisor->>Handle: store updated follower when term/leader changed
         Follower->>Jobs: register_and_start(LogReplicationJob)
-        Rep->>Cluster: ask_for_log(cursor, chunk_size)
-        Cluster-->>Rep: commands + next cursor
-        Rep->>Log: push_all(commands)
+        Rep->>Supervisor: catch_up(context, leader_id)
+        Supervisor->>Cluster: ask_for_log(prev_index, prev_term, chunk_size)
+        Cluster-->>Supervisor: entries or snapshot, commit, conflicts
+        Supervisor->>Log: append_entries / install_snapshot / truncate_after
+        Supervisor->>Store: apply / restore
         Supervisor->>Jobs: re-arm ElectionCountdown
     end
 ```
 
-Heartbeats are sent to **all** configured peers and awaits response from them; ordinary writes,
-  commits, and votes are sent to all peers as well, but it awaits only for a successful responses,
-  which are enough for quorum. The replication job stops when the cursor stops advancing, and it
-  gives up on a failed request. A later heartbeat can schedule it again.
+Heartbeats are sent to **all** configured peers and await a response from each. Ordinary append
+pushes, configuration changes, and votes are sent to all peers as well, but wait only for enough
+successful responses to form quorum. A catch-up request is bounded by the cluster client's per-call
+timeout and stops this round on failure; a later heartbeat can schedule it again.
 
-### Writes and commits [WIP]
+### Snapshots and compaction
 
-`push` appends a write or modify command to the log and broadcasts it. `commit` asks the peers to
-acknowledge the key, then applies the committed payload to storage. Reads are classified by
-`CommandType`, but a `Get` is a no-op in the push path and the state API does not expose a read
-operation yet.
+`NodeSupervisor` exposes:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Caller
-    participant Leader as Leader state
-    participant Log as CommandLog
-    participant Cluster as ClusterClient
-    participant Peers
-    participant Store as Storage
+- `snapshot()` — take a snapshot at the current `last_applied` if it is ahead of the stored
+  snapshot, regardless of the threshold;
+- `maybe_snapshot()` — take a snapshot only when
+  `last_applied - snapshot_index >= snapshot_threshold`.
 
-    Caller->>Leader: push(Command::Set)
-    Leader->>Log: push(command)
-    Leader->>Cluster: broadcast command
-    Cluster->>Peers: send_payload
-    Peers-->>Cluster: quorum acknowledgements
-    Cluster-->>Leader: Ok
-    Caller->>Leader: commit(key)
-    Leader->>Cluster: broadcast CommitRequest
-    Cluster->>Peers: commit
-    Peers-->>Cluster: quorum acknowledgements
-    Cluster-->>Leader: Ok
-    Leader->>Log: commit(key) returns Payload
-    Leader->>Store: push(key, payload)
-```
+Both read `S = last_applied` and its term, capture `Storage::snapshot()`, build
+`LogSnapshot { last_included_index: S, last_included_term: term_at(S), data }`, and call
+`CommandLog::compact` under the shared apply lock. Nothing is compacted before the snapshot bytes
+exist. If any step fails, the old snapshot and log stay intact and the error is returned. The leader
+serves the log's stored latest snapshot to followers that are behind its boundary.
 
-A follower has the same `push` and `commit` methods for local wiring, but they do not forward
-anything to the leader in the current implementation. In a cluster, writes must be routed to the
-leader by the server layer.
-
-### Timestamp-based log [WIP]
-
-The current log uses `DateTime<Utc>` as its cursor instead of Raft's `(index, term)` pair:
-
-- `CommandLog::get_last_change` returns the timestamp of the latest entry.
-- A `HeartbeatRequest` carries the leader's latest timestamp.
-- `LogReplicationRequest { cursor_from, chunk_size }` asks for entries after a cursor.
-- `LogReplicationResponse { cursor_id, commands }` returns the next cursor.
-
-This keeps the prototype small and makes catch-up easy to express, but it does not yet provide
-Raft's log matching property, per-entry terms, a commit index, or conflict/truncation handling.
-Those are important for a production implementation; see the limitations below.
+`SnapshotJob` runs every `snapshot_interval` and calls `maybe_snapshot()`. It remains valid in every
+role and is never stopped by ordinary role transitions.
 
 ### Jobs
 
@@ -327,37 +402,51 @@ pub trait Job: Debug + Send + Sync + 'static {
 
 - `Control::Continue` asks the registry to schedule the next execution.
 - `Control::Done` ends the driver loop. A `Trigger::Once` job always ends after one execution.
-- `Trigger::Once` runs immediately.
-- `Trigger::Every(period)` runs immediately and then every period.
+- `Trigger::Once` runs immediately. This drives `LogReplicationJob`.
+- `Trigger::Every(period)` runs immediately and then every period. This drives heartbeat
+  polling, the snapshot threshold check, and join retries.
 - `Trigger::AfterQuiet(range)` waits for a random duration in `range`; `JobRegistry::reset`
   redraws the deadline. This is the election countdown trigger.
 
 Jobs must not spawn detached tasks or block forever: `JobRegistry::stop` cancels the driver task,
-aborts it, and waits for it, and the registry remains the owner of timers and cancellation.
+aborts it, and waits for it, and the registry remains the owner of timers and cancellation. A job
+checks `JobContext::is_current` at the start of `execute` and again after any suspension point that
+precedes a side effect, so a stale run cannot act after replacement. The snapshot job checks the
+threshold in one bounded synchronous step; the catch-up job checks liveness around every network
+await.
 
 Each `JobRegistry::start` creates a new `JobContext` generation. Starting a job that is already
 running does not warn and return: the previous context is fenced, its driver is cancelled, and the
-new run replaces it. A job should check `context.is_current()` at the start of `execute` and again
-after any suspension point that precedes a side effect, so a stale run cannot act after the
-replacement.
+new run replaces it.
 
 `stop` stays async. It must not be called from inside the job being stopped, because it awaits that
 job's own `JoinHandle`. The election countdown is the one job that triggers a transition; the
-supervisor excludes it from the stop list so it can return `Control::Done` itself.
+supervisor excludes it from the stop list so it can return `Control::Done` itself. The snapshot job
+is excluded from every role-transition stop list.
 
 ### Peer RPC and quorum
 
 `RemoteNode` bundles one transport client per role:
 
-- `CandidateClient::ask_for_vote`
-- `FollowerClient::request_log`
-- `LeaderClient::send_payload`, `commit`, and `heartbeat`
+- `CandidateClient::ask_for_vote` with `VoteRequest { last_index, last_term }`
+- `FollowerClient::request_log` with `LogReplicationRequest { prev_index, prev_term, chunk_size }`
+  and `LogReplicationResponse { success, entries, leader_commit, conflict_index, conflict_term,
+  leader_last_index, leader_last_term, snapshot }`
+- `LeaderClient::append_entries` with `AppendEntriesRequest { prev_index, prev_term, entries,
+  leader_commit }` and `AppendEntriesResponse { success, conflict_index, conflict_term }`;
+  `heartbeat` with `HeartbeatRequest { last_index, last_term, commit_index }`; and
+  `install_configuration`
+
+The old `LeaderClient::send_payload` / `commit` and the commit RPC are gone.
 
 `ClusterClient` fans a broadcast request out to the peer map, applies a per-call timeout, and stops
-as soon as enough responses satisfy the operation's predicate. For writes, commits, and votes, the
-quorum predicate is `successful_remote_calls * 2 >= remote_nodes.len()`; this assumes the map
-contains the peers but **not** the local node. An empty or self-only map short-circuits to success,
-which makes a single-node cluster usable.
+as soon as enough responses satisfy the operation's predicate. For append pushes and votes, the
+quorum predicate counts successful voter responses; the map is expected to contain the peers but
+**not** the local node. An empty or self-only map short-circuits to success, which makes a
+single-node cluster usable. `ClusterClient::append_entries` broadcasts the push and counts
+successful responses for quorum; `ask_for_log` routes the catch-up request to the named leader and
+returns the full `ClusterMessage<LogReplicationResponse>` so the caller can inspect the responder
+and its term.
 
 ## Components at a glance
 
@@ -365,29 +454,25 @@ which makes a single-node cluster usable.
 | --- | --- |
 | `config` | `Config`, YAML loading, static bootstrap configuration, and `ConfigValidationError`. |
 | `cluster` | `ClusterId`, `NodeAddress`, `ClusterConfiguration`, `ConfigChange`, `ConfigurationPlan`, and `ClusterMembership`. |
-| `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions and role-scoped operations live here. |
-| `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, and builds, starts, and stops the role jobs. |
-| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, and `LogReplicationJob`. |
+| `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions, role-scoped operations, apply/commit helpers, and snapshot coordination live here. |
+| `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, handles inbound RPCs, runs catch-up and snapshots, and builds/starts/stops role jobs. |
+| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
-| `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, commit, log, and vote payloads. |
-| `log` | The `CommandLog` trait and an unimplemented `InMemoryCommandLog`. |
-| `storage` | The `Storage` trait and an unimplemented `InMemoryStorage`. |
+| `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, append-entries, log-replication, vote, and membership payloads. |
+| `log` | `Term`, `LogIndex`, `LogEntry`, `LogSnapshot`, `AppendOutcome`, the `CommandLog` trait, and the real `InMemoryCommandLog`. |
+| `storage` | The `Storage` trait and the real `InMemoryStorage` (applies commands, captures/restores snapshots). |
 
 Wire types:
 
 - `ClusterMessage<T> { metadata: Metadata { node_id, term }, payload: T }` is the envelope for
   every RPC. It dereferences to its payload.
 - `Command`s are classified by `CommandType`:
-  - `Write`:
-    - `Set`
-    - `Delete`
-  - `Modify`:
-    - `Commit`
-    - `Update`
-  - `Read`:
-    - `Get`
+  - `Write`: `Set`, `Delete`
+  - `Modify`: `Update` (reserved; not implemented and rejected by `Storage::apply`)
+  - `Read`: `Get` (never logged)
+- `LogEntry { index, term, command }`; `LogSnapshot { last_included_index, last_included_term, data }`.
 - `Payload` is `Integer`, `Float`, `String`, `DateTime`, or `Object` (WIP).
 - `Key` and `NodeId` are cheap `Arc<str>` wrappers.
 
@@ -407,6 +492,11 @@ error type defined beside the abstraction it fails in:
 | Cluster RPCs and membership changes | `rafty::remote_node::ClusterClientError` |
 | Typed node state operations | `rafty::node_state::NodeStateError` |
 | Supervisor operations | `rafty::supervisor::SupervisorError` |
+
+`LogError` distinguishes unavailable indices, committed-entry truncation, invalid metadata, and
+non-contiguous entries, while `LogError::new` wraps implementation-specific failures.
+`StorageError` distinguishes unsupported commands and invalid snapshots, while `StorageError::new`
+wraps implementation-specific failures.
 
 Callers can match on the variant they care about, and the `Display` implementation still carries
 the context needed for logs:
@@ -473,45 +563,61 @@ Current entry points:
 ## Usage
 
 The crate exposes traits for its external dependencies and in-memory implementations. To customize
-  library for personal needs, several traits provided:
+the library for personal needs, several traits are provided:
 
 1. a `CommandLog` trait;
 2. a `Storage` trait;
 3. per-peer transport client traits (`CandidateClient`, `FollowerClient`, `LeaderClient`);
-  the three role traits;
 4. a Tokio runtime (or `JobRegistry` can own one).
 
-The integration tests use small in-memory fakes for all of these;
+The integration tests use the real in-memory log/storage (or thin wrappers around them for failure
+injection) and small in-memory transport fakes;
 [`tests/support/mod.rs`](tests/support/mod.rs) is the best working reference.
 
 ### 1. Implement the log and storage ports
 
 ```rust
-use rafty::log::LogError;
+use rafty::log::{AppendOutcome, LogEntry, LogIndex, LogSnapshot, Term};
 use rafty::storage::StorageError;
+use rafty::transport::model::Key;
+use rafty::transport::model::command::{Command, Payload};
 
 pub trait CommandLog: Debug + Send + Sync {
-    fn push(&self, cmd: Command) -> Result<(), LogError>;
-    fn push_all(&self, cmds: Vec<Command>) -> Result<(), LogError>;
-    fn commit(&self, key: Key) -> Result<Payload, LogError>;
-    fn get_commands(&self, since: DateTime<Utc>) -> Result<Vec<Command>, LogError>;
-    fn get_last_change(&self) -> Option<DateTime<Utc>>;
+    fn append(&self, term: Term, command: Command) -> Result<LogIndex, LogError>;
+    fn last_index(&self) -> LogIndex;
+    fn last_term(&self) -> Term;
+    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError>;
+    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError>;
+    fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError>;
+    fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>)
+        -> Result<AppendOutcome, LogError>;
+    fn truncate_after(&self, index: LogIndex) -> Result<(), LogError>;
+    fn commit_index(&self) -> LogIndex;
+    fn advance_commit(&self, index: LogIndex) -> Result<(), LogError>;
+    fn last_applied(&self) -> LogIndex;
+    fn advance_applied(&self, index: LogIndex) -> Result<(), LogError>;
+    fn snapshot(&self) -> Result<Option<LogSnapshot>, LogError>;
+    fn compact(&self, snapshot: LogSnapshot) -> Result<(), LogError>;
+    fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), LogError>;
 }
 
 pub trait Storage: Debug + Send + Sync {
-    fn push(&self, key: Key, payload: Payload) -> Result<(), StorageError>;
+    fn apply(&self, command: &Command) -> Result<(), StorageError>;
     fn get(&self, key: Key) -> Result<Option<Payload>, StorageError>;
+    fn snapshot(&self) -> Result<Vec<u8>, StorageError>;
+    fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError>;
 }
 ```
 
-`CommandLog` is the replicated, ordered command history. `Storage` is the materialized key-value
-state that `commit` applies to. The provided `InMemoryCommandLog` and `InMemoryStorage` are
-placeholders whose methods call `todo!()`; do not instantiate them expecting them to work at current stage (WIP).
+`CommandLog` is the replicated indexed log and owns the volatile commit/apply/snapshot metadata.
+`Storage` is the materialized key-value state that applying committed entries updates. The provided
+`InMemoryCommandLog` and `InMemoryStorage` are the reference implementations and work out of the
+box.
 
 ### 2. Build the cluster client
 
 ```rust
-use std::collections::HashMap;
+use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -524,7 +630,10 @@ let peer_node = RemoteNode::new(vote_client, log_client, leader_client);
 
 let cluster = Arc::new(ClusterClient::new(
     NodeId::new("current_node"),
-    Arc::new(HashMap::from([(NodeId::new("peer_node"), peer_node)])),
+    Arc::new(DashMap::from_iter([(
+        NodeId::new("peer_node"),
+        peer_node,
+    )])),
     Duration::from_millis(100), // per-RPC timeout
 ));
 ```
@@ -537,17 +646,19 @@ expects that.
 ```rust
 use arc_swap::ArcSwap;
 use rafty::job::registry::JobRegistry;
+use rafty::log::InMemoryCommandLog;
 use rafty::node_state::{Node, NodeId, State, states::Follower};
+use rafty::storage::InMemoryStorage;
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
 
 // The registry is owned by the supervisor. The state has no job machinery.
 let jobs = Arc::new(JobRegistry::from_current());
 
-let log = Arc::new(KvLog::default());         // your CommandLog from step 1
-let storage = Arc::new(KvStorage::default()); // your Storage from step 1
+let log = Arc::new(InMemoryCommandLog::default());
+let storage = Arc::new(InMemoryStorage::default());
 
-// The config is the supervisor's: it reads the timing fields and the
-// replication chunk size for the rounds it starts.
+// The config is the supervisor's: it reads the timing fields, the replication
+// chunk size, and the snapshot threshold/interval for the jobs it starts.
 let config = Arc::new(NodeConfig::default());
 
 // All nodes start as followers. The type argument is required because the
@@ -560,7 +671,7 @@ let follower = State::<Follower>::new(
 );
 
 // The caller owns the shared handles and injects them: the supervisor builds
-// the catch-up round from the same client and log the state uses.
+// the catch-up round and snapshots from the same handles the state uses.
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
 let supervisor = NodeSupervisor::new(
     Arc::clone(&node),
@@ -575,24 +686,25 @@ let supervisor = NodeSupervisor::new(
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
 
 `NodeSupervisor` is the component that replaces the node state. Keep the `Arc<ArcSwap<Node>>`,
-`Arc<JobRegistry>`, `Arc<ClusterClient>` and `Arc<dyn CommandLog>` handles you injected; do not create
-a second node handle and swap it yourself, because that would bypass job lifecycle management.
-`supervisor.load()` returns a snapshot of the current role.
+`Arc<JobRegistry>`, `Arc<ClusterClient>` and `Arc<dyn CommandLog>` handles you injected; do not
+create a second node handle and swap it yourself, because that would bypass job lifecycle
+management. `supervisor.load()` returns a snapshot of the current role.
 
-### 4. Start the follower jobs
+### 4. Start the role and snapshot jobs
 
 ```rust
 supervisor.start().await?;
 ```
 
 `start` inspects the current role. A follower gets an `ElectionCountdownJob`; a leader gets a
-`HeartbeatPollingJob`. Calling it again replaces the previous run. The countdown's range and
-the heartbeat period come from `NodeConfig`.
+`HeartbeatPollingJob`; every role gets the `SnapshotJob`. Calling it again replaces the previous
+role runs. The countdown's range, the heartbeat period, and the replication chunk size come from
+`NodeConfig`, as do `snapshot_threshold` and `snapshot_interval`.
 
 ### 5. Let the countdown run an election
 
 Elections are triggered by the countdown that `start` installed jobs. When its deadline passes,
-`ElectionCountdownJob` calls the supervisor's `run_election_from_countdown`, which stops the
+`ElectionCountdownJob` calls the supervisor's `run_election`, which stops the
 follower jobs, installs the candidate state, runs one election, and then installs either the
 leader state (starting heartbeats) or the follower state. A won election ends the countdown; a
 lost one leaves the same run timing the next attempt.
@@ -610,7 +722,7 @@ because the round is bound to the leader it dials. The explicit `State::into_can
 `start_election` / `into_follower` methods still exist, but they are pure state conversions: they
 do not start or stop jobs.
 
-### 6. Write and commit through a leader
+### 6. Write through a leader
 
 ```rust
 use chrono::Utc;
@@ -634,46 +746,67 @@ leader
     ))
     .await?;
 
-leader.commit(key).await?;
-
 // Reads are not exposed by State yet: query the materialized Storage directly.
 let value = storage.get(Key::new("greeting"))?;
 ```
 
-`push` logs locally before broadcasting; if the broadcast fails, the command is already in the
-log. `commit` broadcasts the commit before applying it locally. The write path has no retries or
-rollback; (WIP) both behaviours are prototype-level, not the final consistency story.
+`push` appends the entry with the term the leader won its election in, replicates it to peers, and
+advances commit/apply only after a quorum accepts and the node is still the installed leader at
+that elected term and role generation. If the shared term has already advanced — even while the
+supervisor has not yet finished installing the follower — `push` fails before appending. A failed
+or timed-out quorum leaves the entry in the log uncommitted and unapplied and returns an error; a
+later leader may truncate it. There is no separate `commit(key)` call and no `Command::Commit`.
+Reserved `Update` is rejected and `Get` remains a no-op in the write path.
 
-### 7. Update a follower from a heartbeat
-
-Route inbound heartbeats through the supervisor:
+### 7. Route inbound RPCs to the supervisor
 
 ```rust
+// Heartbeat: updates term/leader/countdown and may advance commit/apply.
 supervisor.process_heartbeat(heartbeat).await?;
+
+// Leader AppendEntries push.
+let append_response = supervisor.process_append_entries(append_request).await;
+
+// Follower catch-up request served by a leader from its log or snapshot.
+let log_response = supervisor.handle_log_request(log_request).await;
+
+// Vote request.
+let vote_response = supervisor.process_vote(vote_request).await?;
 ```
 
-A heartbeat older than the local term is rejected for every role before any state is touched. For a
-steady-state follower — same term, sender already recorded as leader, no catch-up to start — the call only
-re-arms the election countdown: no transition lock and no write to the shared node. A heartbeat in the
-follower's current term from another sender is rejected and changes nothing. Otherwise, under
-the transition lock, a follower merges the term and records the sender as leader, while a candidate or
-leader steps down to a follower that follows the sender; the countdown is re-armed in both cases.
-Because job wiring belongs to the supervisor, the commit then builds and registers the catch-up
-round for the leader the heartbeat installed — from the same cluster client and log the state was
-given, the leader id stored in the follower, and its live term handle. A round that is not needed
-stops on the leader's empty reply.
+All four handlers apply term rules: every RPC rejects requests from a term lower than the
+receiver's, a receiver that sees a higher term raises its term, and a candidate or leader steps
+down when a heartbeat/append arrives from an equal or newer term. A non-stale heartbeat or
+append (request term at least local term) records its sender as the leader for the current term,
+including replacing another or an old lower-term leader. A leader answering `handle_log_request`
+serves only from its log/snapshot; a non-leader returns a failure that carries its current term
+and log bounds.
 
-The raw `State<Follower>::process_heartbeat` only merges the term and records the leader: it does not
-reset the countdown, does not start or stop jobs, and does not step a candidate or leader down. A
-heartbeat at the current term is rejected unless it comes from the installed leader; a follower that
-participated in a term without ending up with a leader rejects a heartbeat at that term as well and
-waits for a newer term. Use the supervisor for the managed path.
+The raw `State<Follower>::process_heartbeat` only merges the term, records the sender as leader
+for any non-stale message, and applies the matching-log commit/apply part of the message: it does
+not reset the countdown, does not start or stop jobs, and does not step a candidate or leader down.
+`State<Follower>::process_append_entries` applies the prefix-checked append (and matching
+commit/apply), but job wiring and role transitions stay in the supervisor. Use the supervisor for
+the managed path.
 
 `Node` has no interior mutability. If you must mutate a raw state, clone it from the handle, mutate
 the clone, and commit it with `ArcSwap::compare_and_swap`; then update the job set yourself. The
 supervisor already serializes its own writers, so do not mix the two paths.
 
-### 8. Implement a custom job
+### 8. Take or force a snapshot
+
+```rust
+// Force a snapshot at the current applied index (if it advanced past the stored one).
+let taken = supervisor.snapshot()?;
+
+// Check the configured threshold (what SnapshotJob calls).
+let taken = supervisor.maybe_snapshot()?;
+```
+
+Both return `Ok(Some(index))` when a new snapshot was stored, or `Ok(None)` when nothing needed to
+be done. They serialize with applying committed entries through the node's shared apply lock.
+
+### 9. Implement a custom job
 
 ```rust
 use async_trait::async_trait;
@@ -711,23 +844,27 @@ jobs.register_and_start(Arc::new(MyJob));
 
 | Method | Effect |
 | --- | --- |
-| `start()` | Installs the jobs of the current role. Replaces existing runs. |
+| `start()` | Installs the jobs of the current role and starts the snapshot job. Replaces existing role runs. |
 | `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown; the catch-up round is re-registered for `leader_id`. |
-| `process_heartbeat(request)` | Resets the countdown, (re)starts the catch-up round, or steps down on an equal/newer term. Every commit on the locked path re-registers the round for the leader it installed; a round that is not needed stops on the leader's empty reply. A steady-state follower heartbeat (same term and leader, no catch-up) is served without the transition lock; a stale term is rejected before any path is chosen. |
-| `process_vote(request)` | Answers an inbound vote request under the transition lock. A leader that sees a higher term steps down to a leaderless follower before granting; a vote for its own term is denied. A request that arrives during an election waits for the election to commit. |
+| `process_heartbeat(request)` | Applies term/leader rules, resets the countdown, advances commit/apply on a matching log, or starts/steps down and starts catch-up. A steady-state follower heartbeat is served without the transition lock. |
+| `process_append_entries(request)` | Inbound leader push. Applies term/leader rules, verifies/appends entries, advances commit/apply, and returns `AppendEntriesResponse` with any conflict hint. |
+| `handle_log_request(request)` | Serves a follower catch-up request from the leader's log or latest snapshot; rejects stale terms, steps down on a higher term, and answers non-leaders with their current term/bounds. |
+| `process_vote(request)` | Answers an inbound vote request under the transition lock, including log freshness. A candidate or leader that sees a higher term steps down to a leaderless follower before granting; a vote for its own term is denied. |
+| `snapshot()` | Forces a snapshot at `last_applied` when it advanced past the stored snapshot. |
+| `maybe_snapshot()` | Takes a snapshot only when the configured threshold is reached. |
 | `send_heartbeat()` | Sends one heartbeat if the node is still leader; `Ok(false)` means it stepped down. |
 | `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for matching the current role. |
 
-Elections are not part of the public surface: `run_election_from_countdown` is crate-internal and only
-the countdown job calls it.
+Elections are not part of the public surface: `run_election` is crate-internal and
+only the countdown job calls it.
 
 ## State operations reference
 
 | State | Construction / transitions | Role operations |
 | --- | --- | --- |
-| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower`<br/>- `State<Leader>::into_follower` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `push`<br/>- `commit`<br/>- `process_vote`<br/>- `into_candidate` |
-| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` |
-| `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on succes of `start_election` | - `push`<br/>- `commit`<br/>- `send_heartbeat`<br/>- `into_follower` |
+| `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower` / `into_follower_without_leader`<br/>- `State<Leader>::into_follower` / `into_follower_without_leader` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `process_append_entries`<br/>- `push` (returns a not-leader error for writes)<br/>- `process_vote`<br/>- `into_candidate` |
+| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
+| `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
 
 `Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
 get the typed `State` for the current role. Role changes are committed only by `NodeSupervisor`, so
@@ -739,12 +876,14 @@ a snapshot used for matching should be refreshed after any call that may transit
 | --- | --- |
 | `ElectionCountdown` | Election timeout job. |
 | `HeartbeatPooling` | Leader heartbeat job. |
-| `LogReplication` | One-shot follower catch-up job. |
+| `LogReplication` | One-shot follower catch-up job (thin trigger over `NodeSupervisor::catch_up`). |
+| `Join` | Boot-time join retry job. |
+| `Snapshot` | Periodic snapshot threshold check; valid in every role. |
 
 | `Control` | Meaning |
 | --- | --- |
-| `Continue` | Allows for the next iteration to occur. |
-| `Done` | Stops the Job. |
+| `Continue` | Allows the next iteration to occur. |
+| `Done` | Stops the job. |
 
 | `Trigger` | Meaning |
 | --- | --- |
@@ -769,14 +908,14 @@ waits for the task to be dropped.
 │   │   ├── cluster.rs
 │   │   ├── cluster/validation.rs
 │   │   ├── node_state.rs
-│   │   ├── supervisor.rs # role transitions and job wiring
-│   │   ├── job/        # registry and the three built-in jobs
+│   │   ├── supervisor.rs # role transitions, inbound RPCs, snapshots, job wiring
+│   │   ├── job/        # registry and the built-in jobs (incl. snapshot, join)
 │   │   ├── remote_node.rs
 │   │   ├── validation.rs
 │   │   ├── transport/  # message envelope and wire models
-│   │   ├── log.rs
-│   │   └── storage.rs
-│   └── tests/          # integration tests (including supervisor.rs) and in-memory fakes
+│   │   ├── log.rs      # indexed/term log, commit/apply, snapshots, compaction
+│   │   └── storage.rs  # materialized state and snapshot restore
+│   └── tests/          # integration tests (supervisor, replication, log, storage, ...)
 └── AGENTS.md           # instructions for agents working in this repo
 ```
 
@@ -787,33 +926,29 @@ it, and nothing named `kiwi` is built.
 
 This is the honest baseline, not a roadmap promise:
 
-- **No persistence.** Terms live in the in-memory state; logs and materialized storage live in
-  caller-supplied objects (usually memory). There is no durable `voted_for`, WAL, snapshot, or
-  restart recovery.
+- **No persistence.** Terms, role state, logs, commit/apply cursors, snapshots, and votes live in
+  memory in caller-supplied objects. There is no durable `voted_for`, WAL, or restart recovery;
+  the in-memory log and snapshot survive only as long as the objects the caller holds.
 - **No network layer.** The transport is traits only. There is no HTTP server/client, no wire
   serialization pipeline, and no binary to run.
-- **Simplified log semantics.** Entries do not carry `(index, term)`, there is no commit index,
-  log-matching check, conflict resolution, or truncation. Timestamp cursors assume the log is
-  append-only and clocks advance monotonically.
-- **Incomplete election safety.** There is no durable `voted_for`; the implementation relies on
-  term bumps to deny repeat votes. Vote decisions do not check log up-to-dateness. A term at
-  `u64::MAX` can wrap (there is an ignored test for it).
-- **Supervisor-scoped step-down.** `NodeSupervisor::process_heartbeat` steps a candidate/leader
-  down on an equal or newer term. The raw `State` API exposes no inbound-heartbeat handling for a
-  leader, so callers that bypass the supervisor still need an explicit `into_follower`.
-- **Raw `State` still has manual wiring.** `State<Follower>::process_heartbeat` does not reset the
-  countdown, and the state cannot start a job at all: it has no registry and no config, so a caller
-  that bypasses the supervisor must build and register the jobs itself. `State::process_vote` does not
-  take the transition lock, and `State::into_*` does not start or stop jobs. Use `NodeSupervisor` for
-  the managed path; the raw methods are building blocks for tests and custom orchestration.
-- **Writes are not fully safe yet.** Follower `push`/`commit` apply locally without forwarding.
-  Leader `push` logs before the broadcast succeeds, and `commit` broadcasts before applying
-  locally. There are no retries or rollback paths.
-- **Reads are not exposed.** `State` has no get method; callers query `Storage::get` directly.
-- **Static membership.** The peer map is fixed at construction. There is no join/leave, learner,
-  or configuration-change protocol, and no cluster configuration loader in this checkout.
-- **Placeholder implementations.** `InMemoryCommandLog` and `InMemoryStorage` call `todo!()`;
-  `Command::Update` and `Payload::Object` are reserved.
+- **No read protocol.** There is no linearizable read or read-index protocol; `State` has no get
+  method and callers query `Storage::get` directly. `Get` is not logged.
+- **Membership is not in the replicated log.** Membership keeps its own
+  `ConfigurationJournal` path and does not use log entries/snapshots.
+- **No no-op entry on election.** A new leader may leave entries from earlier terms uncommitted
+  until the next entry from its own term is committed.
+- **Response-driven step-down is not implemented.** Inbound RPCs handle higher terms correctly,
+  but an outbound RPC response carrying a higher term does not step the node down yet.
+- **No optimized conflict backtracking.** Catch-up retries from a lower previous index one step
+  at a time; it is correct but not optimized.
+- **No term wrap protection.** A term at `u64::MAX` can wrap (there is an ignored test for it).
+- **Writes are not forwarded.** A follower's `push` rejects client writes; the server layer must
+  route writes to the leader. There are no retries or rollback beyond re-election/truncation.
+- **Static peer map at construction.** Runtime membership changes use the existing
+  configuration-change path; there is no join/leave protocol in the log.
+- **Reserved commands.** `Command::Update` is rejected by `Storage::apply`; `Payload::Object` is
+  reserved.
+- **Snapshot transport is one message.** Snapshots are sent whole, not streamed in chunks.
 - **API edges.** `State::<Follower>::new` needs an explicit type argument, node updates through
   the raw state need caller-managed compare-and-swap, `JobKey` is a closed enum, and jobs receive a
   `JobContext` that they must consult before side effects.
@@ -827,10 +962,13 @@ The crate is tested on Tokio.
 cargo check --workspace --all-targets
 cargo test -p rafty
 cargo fmt --all --check
+cargo build --locked --workspace --all-targets
 ```
 
-The integration suite covers state transitions, elections, heartbeats, quorum broadcasts, and job
-lifecycle using the fakes in `tests/support/mod.rs`.
+The integration suite covers state transitions, elections, log freshness, heartbeats, indexed
+replication, quorum commits, conflict repair, snapshot installation, compaction bounds, job
+lifecycle, and membership using the real in-memory log/storage and the fakes/transport recorders in
+`tests/support/mod.rs`.
 
 ## License
 

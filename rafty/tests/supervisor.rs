@@ -3,13 +3,16 @@
 
 mod support;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::Utc;
 use rafty::job::registry::JobKey;
-use rafty::log::CommandLog;
-use rafty::node_state::{Node, NodeStateError};
+use rafty::log::{CommandLog, LogEntry};
+use rafty::node_state::Node;
+use rafty::storage::Storage;
 use rafty::supervisor::{NodeConfig, SupervisorError};
 use rafty::transport::model::ClusterMessage;
+use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
+use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
 use rafty::transport::model::vote::VoteRequest;
 use rstest::rstest;
 use support::*;
@@ -26,7 +29,7 @@ fn supervisor(peer: &Arc<Counters>, behavior: Behavior) -> NodeHarness {
 /// A follower whose log lags both peers, with two hanging leaders to dial.
 fn follower_with_two_leaders(first: &Arc<Counters>, second: &Arc<Counters>) -> NodeHarness {
     follower_supervisor(
-        FakeLog::without_last_change(),
+        FakeLog::empty(),
         &[
             ("leader-a", Arc::clone(first), Behavior::hanging()),
             ("leader-b", Arc::clone(second), Behavior::hanging()),
@@ -36,21 +39,24 @@ fn follower_with_two_leaders(first: &Arc<Counters>, second: &Arc<Counters>) -> N
 
 /// A heartbeat that describes a log ahead of the local one.
 fn lagging_heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
-    heartbeat_at(from, term, Utc::now() + Duration::from_millis(1))
+    heartbeat_at(from, term, 1, 1, 0)
 }
 
-/// A heartbeat carrying an explicit log cursor.
+/// A heartbeat carrying an explicit log position and commit index.
 fn heartbeat_at(
     from: &str,
     term: u64,
-    last_change: DateTime<Utc>,
+    last_index: u64,
+    last_term: u64,
+    commit_index: u64,
 ) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
         term,
         HeartbeatRequest {
-            timestamp: Utc::now(),
-            last_change,
+            last_index,
+            last_term,
+            commit_index,
         },
     )
 }
@@ -101,18 +107,18 @@ fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
 }
 
 fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
-    ClusterMessage::new(node_id(from), term, VoteRequest)
-}
-
-fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
         term,
-        HeartbeatRequest {
-            timestamp: Utc::now(),
-            last_change: Default::default(),
+        VoteRequest {
+            last_index: 0,
+            last_term: 0,
         },
     )
+}
+
+fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
+    heartbeat_at(from, term, 0, 0, 0)
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,16 +288,15 @@ async fn repeated_heartbeat_does_not_rewrite_the_node() {
     jobs.shutdown().await;
 }
 
-/// A heartbeat validated before a competing transition must be applied to the
-/// state that transition committed, not to the snapshot it was validated
-/// against.
+/// A heartbeat validated before a competing higher-term transition must not
+/// overwrite the state that transition committed.
 ///
-/// `step_down` holds the transition lock, so an inbound heartbeat can pass its
-/// lock-free validation and then wait behind the transition. It must re-read the
-/// node after acquiring the lock; otherwise it stores its stale snapshot and
-/// silently undoes the step-down.
+/// The newer heartbeat holds the transition lock, so an inbound heartbeat can
+/// pass its lock-free validation at the old term and then wait behind the
+/// transition. Once the newer term and leader are installed, the stale
+/// heartbeat must be rejected against the committed state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn in_flight_heartbeat_does_not_undo_step_down() {
+async fn in_flight_stale_heartbeat_does_not_overwrite_a_newer_term_leader() {
     for _ in 0..40 {
         let peer = Arc::new(Counters::default());
         let (supervisor, jobs, handle) = supervisor(&peer, Behavior::approve());
@@ -304,35 +309,30 @@ async fn in_flight_heartbeat_does_not_undo_step_down() {
             .await
             .unwrap();
 
-        let in_flight = ClusterMessage::new(
-            node_id("leader-a"),
-            1,
-            HeartbeatRequest {
-                timestamp: Utc::now(),
-                last_change: Utc::now(),
-            },
-        );
+        let in_flight = heartbeat_at("leader-a", 1, 1, 1, 0);
 
-        let step_down = {
+        let newer = {
             let supervisor = Arc::clone(&supervisor);
-            tokio::spawn(async move { supervisor.step_down(node_id("leader-b")).await })
+            tokio::spawn(async move {
+                supervisor
+                    .process_heartbeat(heartbeat_at("leader-b", 2, 0, 0, 0))
+                    .await
+            })
         };
         let inbound = {
             let supervisor = Arc::clone(&supervisor);
             tokio::spawn(async move { supervisor.process_heartbeat(in_flight).await })
         };
 
-        step_down.await.unwrap().unwrap();
-        // If the step-down committed first, the heartbeat names a leader the
-        // node no longer follows and is rejected; if the heartbeat committed
-        // first, the step-down overwrites it. Either way the step-down wins.
+        newer.await.unwrap().unwrap();
+        // If the higher-term heartbeat committed first, the old-term heartbeat
+        // is stale and rejected; if the old heartbeat committed first, the
+        // higher-term heartbeat replaces it. Either way the newer leader wins.
         let _ = inbound.await.unwrap();
 
-        assert_eq!(
-            expect_follower(&handle.load()).leader_id(),
-            Some(&node_id("leader-b")),
-            "an in-flight heartbeat overwrote the leader chosen by step_down"
-        );
+        let follower = expect_follower(&handle.load());
+        assert_eq!(follower.term(), 2);
+        assert_eq!(follower.leader_id(), Some(&node_id("leader-b")));
 
         jobs.shutdown().await;
     }
@@ -372,7 +372,7 @@ async fn a_step_down_keeps_the_catch_up_round_started_by_the_heartbeat() {
     let peer = Arc::new(Counters::default());
     let jobs = test_registry();
     let client = cluster_client("node1", &[("new-leader", peer, Behavior::hanging())]);
-    let log: Arc<dyn CommandLog> = FakeLog::without_last_change();
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
     let state = follower_state(
         "node1",
         Arc::clone(&log),
@@ -390,16 +390,8 @@ async fn a_step_down_keeps_the_catch_up_round_started_by_the_heartbeat() {
     supervisor.start().await.unwrap();
     settle().await;
 
-    let now = Utc::now();
     supervisor
-        .process_heartbeat(ClusterMessage::new(
-            node_id("new-leader"),
-            5,
-            HeartbeatRequest {
-                timestamp: now,
-                last_change: now,
-            },
-        ))
+        .process_heartbeat(heartbeat_at("new-leader", 5, 0, 0, 0))
         .await
         .unwrap();
     settle().await;
@@ -449,10 +441,10 @@ async fn stale_heartbeat_does_not_change_the_role() {
     jobs.shutdown().await;
 }
 
-/// A heartbeat in the follower's current term is only accepted from the leader
-/// it already follows: another sender is rejected before anything is committed.
+/// A non-stale heartbeat in the follower's current term records its sender as
+/// the leader, replacing a leader recorded for that same term.
 #[tokio::test(start_paused = true)]
-async fn a_same_term_heartbeat_from_another_leader_is_rejected() {
+async fn a_same_term_heartbeat_replaces_the_recorded_leader() {
     let peer = Arc::new(Counters::default());
     let (supervisor, jobs, handle) = supervisor(&peer, Behavior::approve());
     supervisor.start().await.unwrap();
@@ -463,23 +455,17 @@ async fn a_same_term_heartbeat_from_another_leader_is_rejected() {
         .await
         .unwrap();
 
-    let error = supervisor
+    supervisor
         .process_heartbeat(heartbeat("leader-b", 1))
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert!(matches!(
-        &error,
-        SupervisorError::Node(NodeStateError::HeartbeatLeaderMismatch {
-            leader_id,
-            sender
-        }) if leader_id == &node_id("leader-a") && sender == &node_id("leader-b")
-    ));
     assert_eq!(
         expect_follower(&handle.load()).leader_id(),
-        Some(&node_id("leader-a")),
-        "the rejected heartbeat must not replace the installed leader"
+        Some(&node_id("leader-b")),
+        "a non-stale same-term heartbeat replaces the recorded leader"
     );
+    assert_eq!(expect_follower(&handle.load()).term(), 1);
     assert!(jobs.is_running(JobKey::ElectionCountdown));
 
     jobs.shutdown().await;
@@ -523,105 +509,130 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
     jobs.shutdown().await;
 }
 
-/// A repeated heartbeat repeats the follower's term and leader, so it is served
-/// without the transition lock; only a lagging cursor restarts the catch-up
-/// round that has already finished. The first heartbeat installs the leader and
-/// starts the round its transition owns.
-#[rstest]
-#[case::behind(Some(-5), Some(0), true)]
-#[case::at_cursor(Some(0), Some(0), false)]
-#[case::ahead(Some(5), Some(0), false)]
-#[case::leader_has_no_cursor(None, None, false)]
-#[case::fresh_follower(None, Some(0), true)]
+/// A repeated heartbeat with the same term, leader, and matching log position
+/// changes nothing in the shared node, so it is served without the transition
+/// lock and does not restart the catch-up round.
 #[tokio::test(start_paused = true)]
-async fn a_repeated_heartbeat_starts_log_replication_only_when_the_log_is_behind(
-    #[case] local_offset_ms: Option<i64>,
-    #[case] leader_offset_ms: Option<i64>,
-    #[case] starts_round: bool,
-) {
-    let now = Utc::now();
-    let local_cursor = local_offset_ms.map(|offset| now + TimeDelta::milliseconds(offset));
-    let leader_cursor = leader_offset_ms.map_or_else(Default::default, |offset| {
-        now + TimeDelta::milliseconds(offset)
-    });
-    let log = match local_cursor {
-        Some(cursor) => FakeLog::with_last_change(cursor),
-        None => FakeLog::without_last_change(),
-    };
+async fn a_repeated_matching_heartbeat_does_not_restart_catch_up() {
     let leader = Arc::new(Counters::default());
-    let (supervisor, jobs, _handle) =
-        follower_supervisor(log, &[("leader", Arc::clone(&leader), Behavior::approve())]);
+    let (supervisor, jobs, _handle) = follower_supervisor(
+        FakeLog::empty(),
+        &[("leader", Arc::clone(&leader), Behavior::approve())],
+    );
     supervisor.start().await.unwrap();
     settle().await;
 
+    // The first heartbeat installs term and leader and starts the catch-up round.
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, local_cursor.unwrap_or_default()))
+        .process_heartbeat(heartbeat_at("leader", 1, 0, 0, 0))
         .await
         .unwrap();
     wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
     assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, leader_cursor))
+        .process_heartbeat(heartbeat_at("leader", 1, 0, 0, 0))
         .await
         .unwrap();
-
-    if starts_round {
-        wait_until(|| leader.log_requests.load(Ordering::SeqCst) == 2).await;
-    } else {
-        settle().await;
-    }
+    settle().await;
 
     assert_eq!(
         leader.log_requests.load(Ordering::SeqCst),
-        usize::from(starts_round) + 1,
-        "unexpected round for local cursor {local_offset_ms:?} and leader cursor {leader_offset_ms:?}"
+        1,
+        "a matching steady-state heartbeat must not restart catch-up"
     );
 
     jobs.shutdown().await;
 }
 
-/// A commit on the locked path starts the catch-up round even when the local log
-/// is already caught up: the round asks after the local cursor and stops on the
-/// empty reply. That costs one rare request, and it keeps the commit free of
-/// job-registry checks.
+/// A heartbeat whose log position differs leaves commit alone and starts the
+/// catch-up round again once the previous round has finished.
 #[tokio::test(start_paused = true)]
-async fn a_locked_heartbeat_starts_log_replication_even_when_caught_up() {
-    let now = Utc::now();
+async fn a_lagging_heartbeat_starts_catch_up_when_the_log_differs() {
     let leader = Arc::new(Counters::default());
     let (supervisor, jobs, _handle) = follower_supervisor(
-        FakeLog::with_last_change(now),
-        &[("leader", Arc::clone(&leader), Behavior::hanging())],
+        FakeLog::empty(),
+        &[("leader", Arc::clone(&leader), Behavior::approve())],
     );
     supervisor.start().await.unwrap();
     settle().await;
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, now))
+        .process_heartbeat(heartbeat_at("leader", 1, 0, 0, 0))
         .await
         .unwrap();
-    wait_until(|| leader.log_requests.load(Ordering::SeqCst) == 1).await;
+    wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
+    assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
 
-    assert!(jobs.is_running(JobKey::LogReplication));
+    supervisor
+        .process_heartbeat(heartbeat_at("leader", 1, 1, 1, 0))
+        .await
+        .unwrap();
+    wait_until(|| leader.log_requests.load(Ordering::SeqCst) == 2).await;
+
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+    jobs.shutdown().await;
+}
+
+/// A heartbeat whose log position matches advances the follower's commit index
+/// to the leader's commit and applies the committed prefix.
+#[tokio::test(start_paused = true)]
+async fn a_matching_heartbeat_advances_commit_and_applies() {
+    let log = FakeLog::empty();
+    log.append_entry(
+        1,
+        Command::Set(key("greeting"), Payload::String("hello".into()), Utc::now()),
+    );
+    let storage = Arc::new(FakeStorage::default());
+    let leader = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[("leader", Arc::clone(&leader), Behavior::approve())],
+    );
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    let (supervisor, jobs, _handle) = harness(
+        Node::Follower(state),
+        test_registry(),
+        config(PERIOD, HEARTBEAT_PERIOD),
+        client,
+        log.clone(),
+    );
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    assert_eq!(log.commit_index(), 0);
+    assert_eq!(log.last_applied(), 0);
+
+    supervisor
+        .process_heartbeat(heartbeat_at("leader", 1, 1, 1, 1))
+        .await
+        .unwrap();
+
+    assert_eq!(log.commit_index(), 1);
+    assert_eq!(log.last_applied(), 1);
+    assert_eq!(storage.apply_count(), 1);
+    assert_eq!(
+        storage.get(key("greeting")).unwrap(),
+        Some(Payload::String("hello".into()))
+    );
 
     jobs.shutdown().await;
 }
 
-/// A follower heartbeat is still a message from a leader: the commit re-registers
-/// the round that is in flight for the leader it follows.
+/// A leader heartbeat that carries a newer term replaces a catch-up round that
+/// is still in flight for the same leader.
 #[tokio::test(start_paused = true)]
 async fn a_follower_heartbeat_re_registers_the_replication_round() {
-    let now = Utc::now();
+    let log = FakeLog::empty();
+    log.append_entry(1, Command::Delete(key("k"), Utc::now()));
     let peer = Arc::new(Counters::default());
-    let (supervisor, jobs, _handle) = follower_supervisor(
-        FakeLog::with_last_change(now),
-        &[("leader", Arc::clone(&peer), Behavior::hanging())],
-    );
+    let (supervisor, jobs, _handle) =
+        follower_supervisor(log, &[("leader", Arc::clone(&peer), Behavior::hanging())]);
     supervisor.start().await.unwrap();
     settle().await;
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, now + Duration::from_millis(2)))
+        .process_heartbeat(heartbeat_at("leader", 1, 1, 1, 0))
         .await
         .unwrap();
     wait_until(|| peer.log_requests.load(Ordering::SeqCst) == 1).await;
@@ -629,7 +640,7 @@ async fn a_follower_heartbeat_re_registers_the_replication_round() {
     // Same leader, newer term: the stored round is replaced by one registered
     // in the current transition.
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 2, now + Duration::from_millis(2)))
+        .process_heartbeat(heartbeat_at("leader", 2, 1, 1, 0))
         .await
         .unwrap();
     wait_until(|| peer.log_requests.load(Ordering::SeqCst) == 2).await;
@@ -651,7 +662,6 @@ async fn a_follower_heartbeat_re_registers_the_replication_round() {
 #[case::default(1000)]
 #[tokio::test(start_paused = true)]
 async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: usize) {
-    let now = Utc::now();
     let leader = ScriptedFollower::new("leader");
     let config = Arc::new(NodeConfig {
         replication_chunk_size: chunk_size,
@@ -659,7 +669,7 @@ async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: u
     });
     let jobs = test_registry();
     let client = scripted_client("leader", Arc::clone(&leader));
-    let log: Arc<dyn CommandLog> = FakeLog::with_last_change(now);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
     let follower = follower_state(
         "node1",
         Arc::clone(&log),
@@ -671,7 +681,7 @@ async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: u
     settle().await;
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader", 1, now + Duration::from_millis(1)))
+        .process_heartbeat(heartbeat_at("leader", 1, 1, 1, 0))
         .await
         .unwrap();
     wait_until(|| !leader.requests().is_empty()).await;
@@ -683,19 +693,12 @@ async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: u
 
 /// A heartbeat from a new leader must replace the catch-up round that was
 /// started for the previous one: the job is bound to the leader it dials, so the
-/// new round asks the new leader even when its cursor does not put the follower
-/// behind.
+/// new round asks the new leader even when its heartbeat matches the local log.
 #[rstest]
-#[case::lagging(Some(1))]
-#[case::caught_up(None)]
+#[case::matching(0)]
+#[case::lagging(1)]
 #[tokio::test(start_paused = true)]
-async fn a_new_leader_replaces_the_in_flight_replication_round(
-    #[case] current_offset_ms: Option<i64>,
-) {
-    let now = Utc::now();
-    let current_cursor = current_offset_ms.map_or_else(Default::default, |offset| {
-        now + TimeDelta::milliseconds(offset)
-    });
+async fn a_new_leader_replaces_the_in_flight_replication_round(#[case] leader_last_index: u64) {
     let previous = Arc::new(Counters::default());
     let current = Arc::new(Counters::default());
     let (supervisor, jobs, _handle) = follower_with_two_leaders(&previous, &current);
@@ -709,7 +712,7 @@ async fn a_new_leader_replaces_the_in_flight_replication_round(
     wait_until(|| previous.log_requests.load(Ordering::SeqCst) == 1).await;
 
     supervisor
-        .process_heartbeat(heartbeat_at("leader-b", 2, current_cursor))
+        .process_heartbeat(heartbeat_at("leader-b", 2, leader_last_index, 1, 0))
         .await
         .unwrap();
     wait_until(|| current.log_requests.load(Ordering::SeqCst) == 1).await;
@@ -806,4 +809,163 @@ async fn vote_during_an_election_waits_and_steps_the_winner_down() {
         jobs.is_running(JobKey::ElectionCountdown),
         "the follower must keep an election timer"
     );
+}
+
+fn candidate_supervisor() -> NodeHarness {
+    let jobs = test_registry();
+    let client = cluster_client(
+        "node1",
+        &[("node2", Arc::new(Counters::default()), Behavior::approve())],
+    );
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
+    let state = follower_state(
+        "node1",
+        Arc::clone(&log),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
+    state
+        .process_vote(ClusterMessage::new(
+            node_id("node2"),
+            1,
+            VoteRequest {
+                last_index: 0,
+                last_term: 0,
+            },
+        ))
+        .unwrap();
+    let candidate = state.into_candidate();
+    assert_eq!(candidate.term(), 1);
+    harness(
+        Node::Candidate(candidate),
+        jobs,
+        config(PERIOD, HEARTBEAT_PERIOD),
+        client,
+        log,
+    )
+}
+
+#[rstest]
+#[case::same_term(1)]
+#[case::higher_term(2)]
+#[tokio::test]
+async fn a_heartbeat_steps_a_candidate_down(#[case] heartbeat_term: u64) {
+    let (supervisor, jobs, handle) = candidate_supervisor();
+
+    supervisor
+        .process_heartbeat(heartbeat_at("leader", heartbeat_term, 0, 0, 0))
+        .await
+        .unwrap();
+
+    let follower = expect_follower(&handle.load());
+    assert_eq!(follower.term(), heartbeat_term);
+    assert_eq!(follower.leader_id(), Some(&node_id("leader")));
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+
+    jobs.shutdown().await;
+}
+
+#[rstest]
+#[case::same_term(1)]
+#[case::higher_term(2)]
+#[tokio::test]
+async fn an_append_entries_push_steps_a_candidate_down(#[case] request_term: u64) {
+    let (supervisor, jobs, handle) = candidate_supervisor();
+
+    let response = supervisor
+        .process_append_entries(ClusterMessage::new(
+            node_id("leader"),
+            request_term,
+            AppendEntriesRequest {
+                prev_index: 0,
+                prev_term: 0,
+                entries: vec![LogEntry {
+                    index: 1,
+                    term: request_term,
+                    command: Command::Set(
+                        key("greeting"),
+                        Payload::String("hello".into()),
+                        Utc::now(),
+                    ),
+                }],
+                leader_commit: 1,
+            },
+        ))
+        .await;
+
+    assert!(response.payload.success);
+    assert_eq!(response.metadata.term, request_term);
+    let follower = expect_follower(&handle.load());
+    assert_eq!(follower.term(), request_term);
+    assert_eq!(follower.leader_id(), Some(&node_id("leader")));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+
+    jobs.shutdown().await;
+}
+
+#[rstest]
+#[case::same_term(1, false)]
+#[case::higher_term(2, true)]
+#[tokio::test]
+async fn a_candidate_does_not_serve_log_requests_and_steps_down_on_a_higher_term(
+    #[case] request_term: u64,
+    #[case] steps_down: bool,
+) {
+    let (supervisor, jobs, handle) = candidate_supervisor();
+
+    let response = supervisor
+        .handle_log_request(ClusterMessage::new(
+            node_id("node2"),
+            request_term,
+            LogReplicationRequest {
+                prev_index: 0,
+                prev_term: 0,
+                chunk_size: 10,
+            },
+        ))
+        .await;
+
+    assert!(!response.payload.success);
+    assert_eq!(response.metadata.term, request_term);
+    if steps_down {
+        let follower = expect_follower(&handle.load());
+        assert_eq!(follower.term(), request_term);
+        assert_eq!(follower.leader_id(), None);
+        assert!(jobs.is_running(JobKey::ElectionCountdown));
+    } else {
+        let node = handle.load();
+        assert!(matches!(node.as_ref(), Node::Candidate(_)));
+        assert_eq!(node_term(&node), 1);
+    }
+
+    jobs.shutdown().await;
+}
+
+/// A candidate that observes a higher term must step down to a follower, just
+/// like it does for a heartbeat, append push, or log request.
+#[tokio::test]
+async fn a_higher_term_vote_steps_a_candidate_down() {
+    let (supervisor, jobs, handle) = candidate_supervisor();
+
+    let response = supervisor
+        .process_vote(vote_request("node2", 2))
+        .await
+        .unwrap();
+
+    assert!(response.payload.voted);
+    assert_eq!(response.metadata.term, 2);
+    let node = handle.load();
+    assert!(
+        is_follower(&node),
+        "a candidate that observes a higher term must step down"
+    );
+    let follower = expect_follower(&node);
+    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.leader_id(), None);
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+
+    jobs.shutdown().await;
 }

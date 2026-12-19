@@ -422,7 +422,17 @@ async fn a_node_that_has_not_joined_cannot_form_a_quorum() {
     let term = AtomicU64::new(1);
 
     let result = client
-        .ask_for_vote(&term, ClusterMessage::new(node_id("node4"), 1, VoteRequest))
+        .ask_for_vote(
+            &term,
+            ClusterMessage::new(
+                node_id("node4"),
+                1,
+                VoteRequest {
+                    last_index: 0,
+                    last_term: 0,
+                },
+            ),
+        )
         .await;
 
     assert!(

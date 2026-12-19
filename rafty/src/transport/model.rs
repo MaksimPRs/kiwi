@@ -52,30 +52,22 @@ impl<T> ClusterMessage<T> {
 }
 
 pub mod common {
-    use crate::transport::model::Key;
-    use chrono::{DateTime, Utc};
+    use crate::log::{LogIndex, Term};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct HeartbeatRequest {
-        pub timestamp: DateTime<Utc>,
-        pub last_change: DateTime<Utc>,
+        /// The leader's last log index.
+        pub last_index: LogIndex,
+        /// The term of the leader's last log entry (or snapshot boundary).
+        pub last_term: Term,
+        /// The leader's current commit index.
+        pub commit_index: LogIndex,
     }
 
+    /// Heartbeat acknowledgement; carries no payload beyond the message metadata.
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct HeartbeatResponse {
-        pub timestamp: DateTime<Utc>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct CommitRequest {
-        pub key: Key,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct CommitResponse {
-        pub key: Key,
-    }
+    pub struct HeartbeatResponse {}
 }
 
 pub mod command {
@@ -95,12 +87,11 @@ pub mod command {
         Modify,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum Command {
         Set(Key, Payload, DateTime<Utc>), // TODO wrapping with Arc may have sense
-        Commit(Key, DateTime<Utc>),
         Get(Key),
-        Update(DateTime<Utc>), // reserved for future implementation
+        Update(Key, DateTime<Utc>), // reserved for future implementation
         Delete(Key, DateTime<Utc>),
     }
 
@@ -109,7 +100,7 @@ pub mod command {
             match self {
                 Command::Set(_, _, _) | Command::Delete(_, _) => CommandType::Write,
                 Command::Get(_) => CommandType::Read,
-                Command::Update(_) | Command::Commit(_, _) => CommandType::Modify,
+                Command::Update(_, _) => CommandType::Modify,
             }
         }
     }
@@ -119,15 +110,14 @@ pub mod command {
             use self::Command::*;
             match self {
                 Set(_, _, timestamp)
-                | Update(timestamp)
-                | Commit(_, timestamp)
-                | Delete(_, timestamp) => Some(*timestamp),
+                    | Update(_, timestamp)
+                    | Delete(_, timestamp) => Some(*timestamp),
                 Get(_) => None,
             }
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum Payload {
         Integer(i64),
         Float(f64),
@@ -138,30 +128,76 @@ pub mod command {
 }
 
 pub mod log {
-    use crate::transport::model::command::Command;
-    use chrono::{DateTime, Utc};
+    use crate::log::{LogEntry, LogIndex, LogSnapshot, Term};
     use serde::{Deserialize, Serialize};
 
+    /// Leader push for newly appended entries.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct AppendEntriesRequest {
+        /// Index of the entry preceding `entries` (0 means the start of the log).
+        pub prev_index: LogIndex,
+        /// Term of the entry at `prev_index` (0 when `prev_index == 0`).
+        pub prev_term: Term,
+        /// New entries starting at `prev_index + 1`, contiguous by index.
+        pub entries: Vec<LogEntry>,
+        /// The leader's commit index.
+        pub leader_commit: LogIndex,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct AppendEntriesResponse {
+        /// `true` when the prefix matched and the entries were stored.
+        pub success: bool,
+        /// Hint for the caller when the prefix was rejected.
+        pub conflict_index: Option<LogIndex>,
+        /// Term at `conflict_index` on the responder, when known.
+        pub conflict_term: Option<Term>,
+    }
+
+    /// Follower-to-leader catch-up request.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct LogReplicationRequest {
-        pub cursor_from: Cursor,
+        /// The follower's last log index; the leader serves entries after it.
+        pub prev_index: LogIndex,
+        /// The follower's term at `prev_index`.
+        pub prev_term: Term,
+        /// Maximum number of entries to return.
         pub chunk_size: usize,
     }
 
-    pub type Cursor = DateTime<Utc>;
-
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct LogReplicationResponse {
-        pub cursor_id: Cursor,
-        pub commands: Vec<Command>,
+        /// `true` when `entries` continues the follower's prefix.
+        pub success: bool,
+        /// Entries after `prev_index`, in order.
+        pub entries: Vec<LogEntry>,
+        /// The leader's commit index.
+        pub leader_commit: LogIndex,
+        /// Conflict hint when the prefix was rejected.
+        pub conflict_index: Option<LogIndex>,
+        /// Term at the conflict index on the leader, when known.
+        pub conflict_term: Option<Term>,
+        /// The leader's last log index.
+        pub leader_last_index: LogIndex,
+        /// The term of the leader's last log entry.
+        pub leader_last_term: Term,
+        /// The leader's latest snapshot when it cannot serve entries after
+        /// `prev_index` (below the boundary or a term mismatch at the boundary).
+        pub snapshot: Option<LogSnapshot>,
     }
 }
 
 pub mod vote {
+    use crate::log::{LogIndex, Term};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct VoteRequest;
+    pub struct VoteRequest {
+        /// The candidate's last log index (including its snapshot boundary).
+        pub last_index: LogIndex,
+        /// The candidate's last log term (including its snapshot boundary).
+        pub last_term: Term,
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct VoteResponse {

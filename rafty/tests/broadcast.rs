@@ -2,11 +2,9 @@
 
 mod support;
 
-use chrono::Utc;
 use rafty::transport::model::ClusterMessage;
-use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
-use rafty::transport::model::log::LogReplicationRequest;
+use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
 use rafty::transport::model::vote::VoteRequest;
 use support::*;
 
@@ -20,17 +18,34 @@ fn heartbeat(from: &str) -> ClusterMessage<HeartbeatRequest> {
         node_id(from),
         1,
         HeartbeatRequest {
-            timestamp: Utc::now(),
-            last_change: Default::default(),
+            last_index: 0,
+            last_term: 0,
+            commit_index: 0,
         },
     )
 }
 
-fn write() -> ClusterMessage<Command> {
+fn append_request(from: &str) -> ClusterMessage<AppendEntriesRequest> {
     ClusterMessage::new(
-        node_id("node1"),
+        node_id(from),
         1,
-        Command::Set(key("k"), Payload::Integer(1), Utc::now()),
+        AppendEntriesRequest {
+            prev_index: 0,
+            prev_term: 0,
+            entries: Vec::new(),
+            leader_commit: 0,
+        },
+    )
+}
+
+fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
+    ClusterMessage::new(
+        node_id(from),
+        term,
+        VoteRequest {
+            last_index: 0,
+            last_term: 0,
+        },
     )
 }
 
@@ -42,11 +57,11 @@ async fn single_node_cluster_reach_quorum_with_itself() {
     assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
     assert!(
         client
-            .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+            .ask_for_vote(&term, vote_request("node1", 1))
             .await
             .is_ok()
     );
-    assert!(client.push(write()).await.is_ok());
+    assert!(client.append_entries(append_request("node1")).await.is_ok());
 }
 
 #[tokio::test]
@@ -93,9 +108,7 @@ async fn vote_quorum_ignores_no_votes() {
         ],
     );
 
-    let result = client
-        .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
-        .await;
+    let result = client.ask_for_vote(&term, vote_request("node1", 1)).await;
 
     assert!(
         result.is_err(),
@@ -134,7 +147,11 @@ async fn quorum_does_not_wait_for_a_hung_peer() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
@@ -158,14 +175,18 @@ async fn five_node_quorum_needs_two_remote_votes() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
         "two remote acknowledgements plus the leader form a majority of five"
     );
-    assert_eq!(approval_a.payloads.load(Ordering::SeqCst), 1);
-    assert_eq!(approval_b.payloads.load(Ordering::SeqCst), 1);
+    assert_eq!(approval_a.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(approval_b.appends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -184,7 +205,11 @@ async fn broadcast_without_quorum_terminates() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
@@ -208,7 +233,8 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
                 node_id("follower"),
                 1,
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: 0,
+                    prev_term: 0,
                     chunk_size: 10,
                 },
             ),
@@ -220,7 +246,7 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
         "the caller must call the leader specified in the first param"
     );
     assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
-    assert!(response.unwrap().commands.is_empty());
+    assert!(response.unwrap().payload.entries.is_empty());
 }
 
 #[tokio::test]
@@ -234,7 +260,8 @@ async fn ask_for_log_fails_for_an_unknown_node() {
                 node_id("follower"),
                 1,
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: 0,
+                    prev_term: 0,
                     chunk_size: 10,
                 },
             ),
@@ -259,7 +286,8 @@ async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
                 node_id("follower"),
                 1,
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: 0,
+                    prev_term: 0,
                     chunk_size: 10,
                 },
             ),

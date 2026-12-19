@@ -3,11 +3,10 @@ use crate::cluster::{
     ConfigurationEntry, ConfigurationError, MembershipError, NodeAddress,
 };
 use crate::node_state::NodeId;
-use crate::transport::model::command::Command;
-use crate::transport::model::common::{
-    CommitRequest, CommitResponse, HeartbeatRequest, HeartbeatResponse,
+use crate::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
+use crate::transport::model::log::{
+    AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
-use crate::transport::model::log::{LogReplicationRequest, LogReplicationResponse};
 use crate::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
@@ -45,9 +44,11 @@ pub trait FollowerClient: Debug + Send + Sync {
 
 #[async_trait]
 pub trait LeaderClient: Debug + Send + Sync {
-    async fn send_payload(&self, req: &ClusterMessage<Command>) -> ClusterMessage<()>;
-
-    async fn commit(&self, req: &ClusterMessage<CommitRequest>) -> ClusterMessage<CommitResponse>;
+    /// Pushes newly appended entries to a follower.
+    async fn append_entries(
+        &self,
+        req: &ClusterMessage<AppendEntriesRequest>,
+    ) -> ClusterMessage<AppendEntriesResponse>;
 
     async fn heartbeat(
         &self,
@@ -302,24 +303,15 @@ impl ClusterClient {
         .map(|_| ())
     }
 
-    pub async fn push(&self, request: ClusterMessage<Command>) -> Result<(), ClusterClientError> {
-        self.broadcast_call_quorum(
-            &request,
-            async |node, command| node.leader_client.send_payload(command).await,
-            accept_all,
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn commit(
+    /// Broadcasts an `AppendEntries` push and succeeds when a quorum accepts it.
+    pub async fn append_entries(
         &self,
-        request: ClusterMessage<CommitRequest>,
+        request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<(), ClusterClientError> {
         self.broadcast_call_quorum(
             &request,
-            async |node, req| node.leader_client.commit(req).await,
-            accept_all,
+            async |node, req| node.leader_client.append_entries(req).await,
+            |response| response.payload.success,
         )
         .await
         .map(|_| ())
@@ -343,12 +335,15 @@ impl ClusterClient {
         &self,
         leader_id: NodeId,
         request: ClusterMessage<LogReplicationRequest>,
-    ) -> Result<LogReplicationResponse, ClusterClientError> {
-        let Some(leader_node) = self.remote_nodes.get(&leader_id) else {
-            return Err(ClusterClientError::LeaderNotFound { leader_id });
-        };
-        let message = leader_node.follower_client.request_log(request).await;
-        Ok(message.payload)
+    ) -> Result<ClusterMessage<LogReplicationResponse>, ClusterClientError> {
+        let client = self
+            .remote_nodes
+            .get(&leader_id)
+            .map(|leader_node| Arc::clone(&leader_node.follower_client))
+            .ok_or_else(|| ClusterClientError::LeaderNotFound { leader_id })?;
+        timeout(self.max_timeout, client.request_log(request))
+            .await
+            .map_err(ClusterClientError::RemoteCallFailed)
     }
 
     pub fn exists(&self, node_id: &NodeId) -> bool {
