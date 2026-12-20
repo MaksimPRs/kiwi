@@ -292,13 +292,14 @@ impl<S: StateOption> State<S> {
             if applied >= commit {
                 return Ok(());
             }
-            let index = applied.next()
+            let index = applied
+                .next()
                 .ok_or(LogError::IndexOverflow { index: applied })?;
             let Some(entry) = self.log.entry(index) else {
                 return Err(NodeStateError::MissingLogEntry { index });
             };
             self.storage.apply(&entry.command)?;
-            self.log.advance_applied(index)?;
+            self.log.advance_applied(index);
         }
     }
 
@@ -311,7 +312,7 @@ impl<S: StateOption> State<S> {
         let _guard = self.lock_apply();
         let current_snapshot = self
             .log
-            .snapshot()?
+            .snapshot()
             .map_or_default(|current| current.last_included_index);
         let commit_index = self.log.commit_index();
         if snapshot.last_included_index < commit_index {
@@ -347,7 +348,7 @@ impl<S: StateOption> State<S> {
         let _guard = self.lock_apply();
         let current_snapshot = self
             .log
-            .snapshot()?
+            .snapshot()
             .map_or_default(|current| current.last_included_index);
         let applied = self.log.last_applied();
         if applied <= current_snapshot {
@@ -377,9 +378,9 @@ impl<S: StateOption> State<S> {
     pub(crate) fn serve_log_request(
         &self,
         request: &LogReplicationRequest,
-    ) -> Result<LogReplicationResponse, NodeStateError> {
+    ) -> LogReplicationResponse {
         let _guard = self.lock_apply();
-        let snapshot = self.log.snapshot()?;
+        let snapshot = self.log.snapshot();
         let snapshot_term = snapshot
             .as_ref()
             .map(|stored| stored.last_included_term)
@@ -400,29 +401,29 @@ impl<S: StateOption> State<S> {
                 || (prev_index == stored.last_included_index && prev_term != snapshot_term))
         {
             response.snapshot = Some(stored.clone());
-            return Ok(response);
+            return response;
         }
 
         if prev_index > leader_last_index {
             response.conflict_index = Some(leader_last_index);
             response.conflict_term = Some(leader_last_term);
-            return Ok(response);
+            return response;
         }
 
         let Some(local_term) = self.log.term_at(prev_index) else {
             response.conflict_index = Some(prev_index);
-            return Ok(response);
+            return response;
         };
         if local_term != prev_term {
             response.conflict_index = Some(prev_index);
             response.conflict_term = Some(local_term);
-            return Ok(response);
+            return response;
         }
 
-        let entries = self.log.entries_after(prev_index, request.chunk_size)?;
+        let entries = self.log.entries_after(prev_index, request.chunk_size);
         response.success = true;
         response.entries = entries;
-        Ok(response)
+        response
     }
 
     fn _process_vote(
@@ -479,7 +480,8 @@ impl<S: StateOption> State<S> {
                 ),
             )
         } else {
-            self.term.fetch_max(request.metadata.term.get(), Ordering::Relaxed);
+            self.term
+                .fetch_max(request.metadata.term.get(), Ordering::Relaxed);
             self.cluster_nodes.install_configuration(request).await
         };
         self._construct_msg(ack)
@@ -568,9 +570,13 @@ impl State<Follower> {
         proposed_term: Term,
     ) -> Result<(), NodeStateError> {
         let previous_term = Term::new(self.term.fetch_max(proposed_term.get(), Ordering::Relaxed));
-        if proposed_term > previous_term {
-            self.set_leader(sender);
+        if previous_term > proposed_term {
+            return Err(NodeStateError::HeartbeatTermTooLow {
+                local_term: previous_term,
+                request_term: proposed_term,
+            });
         }
+        self.set_leader(sender);
         Ok(())
     }
 
@@ -583,16 +589,14 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), NodeStateError> {
-        let Metadata { node_id: sender, term } = request.metadata;
-        self.apply_leader_message(sender, term)?;
+        let Metadata { node_id, term } = request.metadata;
+        self.apply_leader_message(node_id, term)?;
 
         let payload = request.payload;
         if self.log.last_index() == payload.last_index && self.log.last_term() == payload.last_term
         {
             let target = payload.commit_index.min(payload.last_index);
-            if target > self.log.commit_index() {
-                self.log.advance_commit(target)?;
-            }
+            self.log.advance_commit(target);
             self.apply_committed()?;
         }
         Ok(())
@@ -605,19 +609,17 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<ClusterMessage<AppendEntriesResponse>, NodeStateError> {
-        let Metadata { node_id: sender, term } = request.metadata;
-        self.apply_leader_message(sender, term)?;
+        let Metadata { node_id, term } = request.metadata;
+        self.apply_leader_message(node_id, term)?;
 
         let payload = request.payload;
         let outcome =
             self.log
-                .append_entries(payload.prev_index, payload.prev_term, payload.entries)?;
+                .append_entries(payload.prev_index, payload.prev_term, payload.entries);
         match outcome {
             AppendOutcome::Accepted { last_matched_index } => {
                 let target = payload.leader_commit.min(last_matched_index);
-                if target > self.log.commit_index() {
-                    self.log.advance_commit(target)?;
-                }
+                self.log.advance_commit(target);
                 self.apply_committed()?;
                 Ok(self._construct_msg(AppendEntriesResponse {
                     success: true,
@@ -664,12 +666,10 @@ impl State<Candidate> {
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
         let election_term = Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
-        let request = self._construct_msg(
-            VoteRequest {
-                last_index: self.log.last_index(),
-                last_term: self.log.last_term(),
-            },
-        );
+        let request = self._construct_msg(VoteRequest {
+            last_index: self.log.last_index(),
+            last_term: self.log.last_term(),
+        });
         let result = timeout(
             MAX_TIMEOUT,
             self.cluster_nodes.ask_for_vote(&self.term, request),
@@ -740,11 +740,16 @@ impl State<Leader> {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
             let index = self.log.append(elected_term, command)?;
-            let prev_index = index.checked_sub(1)
+            let prev_index = index
+                .checked_sub(1)
                 .ok_or(LogError::IndexOverflow { index })?;
-            let prev_term = self.log.term_at(prev_index)
+            let prev_term = self
+                .log
+                .term_at(prev_index)
                 .ok_or(NodeStateError::MissingLogEntry { index: prev_index })?;
-            let entry = self.log.entry(index)
+            let entry = self
+                .log
+                .entry(index)
                 .ok_or(NodeStateError::MissingLogEntry { index })?;
             let request = AppendEntriesRequest {
                 prev_index,
@@ -759,9 +764,7 @@ impl State<Leader> {
         {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
-            if index > self.log.commit_index() {
-                self.log.advance_commit(index)?;
-            }
+            self.log.advance_commit(index);
             self.apply_committed_locked()?;
         }
         Ok(())

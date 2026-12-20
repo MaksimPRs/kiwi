@@ -151,8 +151,8 @@ async fn a_candidate_with_no_entries_reports_its_snapshot_boundary() {
     for position in 1..=3 {
         log.append(term(2), set(position)).unwrap();
     }
-    log.advance_commit(index(3)).unwrap();
-    log.advance_applied(index(3)).unwrap();
+    log.advance_commit(index(3));
+    log.advance_applied(index(3));
     log.compact(LogSnapshot {
         last_included_index: index(3),
         last_included_term: term(2),
@@ -182,8 +182,8 @@ fn a_voter_with_a_compacted_log_compares_against_its_snapshot_boundary() {
     for position in 1..=3 {
         log.append(term(2), set(position)).unwrap();
     }
-    log.advance_commit(index(3)).unwrap();
-    log.advance_applied(index(3)).unwrap();
+    log.advance_commit(index(3));
+    log.advance_applied(index(3));
     log.compact(LogSnapshot {
         last_included_index: index(3),
         last_included_term: term(2),

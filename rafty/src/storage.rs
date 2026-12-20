@@ -71,7 +71,9 @@ impl InMemoryStorage {
 impl Storage for InMemoryStorage {
     fn apply(&self, command: &Command) -> Result<(), StorageError> {
         match command {
-            Command::Set(key, payload, _) => self.lock_values().insert(key.clone(), payload.clone()),
+            Command::Set(key, payload, _) => {
+                self.lock_values().insert(key.clone(), payload.clone())
+            }
             Command::Delete(key, _) => self.lock_values().remove(key),
             Command::Get(_) => Err(StorageError::UnsupportedCommand { command: "Get" })?,
             Command::Update(_, _) => Err(StorageError::UnsupportedCommand { command: "Update" })?,

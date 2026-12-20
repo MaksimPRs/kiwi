@@ -387,8 +387,8 @@ async fn a_conflicting_uncommitted_suffix_is_repaired_without_losing_committed_e
     let replacement = set("b", 2);
     log.append(Term::new(1), first.clone()).unwrap();
     log.append(Term::new(1), conflicting).unwrap();
-    log.advance_commit(LogIndex::new(1)).unwrap();
-    log.advance_applied(LogIndex::new(1)).unwrap();
+    log.advance_commit(LogIndex::new(1));
+    log.advance_applied(LogIndex::new(1));
     storage.apply(&first).unwrap();
 
     let scripted = ScriptedFollower::new("leader");
@@ -479,7 +479,7 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
         leader.supervisor.snapshot().unwrap(),
         Some(LogIndex::new(3))
     );
-    let stored = leader.log.snapshot().unwrap().expect("snapshot stored");
+    let stored = leader.log.snapshot().expect("snapshot stored");
     assert_eq!(stored.last_included_index, LogIndex::new(3));
     assert_eq!(leader.log.retained_len(), 0);
 
@@ -522,7 +522,6 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
     let installed = follower
         .log
         .snapshot()
-        .unwrap()
         .expect("follower installed the leader snapshot");
     assert_eq!(installed.last_included_index, LogIndex::new(3));
     assert_eq!(follower.log.last_index(), LogIndex::new(5));
@@ -565,7 +564,7 @@ async fn snapshot_job_compacts_once_the_threshold_is_reached() {
     leader.push(set("one", 1)).await.unwrap();
     leader.push(set("two", 2)).await.unwrap();
     leader.push(set("three", 3)).await.unwrap();
-    assert!(fixture.log.snapshot().unwrap().is_none());
+    assert!(fixture.log.snapshot().is_none());
 
     tokio::time::advance(Duration::from_millis(100)).await;
     settle().await;
@@ -573,7 +572,6 @@ async fn snapshot_job_compacts_once_the_threshold_is_reached() {
     let stored = fixture
         .log
         .snapshot()
-        .unwrap()
         .expect("threshold triggers a snapshot");
     assert_eq!(stored.last_included_index, LogIndex::new(3));
     assert_eq!(fixture.log.retained_len(), 0);
@@ -608,8 +606,8 @@ async fn snapshot_job_survives_role_transitions() {
 async fn a_failed_compaction_keeps_the_old_snapshot_and_log() {
     let log = Arc::new(FakeLog::default());
     log.append_entry(Term::new(1), set("alpha", 1));
-    log.advance_commit(LogIndex::new(1)).unwrap();
-    log.advance_applied(LogIndex::new(1)).unwrap();
+    log.advance_commit(LogIndex::new(1));
+    log.advance_applied(LogIndex::new(1));
     log.fail_compact();
     let storage = Arc::new(FakeStorage::default());
     let client = cluster_client("node1", &[]);
@@ -623,7 +621,7 @@ async fn a_failed_compaction_keeps_the_old_snapshot_and_log() {
     );
 
     assert!(supervisor.snapshot().is_err());
-    assert!(log.snapshot().unwrap().is_none());
+    assert!(log.snapshot().is_none());
     assert_eq!(log.retained_len(), 1);
     assert_eq!(log.last_index(), LogIndex::new(1));
 
@@ -1067,8 +1065,8 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
     let first = set("a", 1);
     log.append(Term::new(1), first.clone()).unwrap();
     log.append(Term::new(1), set("b", 2)).unwrap();
-    log.advance_commit(LogIndex::new(1)).unwrap();
-    log.advance_applied(LogIndex::new(1)).unwrap();
+    log.advance_commit(LogIndex::new(1));
+    log.advance_applied(LogIndex::new(1));
     storage.apply(&first).unwrap();
 
     let scripted = ScriptedFollower::new("leader");
@@ -1165,8 +1163,8 @@ async fn a_lagging_follower_truncates_an_uncommitted_suffix_when_the_leader_is_s
     log.append(Term::new(1), one.clone()).unwrap();
     log.append(Term::new(1), two.clone()).unwrap();
     log.append(Term::new(1), set("extra", 99)).unwrap();
-    log.advance_commit(LogIndex::new(1)).unwrap();
-    log.advance_applied(LogIndex::new(1)).unwrap();
+    log.advance_commit(LogIndex::new(1));
+    log.advance_applied(LogIndex::new(1));
     storage.apply(&one).unwrap();
 
     let client = supervisor_peer_client("node2", "node1", &leader.supervisor);
@@ -1226,8 +1224,8 @@ async fn a_catch_up_conflict_that_would_truncate_committed_entries_is_rejected(
     let storage = Arc::new(InMemoryStorage::default());
     log.append(Term::new(1), set("committed", 1)).unwrap();
     log.append(Term::new(1), set("committed-2", 2)).unwrap();
-    log.advance_commit(LogIndex::new(2)).unwrap();
-    log.advance_applied(LogIndex::new(2)).unwrap();
+    log.advance_commit(LogIndex::new(2));
+    log.advance_applied(LogIndex::new(2));
     storage.apply(&set("committed", 1)).unwrap();
     storage.apply(&set("committed-2", 2)).unwrap();
 
@@ -1365,14 +1363,14 @@ async fn snapshots_are_threshold_gated_and_can_be_forced_on_demand() {
         None,
         "three applied entries are below the configured threshold"
     );
-    assert_eq!(fixture.log.snapshot().unwrap(), None);
+    assert_eq!(fixture.log.snapshot(), None);
     assert_eq!(fixture.log.retained_len(), 3);
 
     assert_eq!(
         fixture.supervisor.snapshot().unwrap(),
         Some(LogIndex::new(3))
     );
-    let stored = fixture.log.snapshot().unwrap().expect("snapshot stored");
+    let stored = fixture.log.snapshot().expect("snapshot stored");
     assert_eq!(stored.last_included_index, LogIndex::new(3));
     assert_eq!(stored.last_included_term, Term::new(1));
     assert_eq!(fixture.log.retained_len(), 0);
@@ -1412,7 +1410,6 @@ async fn maybe_snapshot_takes_a_snapshot_at_the_threshold_boundary() {
         fixture
             .log
             .snapshot()
-            .unwrap()
             .expect("snapshot stored")
             .last_included_index,
         LogIndex::new(2)
@@ -1577,7 +1574,7 @@ async fn a_failed_snapshot_install_restores_the_previous_storage() {
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(log.snapshot().unwrap(), None);
+    assert_eq!(log.snapshot(), None);
     assert_eq!(log.last_index(), LogIndex::new(0));
     assert_eq!(log.commit_index(), LogIndex::new(0));
     assert_eq!(log.last_applied(), LogIndex::new(0));
@@ -1599,8 +1596,8 @@ async fn a_catch_up_refuses_a_stale_snapshot_without_touching_storage() {
     let two = set("two", 2);
     log.append(Term::new(1), one.clone()).unwrap();
     log.append(Term::new(1), two.clone()).unwrap();
-    log.advance_commit(LogIndex::new(2)).unwrap();
-    log.advance_applied(LogIndex::new(2)).unwrap();
+    log.advance_commit(LogIndex::new(2));
+    log.advance_applied(LogIndex::new(2));
     storage.apply(&one).unwrap();
     storage.apply(&two).unwrap();
 
@@ -1636,7 +1633,7 @@ async fn a_catch_up_refuses_a_stale_snapshot_without_touching_storage() {
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(fixture.log.snapshot().unwrap(), None);
+    assert_eq!(fixture.log.snapshot(), None);
     assert_eq!(fixture.log.last_index(), LogIndex::new(2));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(2));
     assert_eq!(fixture.log.last_applied(), LogIndex::new(2));
@@ -1777,7 +1774,7 @@ async fn a_leader_returns_its_snapshot_for_a_mismatched_snapshot_boundary() {
         fixture.supervisor.snapshot().unwrap(),
         Some(LogIndex::new(3))
     );
-    let stored = fixture.log.snapshot().unwrap().expect("snapshot stored");
+    let stored = fixture.log.snapshot().expect("snapshot stored");
 
     let response = fixture
         .supervisor

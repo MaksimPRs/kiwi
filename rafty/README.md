@@ -160,14 +160,16 @@ The log is a Raft log, not a timestamp-cursored command history:
 - Entries are contiguous. Without a snapshot they are `1..=last_index`; with a snapshot at `S` the
   retained entries are `S+1..=last_index`.
 - `CommandLog` owns the volatile consensus metadata: `commit_index`, `last_applied`, and the latest
-  `LogSnapshot`. `advance_commit` and `advance_applied` are monotonic and enforce their bounds.
-  `term_at` and `entry` are infallible reads returning `Option`: absence, a compacted index, or the
-  snapshot boundary is not an error. `entry` returns an owned `LogEntry`; the reference log cannot
-  lend an entry reference past its mutex guard.
-- `append_entries(prev_index, prev_term, entries)` verifies the prefix before touching the log. A
-  prefix rejection returns `AppendOutcome::Rejected { conflict_index, conflict_term }` without
-  mutation; a conflicting suffix is truncated only above `commit_index`. Truncating committed
-  entries is an error.
+  `LogSnapshot`. `advance_commit` and `advance_applied` are monotonic: an index below the current
+  cursor or above its ceiling (`last_index` or `commit_index`) is silently ignored. `term_at` and
+  `entry` are infallible reads returning `Option`: absence, a compacted index, or the snapshot
+  boundary is not an error. `entry` returns an owned `LogEntry`; the reference log cannot lend an
+  entry reference past its mutex guard. `snapshot` returns `Option<LogSnapshot>` directly, and
+  `entries_after` returns a `Vec<LogEntry>` whose empty case covers an unavailable start.
+- `append_entries(prev_index, prev_term, entries)` returns `AppendOutcome` directly. A prefix
+  mismatch, non-contiguous batch, index overflow, or conflict at or below `commit_index` returns
+  `AppendOutcome::Rejected { conflict_index, conflict_term }` without mutation. A conflicting
+  suffix above `commit_index` is truncated and accepted.
 - Applying is driven by the shared cursors: while `last_applied < commit_index`, the node reads
   entry `last_applied + 1`, calls `Storage::apply`, and advances the applied cursor. A failed apply
   stops at that entry without advancing, leaving it committed for a later retry.
@@ -502,9 +504,9 @@ error type defined beside the abstraction it fails in:
 | Typed node state operations | `rafty::node_state::NodeStateError` |
 | Supervisor operations | `rafty::supervisor::SupervisorError` |
 
-`LogError` has separate variants for unavailable indices, overflow, cursor ordering, snapshot
-boundaries, committed-entry truncation, and non-contiguous entries, while `LogError::new` wraps
-implementation-specific failures.
+`LogError` has separate variants for overflow, snapshot boundaries, committed-entry truncation,
+and missing entries, while `LogError::new` wraps implementation-specific failures. The log cursor
+advance and read operations do not return it.
 `StorageError` distinguishes unsupported commands and invalid snapshots, while `StorageError::new`
 wraps implementation-specific failures.
 
@@ -598,15 +600,15 @@ pub trait CommandLog: Debug + Send + Sync {
     fn last_term(&self) -> Term;
     fn term_at(&self, index: LogIndex) -> Option<Term>;
     fn entry(&self, index: LogIndex) -> Option<LogEntry>;
-    fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError>;
+    fn entries_after(&self, from: LogIndex, limit: usize) -> Vec<LogEntry>;
     fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>)
-        -> Result<AppendOutcome, LogError>;
+        -> AppendOutcome;
     fn truncate_after(&self, index: LogIndex) -> Result<(), LogError>;
     fn commit_index(&self) -> LogIndex;
-    fn advance_commit(&self, index: LogIndex) -> Result<(), LogError>;
+    fn advance_commit(&self, index: LogIndex);
     fn last_applied(&self) -> LogIndex;
-    fn advance_applied(&self, index: LogIndex) -> Result<(), LogError>;
-    fn snapshot(&self) -> Result<Option<LogSnapshot>, LogError>;
+    fn advance_applied(&self, index: LogIndex);
+    fn snapshot(&self) -> Option<LogSnapshot>;
     fn compact(&self, snapshot: LogSnapshot) -> Result<(), LogError>;
     fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), LogError>;
 }
@@ -620,8 +622,10 @@ pub trait Storage: Debug + Send + Sync {
 ```
 
 `CommandLog` is the replicated indexed log and owns the volatile commit/apply/snapshot metadata.
-`term_at` and `entry` are infallible `Option` reads; the returned entry is owned. `Storage` is the
-materialized key-value state that applying committed entries updates. The provided
+`term_at`, `entry`, and `snapshot` are infallible `Option` reads; the returned entry is owned.
+`entries_after`, `append_entries`, `advance_commit`, and `advance_applied` also return values
+directly instead of wrapping the valid negative cases in `Result`. `Storage` is the materialized
+key-value state that applying committed entries updates. The provided
 `InMemoryCommandLog` and `InMemoryStorage` are the reference implementations and work out of the
 box.
 

@@ -96,7 +96,7 @@ pub enum SupervisorError {
         local_term: Term,
     },
     #[error(
-        "leader confirmed entries that no longer match at [{conflict_index}] term [{conflict_term}]"
+        "leader confirmed entries that the local log rejected at [{conflict_index}] term [{conflict_term}]"
     )]
     UnexpectedAppendRejection {
         conflict_index: LogIndex,
@@ -471,15 +471,11 @@ impl NodeSupervisor {
         }
 
         match &*node {
-            Node::Leader(leader) => match leader.serve_log_request(&request.payload) {
-                Ok(response) => {
-                    ClusterMessage::new(leader.node_id().clone(), leader.term(), response)
-                }
-                Err(error) => {
-                    warn!("[log request] unable to serve request: {error}");
-                    self.log_failure_response(leader.node_id().clone(), leader.term())
-                }
-            },
+            Node::Leader(leader) => ClusterMessage::new(
+                leader.node_id().clone(),
+                leader.term(),
+                leader.serve_log_request(&request.payload),
+            ),
             _ => self.log_failure_response(local_id, local_term),
         }
     }
@@ -749,7 +745,7 @@ impl NodeSupervisor {
             if payload.success {
                 let outcome =
                     self.log
-                        .append_entries(prev_index, prev_term, payload.entries.clone())?;
+                        .append_entries(prev_index, prev_term, payload.entries.clone());
                 let last_matched = match outcome {
                     AppendOutcome::Accepted { last_matched_index } => last_matched_index,
                     AppendOutcome::Rejected {
@@ -763,9 +759,7 @@ impl NodeSupervisor {
                     }
                 };
                 let target = payload.leader_commit.min(last_matched);
-                if target > self.log.commit_index() {
-                    self.log.advance_commit(target)?;
-                }
+                self.log.advance_commit(target);
                 if payload.leader_last_index < self.log.last_index() {
                     self.log.truncate_after(payload.leader_last_index)?;
                 }
@@ -827,8 +821,6 @@ impl NodeSupervisor {
         let snapshot_index = self
             .log
             .snapshot()
-            .ok()
-            .flatten()
             .map_or_default(|snapshot| snapshot.last_included_index);
         (last_index, last_term, snapshot_index)
     }

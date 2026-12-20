@@ -248,7 +248,7 @@ pub mod log {
     pub struct AppendEntriesResponse {
         /// `true` when the prefix matched and the entries were stored.
         pub success: bool,
-        /// Hint for the caller when the prefix was rejected.
+        /// Hint for the caller when the append was rejected.
         pub conflict_index: Option<LogIndex>,
         /// Term at `conflict_index` on the responder, when known.
         pub conflict_term: Option<Term>,

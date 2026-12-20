@@ -101,7 +101,6 @@ pub fn node_term(node: &Node) -> Term {
 pub struct FakeLog {
     inner: InMemoryCommandLog,
     fail_append: AtomicBool,
-    fail_append_entries: AtomicBool,
     fail_compact: AtomicBool,
     fail_install_snapshot: AtomicBool,
 }
@@ -119,11 +118,6 @@ impl FakeLog {
 
     pub fn fail_append(&self) -> &Self {
         self.fail_append.store(true, Ordering::SeqCst);
-        self
-    }
-
-    pub fn fail_append_entries(&self) -> &Self {
-        self.fail_append_entries.store(true, Ordering::SeqCst);
         self
     }
 
@@ -166,7 +160,7 @@ impl CommandLog for FakeLog {
         self.inner.entry(index)
     }
 
-    fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError> {
+    fn entries_after(&self, from: LogIndex, limit: usize) -> Vec<LogEntry> {
         self.inner.entries_after(from, limit)
     }
 
@@ -175,10 +169,7 @@ impl CommandLog for FakeLog {
         prev_index: LogIndex,
         prev_term: Term,
         entries: Vec<LogEntry>,
-    ) -> Result<AppendOutcome, LogError> {
-        if self.fail_append_entries.load(Ordering::SeqCst) {
-            return Err(LogError::new("injected append_entries failure"));
-        }
+    ) -> AppendOutcome {
         self.inner.append_entries(prev_index, prev_term, entries)
     }
 
@@ -190,7 +181,7 @@ impl CommandLog for FakeLog {
         self.inner.commit_index()
     }
 
-    fn advance_commit(&self, index: LogIndex) -> Result<(), LogError> {
+    fn advance_commit(&self, index: LogIndex) {
         self.inner.advance_commit(index)
     }
 
@@ -198,11 +189,11 @@ impl CommandLog for FakeLog {
         self.inner.last_applied()
     }
 
-    fn advance_applied(&self, index: LogIndex) -> Result<(), LogError> {
+    fn advance_applied(&self, index: LogIndex) {
         self.inner.advance_applied(index)
     }
 
-    fn snapshot(&self) -> Result<Option<LogSnapshot>, LogError> {
+    fn snapshot(&self) -> Option<LogSnapshot> {
         self.inner.snapshot()
     }
 
