@@ -150,12 +150,20 @@ path re-loads the node, because the term may have advanced since validation.
 
 The log is a Raft log, not a timestamp-cursored command history:
 
-- `LogIndex` is 1-based (`0` means "no entry"); `Term` is the leader epoch. A `LogEntry` carries
-  `{ index, term, command }`. Command timestamps are application data only.
+- `LogIndex` and `Term` live in `rafty::transport::model` and are newtypes rather than `u64`
+  aliases. `LogIndex` wraps `Option<NonZeroU64>`; its default is the absence of an entry and real
+  positions are 1-based. `Term` is the leader epoch; its default is the initial term. Several
+  APIs take both types explicitly rather than accepting raw integers. Construction and extraction
+  use `new`/`as_u64` or `new`/`get`, without numeric `From` or `PartialEq` implementations; both
+  serialize as their numeric wire value. A `LogEntry` carries `{ index, term, command }`. Command
+  timestamps are application data only.
 - Entries are contiguous. Without a snapshot they are `1..=last_index`; with a snapshot at `S` the
   retained entries are `S+1..=last_index`.
 - `CommandLog` owns the volatile consensus metadata: `commit_index`, `last_applied`, and the latest
   `LogSnapshot`. `advance_commit` and `advance_applied` are monotonic and enforce their bounds.
+  `term_at` and `entry` are infallible reads returning `Option`: absence, a compacted index, or the
+  snapshot boundary is not an error. `entry` returns an owned `LogEntry`; the reference log cannot
+  lend an entry reference past its mutex guard.
 - `append_entries(prev_index, prev_term, entries)` verifies the prefix before touching the log. A
   prefix rejection returns `AppendOutcome::Rejected { conflict_index, conflict_term }` without
   mutation; a conflicting suffix is truncated only above `commit_index`. Truncating committed
@@ -164,8 +172,9 @@ The log is a Raft log, not a timestamp-cursored command history:
   entry `last_applied + 1`, calls `Storage::apply`, and advances the applied cursor. A failed apply
   stops at that entry without advancing, leaving it committed for a later retry.
 - A snapshot is `{ last_included_index, last_included_term, data }`. `Storage::snapshot` produces
-  the opaque bytes and `Storage::restore` replaces the state from them. `CommandLog::compact`
-  stores a snapshot taken at an applied index and discards entries at or below it.
+  the opaque bytes and `Storage::restore` replaces the state from them. The log keeps `data` in an
+  `Arc<[u8]>`, so cloning a snapshot or sending it does not copy the materialized state.
+  `CommandLog::compact` stores a snapshot taken at an applied index and discards entries at or below it.
   `install_snapshot` replaces the log with a leader's snapshot and sets `commit_index` and
   `last_applied` to its index.
 - Compaction is physical. `InMemoryCommandLog` drains the covered prefix out of its entry vector
@@ -460,8 +469,8 @@ and its term.
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
-| `transport::model` | `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, append-entries, log-replication, vote, and membership payloads. |
-| `log` | `Term`, `LogIndex`, `LogEntry`, `LogSnapshot`, `AppendOutcome`, the `CommandLog` trait, and the real `InMemoryCommandLog`. |
+| `transport::model` | `Term`, `LogIndex`, `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, append-entries, log-replication, vote, and membership payloads. |
+| `log` | `LogEntry`, `LogSnapshot`, `AppendOutcome`, the `CommandLog` trait, and the real `InMemoryCommandLog`. |
 | `storage` | The `Storage` trait and the real `InMemoryStorage` (applies commands, captures/restores snapshots). |
 
 Wire types:
@@ -493,8 +502,9 @@ error type defined beside the abstraction it fails in:
 | Typed node state operations | `rafty::node_state::NodeStateError` |
 | Supervisor operations | `rafty::supervisor::SupervisorError` |
 
-`LogError` distinguishes unavailable indices, committed-entry truncation, invalid metadata, and
-non-contiguous entries, while `LogError::new` wraps implementation-specific failures.
+`LogError` has separate variants for unavailable indices, overflow, cursor ordering, snapshot
+boundaries, committed-entry truncation, and non-contiguous entries, while `LogError::new` wraps
+implementation-specific failures.
 `StorageError` distinguishes unsupported commands and invalid snapshots, while `StorageError::new`
 wraps implementation-specific failures.
 
@@ -553,7 +563,7 @@ Current entry points:
 - `ClusterConfiguration::new` returns `Valid<ClusterConfiguration>`, and `ClusterMembership`
   constructors require it. Incoming snapshots are checked with
   `ValidateWith<ClusterConfiguration>` (cluster id, stale index, structural validity) before
-  installation.
+  installation. Configuration indices use `LogIndex`, and configuration-entry terms use `Term`.
 - `ConfigChange::validate_with(&current)` holds the membership transition rules;
   `ConfigChange::apply` consumes a `Valid<ClusterConfiguration>`, checks the change against
   it, applies the validated change, and revalidates the result before returning `Valid`.
@@ -577,17 +587,17 @@ injection) and small in-memory transport fakes;
 ### 1. Implement the log and storage ports
 
 ```rust
-use rafty::log::{AppendOutcome, LogEntry, LogIndex, LogSnapshot, Term};
+use rafty::log::{AppendOutcome, LogEntry, LogSnapshot};
 use rafty::storage::StorageError;
-use rafty::transport::model::Key;
+use rafty::transport::model::{Key, LogIndex, Term};
 use rafty::transport::model::command::{Command, Payload};
 
 pub trait CommandLog: Debug + Send + Sync {
     fn append(&self, term: Term, command: Command) -> Result<LogIndex, LogError>;
     fn last_index(&self) -> LogIndex;
     fn last_term(&self) -> Term;
-    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError>;
-    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError>;
+    fn term_at(&self, index: LogIndex) -> Option<Term>;
+    fn entry(&self, index: LogIndex) -> Option<LogEntry>;
     fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError>;
     fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>)
         -> Result<AppendOutcome, LogError>;
@@ -610,7 +620,8 @@ pub trait Storage: Debug + Send + Sync {
 ```
 
 `CommandLog` is the replicated indexed log and owns the volatile commit/apply/snapshot metadata.
-`Storage` is the materialized key-value state that applying committed entries updates. The provided
+`term_at` and `entry` are infallible `Option` reads; the returned entry is owned. `Storage` is the
+materialized key-value state that applying committed entries updates. The provided
 `InMemoryCommandLog` and `InMemoryStorage` are the reference implementations and work out of the
 box.
 
@@ -681,6 +692,9 @@ let supervisor = NodeSupervisor::new(
     log,
 );
 ```
+
+`NodeSupervisor::new` returns `Arc<NodeSupervisor>`: the supervisor keeps a `Weak` handle to itself so
+the jobs it owns can refer back without forming a reference cycle. The methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.

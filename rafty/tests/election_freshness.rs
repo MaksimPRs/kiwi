@@ -7,10 +7,9 @@ use rafty::log::{CommandLog, InMemoryCommandLog, LogSnapshot};
 use rafty::node_state::State;
 use rafty::node_state::states::Follower;
 use rafty::storage::InMemoryStorage;
-use rafty::transport::model::ClusterMessage;
-use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use std::sync::Arc;
 use support::*;
 
@@ -18,10 +17,18 @@ fn set(value: i64) -> Command {
     Command::Set(Key::new("k"), Payload::Integer(value), Utc::now())
 }
 
+fn index(value: u64) -> LogIndex {
+    LogIndex::new(value)
+}
+
+fn term(value: u64) -> Term {
+    Term::new(value)
+}
+
 fn voter(terms: &[u64]) -> State<Follower> {
     let log = Arc::new(InMemoryCommandLog::default());
-    for (position, &term) in terms.iter().enumerate() {
-        log.append(term, set(position as i64)).unwrap();
+    for (position, &term_value) in terms.iter().enumerate() {
+        log.append(term(term_value), set(position as i64)).unwrap();
     }
     follower_state(
         "node1",
@@ -42,10 +49,10 @@ fn vote(terms: &[u64], request_term: u64, last_index: u64, last_term: u64) -> bo
     voter(terms)
         .process_vote(ClusterMessage::new(
             node_id("candidate"),
-            request_term,
+            term(request_term),
             VoteRequest {
-                last_index,
-                last_term,
+                last_index: index(last_index),
+                last_term: term(last_term),
             },
         ))
         .unwrap()
@@ -74,10 +81,10 @@ fn vote_with_log(
     )
     .process_vote(ClusterMessage::new(
         node_id("candidate"),
-        request_term,
+        term(request_term),
         VoteRequest {
-            last_index,
-            last_term,
+            last_index: index(last_index),
+            last_term: term(last_term),
         },
     ))
     .unwrap()
@@ -121,8 +128,8 @@ fn an_up_to_date_candidate_is_granted_a_vote() {
 #[tokio::test]
 async fn a_candidate_builds_its_vote_request_from_the_log_entries() {
     let log = Arc::new(InMemoryCommandLog::default());
-    log.append(1, set(1)).unwrap();
-    log.append(3, set(2)).unwrap();
+    log.append(term(1), set(1)).unwrap();
+    log.append(term(3), set(2)).unwrap();
     let peer = Arc::new(Counters::default());
     let client = cluster_client(
         "node1",
@@ -134,22 +141,22 @@ async fn a_candidate_builds_its_vote_request_from_the_log_entries() {
 
     let requests = peer.vote_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].last_index, 2);
-    assert_eq!(requests[0].last_term, 3);
+    assert_eq!(requests[0].last_index, index(2));
+    assert_eq!(requests[0].last_term, term(3));
 }
 
 #[tokio::test]
 async fn a_candidate_with_no_entries_reports_its_snapshot_boundary() {
     let log = Arc::new(InMemoryCommandLog::default());
     for position in 1..=3 {
-        log.append(2, set(position)).unwrap();
+        log.append(term(2), set(position)).unwrap();
     }
-    log.advance_commit(3).unwrap();
-    log.advance_applied(3).unwrap();
+    log.advance_commit(index(3)).unwrap();
+    log.advance_applied(index(3)).unwrap();
     log.compact(LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![1, 2, 3],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![1, 2, 3].into(),
     })
     .unwrap();
     assert_eq!(log.retained_len(), 0);
@@ -165,22 +172,22 @@ async fn a_candidate_with_no_entries_reports_its_snapshot_boundary() {
 
     let requests = peer.vote_requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].last_index, 3);
-    assert_eq!(requests[0].last_term, 2);
+    assert_eq!(requests[0].last_index, index(3));
+    assert_eq!(requests[0].last_term, term(2));
 }
 
 #[test]
 fn a_voter_with_a_compacted_log_compares_against_its_snapshot_boundary() {
     let log = Arc::new(InMemoryCommandLog::default());
     for position in 1..=3 {
-        log.append(2, set(position)).unwrap();
+        log.append(term(2), set(position)).unwrap();
     }
-    log.advance_commit(3).unwrap();
-    log.advance_applied(3).unwrap();
+    log.advance_commit(index(3)).unwrap();
+    log.advance_applied(index(3)).unwrap();
     log.compact(LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![1, 2, 3],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![1, 2, 3].into(),
     })
     .unwrap();
     assert_eq!(

@@ -14,17 +14,13 @@ use rafty::cluster::{
     ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
 };
 use rafty::job::registry::JobRegistry;
-use rafty::log::{
-    AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogIndex, LogSnapshot, Term,
-};
+use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
 use rafty::node_state::{Node, NodeId, State, states::Follower, states::Leader};
 use rafty::remote_node::{
     CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode,
 };
 use rafty::storage::{InMemoryStorage, Storage, StorageError};
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
-use rafty::transport::model::ClusterMessage;
-use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
 use rafty::transport::model::log::{
@@ -34,6 +30,7 @@ use rafty::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
 use rafty::transport::model::vote::{VoteRequest, VoteResponse};
+use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use rafty::validation::Valid;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -161,11 +158,11 @@ impl CommandLog for FakeLog {
         self.inner.last_term()
     }
 
-    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError> {
+    fn term_at(&self, index: LogIndex) -> Option<Term> {
         self.inner.term_at(index)
     }
 
-    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError> {
+    fn entry(&self, index: LogIndex) -> Option<LogEntry> {
         self.inner.entry(index)
     }
 
@@ -266,7 +263,7 @@ impl Storage for FakeStorage {
         self.inner.get(key)
     }
 
-    fn snapshot(&self) -> Result<Vec<u8>, StorageError> {
+    fn snapshot(&self) -> Result<Arc<[u8]>, StorageError> {
         self.inner.snapshot()
     }
 
@@ -287,16 +284,16 @@ pub struct Counters {
     pub appends: AtomicUsize,
     pub configurations: AtomicUsize,
     pub joins: AtomicUsize,
-    terms: Mutex<Vec<u64>>,
+    terms: Mutex<Vec<Term>>,
     vote_requests: Mutex<Vec<VoteRequest>>,
 }
 
 impl Counters {
-    pub fn record_term(&self, term: u64) {
+    pub fn record_term(&self, term: Term) {
         self.terms.lock().unwrap().push(term);
     }
 
-    pub fn terms(&self) -> Vec<u64> {
+    pub fn terms(&self) -> Vec<Term> {
         self.terms.lock().unwrap().clone()
     }
 
@@ -411,7 +408,7 @@ fn empty_replication_response(prev_index: LogIndex, prev_term: Term) -> LogRepli
     LogReplicationResponse {
         success: true,
         entries: Vec::new(),
-        leader_commit: 0,
+        leader_commit: LogIndex::default(),
         conflict_index: None,
         conflict_term: None,
         leader_last_index: prev_index,
@@ -500,7 +497,7 @@ impl LeaderClient for Recorder {
         let payload = if self.behavior.accepts_configuration {
             ConfigurationAck::accepted(request.payload.configuration.index)
         } else {
-            ConfigurationAck::rejected(0, "rejected by test double")
+            ConfigurationAck::rejected(LogIndex::default(), "rejected by test double")
         };
         ClusterMessage::new(self.id.clone(), request.metadata.term, payload)
     }
@@ -590,13 +587,13 @@ pub fn harness(
     log: Arc<dyn CommandLog>,
 ) -> NodeHarness {
     let handle = Arc::new(ArcSwap::from_pointee(node));
-    let supervisor = Arc::new(NodeSupervisor::new(
+    let supervisor = NodeSupervisor::new(
         Arc::clone(&handle),
         Arc::clone(&jobs),
         config,
         cluster_nodes,
         log,
-    ));
+    );
     (supervisor, jobs, handle)
 }
 
@@ -830,11 +827,11 @@ impl FollowerClient for SupervisorPeer {
                 LogReplicationResponse {
                     success: false,
                     entries: Vec::new(),
-                    leader_commit: 0,
+                    leader_commit: LogIndex::default(),
                     conflict_index: None,
                     conflict_term: None,
-                    leader_last_index: 0,
-                    leader_last_term: 0,
+                    leader_last_index: LogIndex::default(),
+                    leader_last_term: Term::default(),
                     snapshot: None,
                 },
             ),
@@ -1014,7 +1011,7 @@ pub fn address(value: &str) -> NodeAddress {
 #[allow(clippy::type_complexity)]
 pub fn configuration(
     cluster: &str,
-    index: u64,
+    index: LogIndex,
     members: &[(&str, &str, fn(NodeId, NodeAddress) -> ClusterMember)],
 ) -> Valid<ClusterConfiguration> {
     ClusterConfiguration::new(

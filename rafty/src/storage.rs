@@ -5,7 +5,7 @@ use crate::transport::model::Key;
 use crate::transport::model::command::{Command, Payload};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// A failure reported by a [`Storage`] implementation.
@@ -39,7 +39,7 @@ pub trait Storage: Debug + Send + Sync {
     fn get(&self, key: Key) -> Result<Option<Payload>, StorageError>;
 
     /// Captures the whole materialized state as opaque bytes.
-    fn snapshot(&self) -> Result<Vec<u8>, StorageError>;
+    fn snapshot(&self) -> Result<Arc<[u8]>, StorageError>;
 
     /// Replaces the materialized state with `snapshot`.
     fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError>;
@@ -71,25 +71,21 @@ impl InMemoryStorage {
 impl Storage for InMemoryStorage {
     fn apply(&self, command: &Command) -> Result<(), StorageError> {
         match command {
-            Command::Set(key, payload, _) => {
-                self.lock_values().insert(key.clone(), payload.clone());
-                Ok(())
-            }
-            Command::Delete(key, _) => {
-                self.lock_values().remove(key);
-                Ok(())
-            }
-            Command::Get(_) => Err(StorageError::UnsupportedCommand { command: "Get" }),
-            Command::Update(_, _) => Err(StorageError::UnsupportedCommand { command: "Update" }),
-        }
+            Command::Set(key, payload, _) => self.lock_values().insert(key.clone(), payload.clone()),
+            Command::Delete(key, _) => self.lock_values().remove(key),
+            Command::Get(_) => Err(StorageError::UnsupportedCommand { command: "Get" })?,
+            Command::Update(_, _) => Err(StorageError::UnsupportedCommand { command: "Update" })?,
+        };
+        Ok(())
     }
 
     fn get(&self, key: Key) -> Result<Option<Payload>, StorageError> {
         Ok(self.lock_values().get(&key).cloned())
     }
 
-    fn snapshot(&self) -> Result<Vec<u8>, StorageError> {
+    fn snapshot(&self) -> Result<Arc<[u8]>, StorageError> {
         serde_json::to_vec(&*self.lock_values())
+            .map(Into::into)
             .map_err(|error| StorageError::new(format!("unable to encode snapshot: {error}")))
     }
 

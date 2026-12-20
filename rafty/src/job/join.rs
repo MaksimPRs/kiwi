@@ -7,8 +7,8 @@
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::node_state::NodeId;
 use crate::remote_node::ClusterClient;
-use crate::transport::model::ClusterMessage;
 use crate::transport::model::membership::{JoinRequest, JoinResponse};
+use crate::transport::model::{ClusterMessage, Term};
 use async_trait::async_trait;
 use log::{info, warn};
 use std::sync::Arc;
@@ -45,7 +45,11 @@ impl JoinJob {
 #[async_trait]
 impl Job for JoinJob {
     async fn execute(&self, context: &JobContext) -> Control {
-        let message = ClusterMessage::new(self.node_id.clone(), 0, Arc::clone(&self.request));
+        let message = ClusterMessage::new(
+            self.node_id.clone(),
+            Term::default(),
+            Arc::clone(&self.request),
+        );
         let mut queue = self.seeds.clone();
         let mut index = 0;
 

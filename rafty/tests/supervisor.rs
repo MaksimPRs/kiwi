@@ -9,11 +9,11 @@ use rafty::log::{CommandLog, LogEntry};
 use rafty::node_state::Node;
 use rafty::storage::Storage;
 use rafty::supervisor::{NodeConfig, SupervisorError};
-use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
 use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use rstest::rstest;
 use support::*;
 
@@ -52,11 +52,11 @@ fn heartbeat_at(
 ) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
-        term,
+        Term::new(term),
         HeartbeatRequest {
-            last_index,
-            last_term,
-            commit_index,
+            last_index: LogIndex::new(last_index),
+            last_term: Term::new(last_term),
+            commit_index: LogIndex::new(commit_index),
         },
     )
 }
@@ -109,10 +109,10 @@ fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
 fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
     ClusterMessage::new(
         node_id(from),
-        term,
+        Term::new(term),
         VoteRequest {
-            last_index: 0,
-            last_term: 0,
+            last_index: LogIndex::default(),
+            last_term: Term::default(),
         },
     )
 }
@@ -331,7 +331,7 @@ async fn in_flight_stale_heartbeat_does_not_overwrite_a_newer_term_leader() {
         let _ = inbound.await.unwrap();
 
         let follower = expect_follower(&handle.load());
-        assert_eq!(follower.term(), 2);
+        assert_eq!(follower.term().get(), 2);
         assert_eq!(follower.leader_id(), Some(&node_id("leader-b")));
 
         jobs.shutdown().await;
@@ -357,7 +357,7 @@ async fn heartbeat_steps_down_a_leader_with_a_newer_term() {
         Some(&node_id("new-leader")),
         "the leader must step down"
     );
-    assert_eq!(follower.term(), 5);
+    assert_eq!(follower.term().get(), 5);
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
     assert!(jobs.is_running(JobKey::ElectionCountdown));
 
@@ -426,14 +426,14 @@ async fn stale_heartbeat_does_not_change_the_role() {
     assert!(matches!(
         error,
         SupervisorError::StaleHeartbeat {
-            request_term: 1,
-            local_term: 5
-        }
+            request_term,
+            local_term,
+        } if request_term.get() == 1 && local_term.get() == 5
     ));
     let follower = expect_follower(&supervisor.load());
     assert_eq!(follower.leader_id(), Some(&node_id("leader-a")));
     assert_eq!(
-        follower.term(),
+        follower.term().get(),
         5,
         "the accepted heartbeat must advance the local term"
     );
@@ -465,7 +465,7 @@ async fn a_same_term_heartbeat_replaces_the_recorded_leader() {
         Some(&node_id("leader-b")),
         "a non-stale same-term heartbeat replaces the recorded leader"
     );
-    assert_eq!(expect_follower(&handle.load()).term(), 1);
+    assert_eq!(expect_follower(&handle.load()).term().get(), 1);
     assert!(jobs.is_running(JobKey::ElectionCountdown));
 
     jobs.shutdown().await;
@@ -486,7 +486,7 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
         Node::Candidate(state) => state.term(),
         Node::Leader(state) => state.term(),
     };
-    assert_eq!(term, 1);
+    assert_eq!(term.get(), 1);
 
     let error = supervisor
         .process_heartbeat(heartbeat("leader-a", 0))
@@ -496,9 +496,9 @@ async fn stale_heartbeat_does_not_step_a_leader_down() {
     assert!(matches!(
         error,
         SupervisorError::StaleHeartbeat {
-            request_term: 0,
-            local_term: 1
-        }
+            request_term,
+            local_term,
+        } if request_term.get() == 0 && local_term.get() == 1
     ));
     assert!(
         is_leader(&handle.load()),
@@ -580,7 +580,7 @@ async fn a_lagging_heartbeat_starts_catch_up_when_the_log_differs() {
 async fn a_matching_heartbeat_advances_commit_and_applies() {
     let log = FakeLog::empty();
     log.append_entry(
-        1,
+        Term::new(1),
         Command::Set(key("greeting"), Payload::String("hello".into()), Utc::now()),
     );
     let storage = Arc::new(FakeStorage::default());
@@ -600,16 +600,16 @@ async fn a_matching_heartbeat_advances_commit_and_applies() {
     supervisor.start().await.unwrap();
     settle().await;
 
-    assert_eq!(log.commit_index(), 0);
-    assert_eq!(log.last_applied(), 0);
+    assert_eq!(log.commit_index().as_u64(), 0);
+    assert_eq!(log.last_applied().as_u64(), 0);
 
     supervisor
         .process_heartbeat(heartbeat_at("leader", 1, 1, 1, 1))
         .await
         .unwrap();
 
-    assert_eq!(log.commit_index(), 1);
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.commit_index().as_u64(), 1);
+    assert_eq!(log.last_applied().as_u64(), 1);
     assert_eq!(storage.apply_count(), 1);
     assert_eq!(
         storage.get(key("greeting")).unwrap(),
@@ -624,7 +624,7 @@ async fn a_matching_heartbeat_advances_commit_and_applies() {
 #[tokio::test(start_paused = true)]
 async fn a_follower_heartbeat_re_registers_the_replication_round() {
     let log = FakeLog::empty();
-    log.append_entry(1, Command::Delete(key("k"), Utc::now()));
+    log.append_entry(Term::new(1), Command::Delete(key("k"), Utc::now()));
     let peer = Arc::new(Counters::default());
     let (supervisor, jobs, _handle) =
         follower_supervisor(log, &[("leader", Arc::clone(&peer), Behavior::hanging())]);
@@ -647,7 +647,7 @@ async fn a_follower_heartbeat_re_registers_the_replication_round() {
 
     assert_eq!(
         peer.terms(),
-        vec![1, 2],
+        vec![Term::new(1), Term::new(2)],
         "the replaced round must ask with the term it was registered in"
     );
     assert!(jobs.is_running(JobKey::LogReplication));
@@ -791,11 +791,11 @@ async fn vote_during_an_election_waits_and_steps_the_winner_down() {
         .expect("vote task panicked")
         .expect("the vote is granted once the winner steps down");
     assert!(response.payload.voted);
-    assert_eq!(response.metadata.term, 2);
+    assert_eq!(response.metadata.term.get(), 2);
 
     let node = handle.load();
     let follower = expect_follower(&node);
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term().get(), 2);
     assert_eq!(
         follower.leader_id(),
         None,
@@ -827,15 +827,15 @@ fn candidate_supervisor() -> NodeHarness {
     state
         .process_vote(ClusterMessage::new(
             node_id("node2"),
-            1,
+            Term::new(1),
             VoteRequest {
-                last_index: 0,
-                last_term: 0,
+                last_index: LogIndex::default(),
+                last_term: Term::default(),
             },
         ))
         .unwrap();
     let candidate = state.into_candidate();
-    assert_eq!(candidate.term(), 1);
+    assert_eq!(candidate.term().get(), 1);
     harness(
         Node::Candidate(candidate),
         jobs,
@@ -858,7 +858,7 @@ async fn a_heartbeat_steps_a_candidate_down(#[case] heartbeat_term: u64) {
         .unwrap();
 
     let follower = expect_follower(&handle.load());
-    assert_eq!(follower.term(), heartbeat_term);
+    assert_eq!(follower.term().get(), heartbeat_term);
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
     assert!(jobs.is_running(JobKey::ElectionCountdown));
@@ -876,28 +876,28 @@ async fn an_append_entries_push_steps_a_candidate_down(#[case] request_term: u64
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            request_term,
+            Term::new(request_term),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::default(),
+                prev_term: Term::default(),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: request_term,
+                    index: LogIndex::new(1),
+                    term: Term::new(request_term),
                     command: Command::Set(
                         key("greeting"),
                         Payload::String("hello".into()),
                         Utc::now(),
                     ),
                 }],
-                leader_commit: 1,
+                leader_commit: LogIndex::new(1),
             },
         ))
         .await;
 
     assert!(response.payload.success);
-    assert_eq!(response.metadata.term, request_term);
+    assert_eq!(response.metadata.term.get(), request_term);
     let follower = expect_follower(&handle.load());
-    assert_eq!(follower.term(), request_term);
+    assert_eq!(follower.term().get(), request_term);
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
     assert!(jobs.is_running(JobKey::ElectionCountdown));
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
@@ -918,26 +918,26 @@ async fn a_candidate_does_not_serve_log_requests_and_steps_down_on_a_higher_term
     let response = supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            request_term,
+            Term::new(request_term),
             LogReplicationRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::default(),
+                prev_term: Term::default(),
                 chunk_size: 10,
             },
         ))
         .await;
 
     assert!(!response.payload.success);
-    assert_eq!(response.metadata.term, request_term);
+    assert_eq!(response.metadata.term.get(), request_term);
     if steps_down {
         let follower = expect_follower(&handle.load());
-        assert_eq!(follower.term(), request_term);
+        assert_eq!(follower.term().get(), request_term);
         assert_eq!(follower.leader_id(), None);
         assert!(jobs.is_running(JobKey::ElectionCountdown));
     } else {
         let node = handle.load();
         assert!(matches!(node.as_ref(), Node::Candidate(_)));
-        assert_eq!(node_term(&node), 1);
+        assert_eq!(node_term(&node).get(), 1);
     }
 
     jobs.shutdown().await;
@@ -955,14 +955,14 @@ async fn a_higher_term_vote_steps_a_candidate_down() {
         .unwrap();
 
     assert!(response.payload.voted);
-    assert_eq!(response.metadata.term, 2);
+    assert_eq!(response.metadata.term.get(), 2);
     let node = handle.load();
     assert!(
         is_follower(&node),
         "a candidate that observes a higher term must step down"
     );
     let follower = expect_follower(&node);
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term().get(), 2);
     assert_eq!(follower.leader_id(), None);
     assert!(jobs.is_running(JobKey::ElectionCountdown));
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));

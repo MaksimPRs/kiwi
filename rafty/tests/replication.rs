@@ -10,14 +10,13 @@ use rafty::node_state::{Node, NodeStateError};
 use rafty::remote_node::ClusterClient;
 use rafty::storage::{InMemoryStorage, Storage};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, SupervisorError};
-use rafty::transport::model::ClusterMessage;
-use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{
     AppendEntriesRequest, LogReplicationRequest, LogReplicationResponse,
 };
 use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use rstest::rstest;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -38,23 +37,23 @@ fn set(key: &str, value: i64) -> Command {
     Command::Set(Key::new(key), Payload::Integer(value), Utc::now())
 }
 
-fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
+fn vote_request(from: &str, term: Term) -> ClusterMessage<VoteRequest> {
     ClusterMessage::new(
         node_id(from),
         term,
         VoteRequest {
-            last_index: 0,
-            last_term: 0,
+            last_index: LogIndex::new(0),
+            last_term: Term::new(0),
         },
     )
 }
 
 fn heartbeat(
     from: &str,
-    term: u64,
-    last_index: u64,
-    last_term: u64,
-    commit_index: u64,
+    term: Term,
+    last_index: LogIndex,
+    last_term: Term,
+    commit_index: LogIndex,
 ) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
@@ -159,10 +158,10 @@ async fn leader_appends_replicates_commits_and_applies_only_after_a_quorum() {
     leader.push(set("alpha", 1)).await.unwrap();
 
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.last_term(), 1);
-    assert_eq!(fixture.log.commit_index(), 1);
-    assert_eq!(fixture.log.last_applied(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.last_term(), Term::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(1));
     assert_eq!(
         fixture.storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))
@@ -170,15 +169,18 @@ async fn leader_appends_replicates_commits_and_applies_only_after_a_quorum() {
 
     // Reads are not logged; reserved updates are rejected.
     leader.push(Command::Get(key("alpha"))).await.unwrap();
-    assert_eq!(fixture.log.last_index(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 1);
 
-    let error = leader.push(Command::Update(Utc::now())).await.unwrap_err();
+    let error = leader
+        .push(Command::Update(key("alpha"), Utc::now()))
+        .await
+        .unwrap_err();
     assert!(matches!(
         error,
         NodeStateError::UnsupportedCommand { command: "Update" }
     ));
-    assert_eq!(fixture.log.last_index(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
 
     fixture.jobs.shutdown().await;
 }
@@ -195,9 +197,13 @@ async fn a_write_without_a_quorum_stays_uncommitted_and_unapplied(#[case] behavi
 
     assert!(result.is_err(), "a write without a quorum must fail");
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.log.last_index(), 1, "the entry stays in the log");
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(
+        fixture.log.last_index(),
+        LogIndex::new(1),
+        "the entry stays in the log"
+    );
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture.jobs.shutdown().await;
@@ -212,7 +218,7 @@ async fn a_term_change_during_replication_prevents_commit() {
     wait_until(|| fixture.peer.appends.load(Ordering::SeqCst) == 1).await;
     fixture
         .supervisor
-        .process_vote(vote_request("node2", 5))
+        .process_vote(vote_request("node2", Term::new(5)))
         .await
         .unwrap();
 
@@ -222,14 +228,12 @@ async fn a_term_change_during_replication_prevents_commit() {
         .expect_err("a term change must fail the write");
     assert!(matches!(
         error,
-        NodeStateError::TermChanged {
-            expected: 1,
-            current: 5
-        }
+        NodeStateError::TermChanged { expected, current }
+            if expected == Term::new(1) && current == Term::new(5)
     ));
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture.jobs.shutdown().await;
@@ -253,9 +257,9 @@ async fn a_same_term_step_down_during_replication_prevents_commit() {
         .expect("push task panicked")
         .expect_err("a leader replaced at the same term must not commit");
     assert!(matches!(error, NodeStateError::NotLeader { .. }));
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture.jobs.shutdown().await;
@@ -280,33 +284,39 @@ async fn follower_accepts_a_push_and_applies_once_the_commit_reaches_it() {
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            1,
+            Term::new(1),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: 1,
+                    index: LogIndex::new(1),
+                    term: Term::new(1),
                     command: set("alpha", 1),
                 }],
-                leader_commit: 0,
+                leader_commit: LogIndex::new(0),
             },
         ))
         .await;
     assert!(response.payload.success);
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 1, 1, 1, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(1),
+            Term::new(1),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
 
-    assert_eq!(fixture.log.commit_index(), 1);
-    assert_eq!(fixture.log.last_applied(), 1);
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(1));
     assert_eq!(
         fixture.storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))
@@ -322,7 +332,7 @@ async fn a_lagging_follower_catches_up_entries_by_index() {
     leader_state.push(set("one", 1)).await.unwrap();
     leader_state.push(set("two", 2)).await.unwrap();
     leader_state.push(set("three", 3)).await.unwrap();
-    assert_eq!(leader.log.last_index(), 3);
+    assert_eq!(leader.log.last_index(), LogIndex::new(3));
 
     let client = supervisor_peer_client("node2", "node1", &leader.supervisor);
     let follower = follower_fixture(
@@ -335,20 +345,26 @@ async fn a_lagging_follower_catches_up_entries_by_index() {
 
     follower
         .supervisor
-        .process_heartbeat(heartbeat("node1", 1, 3, 1, 3))
+        .process_heartbeat(heartbeat(
+            "node1",
+            Term::new(1),
+            LogIndex::new(3),
+            Term::new(1),
+            LogIndex::new(3),
+        ))
         .await
         .unwrap();
     wait_until(|| {
-        follower.log.last_index() == 3
+        follower.log.last_index() == LogIndex::new(3)
             && follower.storage.get(key("three")).ok().flatten().is_some()
     })
     .await;
     wait_until(|| !follower.jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(follower.log.last_index(), 3);
-    assert_eq!(follower.log.last_term(), 1);
-    assert_eq!(follower.log.commit_index(), 3);
-    assert_eq!(follower.log.last_applied(), 3);
+    assert_eq!(follower.log.last_index(), LogIndex::new(3));
+    assert_eq!(follower.log.last_term(), Term::new(1));
+    assert_eq!(follower.log.commit_index(), LogIndex::new(3));
+    assert_eq!(follower.log.last_applied(), LogIndex::new(3));
     assert_eq!(
         follower.storage.get(key("one")).unwrap(),
         Some(Payload::Integer(1))
@@ -369,32 +385,32 @@ async fn a_conflicting_uncommitted_suffix_is_repaired_without_losing_committed_e
     let first = set("a", 1);
     let conflicting = set("b", 999);
     let replacement = set("b", 2);
-    log.append(1, first.clone()).unwrap();
-    log.append(1, conflicting).unwrap();
-    log.advance_commit(1).unwrap();
-    log.advance_applied(1).unwrap();
+    log.append(Term::new(1), first.clone()).unwrap();
+    log.append(Term::new(1), conflicting).unwrap();
+    log.advance_commit(LogIndex::new(1)).unwrap();
+    log.advance_applied(LogIndex::new(1)).unwrap();
     storage.apply(&first).unwrap();
 
     let scripted = ScriptedFollower::new("leader");
     scripted.enqueue(LogReplicationResponse {
         success: false,
         entries: Vec::new(),
-        leader_commit: 1,
-        conflict_index: Some(2),
-        conflict_term: Some(2),
-        leader_last_index: 2,
-        leader_last_term: 2,
+        leader_commit: LogIndex::new(1),
+        conflict_index: Some(LogIndex::new(2)),
+        conflict_term: Some(Term::new(2)),
+        leader_last_index: LogIndex::new(2),
+        leader_last_term: Term::new(2),
         snapshot: None,
     });
     scripted.enqueue_entries(
         vec![LogEntry {
-            index: 2,
-            term: 2,
+            index: LogIndex::new(2),
+            term: Term::new(2),
             command: replacement.clone(),
         }],
-        2,
-        2,
-        2,
+        LogIndex::new(2),
+        LogIndex::new(2),
+        Term::new(2),
     );
     let client = scripted_client("leader", Arc::clone(&scripted));
     let fixture = follower_fixture(
@@ -407,32 +423,38 @@ async fn a_conflicting_uncommitted_suffix_is_repaired_without_losing_committed_e
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 2, 2, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(2),
+            Term::new(2),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
     wait_until(|| {
-        fixture.log.last_index() == 2
-            && fixture.log.last_term() == 2
-            && fixture.log.last_applied() == 2
+        fixture.log.last_index() == LogIndex::new(2)
+            && fixture.log.last_term() == Term::new(2)
+            && fixture.log.last_applied() == LogIndex::new(2)
     })
     .await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
     let requests = scripted.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].prev_index, 2);
-    assert_eq!(requests[0].prev_term, 1);
-    assert_eq!(requests[1].prev_index, 1);
-    assert_eq!(requests[1].prev_term, 1);
+    assert_eq!(requests[0].prev_index, LogIndex::new(2));
+    assert_eq!(requests[0].prev_term, Term::new(1));
+    assert_eq!(requests[1].prev_index, LogIndex::new(1));
+    assert_eq!(requests[1].prev_term, Term::new(1));
 
-    let committed = fixture.log.entry(1).unwrap().unwrap();
-    assert_eq!(committed.term, 1);
+    let committed = fixture.log.entry(LogIndex::new(1)).unwrap();
+    assert_eq!(committed.term, Term::new(1));
     assert_eq!(committed.command, first);
-    let repaired = fixture.log.entry(2).unwrap().unwrap();
-    assert_eq!(repaired.term, 2);
+    let repaired = fixture.log.entry(LogIndex::new(2)).unwrap();
+    assert_eq!(repaired.term, Term::new(2));
     assert_eq!(repaired.command, replacement);
-    assert_eq!(fixture.log.commit_index(), 2);
-    assert_eq!(fixture.log.last_applied(), 2);
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(2));
     assert_eq!(
         fixture.storage.get(key("a")).unwrap(),
         Some(Payload::Integer(1))
@@ -453,9 +475,12 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
     leader_state.push(set("two", 2)).await.unwrap();
     leader_state.push(set("three", 3)).await.unwrap();
 
-    assert_eq!(leader.supervisor.snapshot().unwrap(), Some(3));
+    assert_eq!(
+        leader.supervisor.snapshot().unwrap(),
+        Some(LogIndex::new(3))
+    );
     let stored = leader.log.snapshot().unwrap().expect("snapshot stored");
-    assert_eq!(stored.last_included_index, 3);
+    assert_eq!(stored.last_included_index, LogIndex::new(3));
     assert_eq!(leader.log.retained_len(), 0);
 
     leader_state.push(set("four", 4)).await.unwrap();
@@ -477,12 +502,18 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
 
     follower
         .supervisor
-        .process_heartbeat(heartbeat("node1", 1, 5, 1, 5))
+        .process_heartbeat(heartbeat(
+            "node1",
+            Term::new(1),
+            LogIndex::new(5),
+            Term::new(1),
+            LogIndex::new(5),
+        ))
         .await
         .unwrap();
     wait_until(|| {
-        follower.log.last_index() == 5
-            && follower.log.last_applied() == 5
+        follower.log.last_index() == LogIndex::new(5)
+            && follower.log.last_applied() == LogIndex::new(5)
             && follower.storage.get(key("five")).ok().flatten().is_some()
     })
     .await;
@@ -493,10 +524,10 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
         .snapshot()
         .unwrap()
         .expect("follower installed the leader snapshot");
-    assert_eq!(installed.last_included_index, 3);
-    assert_eq!(follower.log.last_index(), 5);
-    assert_eq!(follower.log.commit_index(), 5);
-    assert_eq!(follower.log.last_applied(), 5);
+    assert_eq!(installed.last_included_index, LogIndex::new(3));
+    assert_eq!(follower.log.last_index(), LogIndex::new(5));
+    assert_eq!(follower.log.commit_index(), LogIndex::new(5));
+    assert_eq!(follower.log.last_applied(), LogIndex::new(5));
     assert_eq!(follower.log.retained_len(), 2);
     for (name, value) in [
         ("one", 1),
@@ -544,7 +575,7 @@ async fn snapshot_job_compacts_once_the_threshold_is_reached() {
         .snapshot()
         .unwrap()
         .expect("threshold triggers a snapshot");
-    assert_eq!(stored.last_included_index, 3);
+    assert_eq!(stored.last_included_index, LogIndex::new(3));
     assert_eq!(fixture.log.retained_len(), 0);
 
     fixture.jobs.shutdown().await;
@@ -576,9 +607,9 @@ async fn snapshot_job_survives_role_transitions() {
 #[tokio::test]
 async fn a_failed_compaction_keeps_the_old_snapshot_and_log() {
     let log = Arc::new(FakeLog::default());
-    log.append_entry(1, set("alpha", 1));
-    log.advance_commit(1).unwrap();
-    log.advance_applied(1).unwrap();
+    log.append_entry(Term::new(1), set("alpha", 1));
+    log.advance_commit(LogIndex::new(1)).unwrap();
+    log.advance_applied(LogIndex::new(1)).unwrap();
     log.fail_compact();
     let storage = Arc::new(FakeStorage::default());
     let client = cluster_client("node1", &[]);
@@ -594,7 +625,7 @@ async fn a_failed_compaction_keeps_the_old_snapshot_and_log() {
     assert!(supervisor.snapshot().is_err());
     assert!(log.snapshot().unwrap().is_none());
     assert_eq!(log.retained_len(), 1);
-    assert_eq!(log.last_index(), 1);
+    assert_eq!(log.last_index(), LogIndex::new(1));
 
     jobs.shutdown().await;
 }
@@ -618,12 +649,12 @@ async fn a_stale_append_does_not_change_the_log_and_a_higher_term_advances_the_t
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            5,
+            Term::new(5),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: Vec::new(),
-                leader_commit: 0,
+                leader_commit: LogIndex::new(0),
             },
         ))
         .await;
@@ -633,60 +664,63 @@ async fn a_stale_append_does_not_change_the_log_and_a_higher_term_advances_the_t
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            4,
+            Term::new(4),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: 4,
+                    index: LogIndex::new(1),
+                    term: Term::new(4),
                     command: set("stale", 1),
                 }],
-                leader_commit: 1,
+                leader_commit: LogIndex::new(1),
             },
         ))
         .await;
     assert!(!stale.payload.success);
-    assert_eq!(stale.metadata.term, 5);
-    assert_eq!(fixture.log.last_index(), 0);
-    assert_eq!(fixture.log.commit_index(), 0);
+    assert_eq!(stale.metadata.term, Term::new(5));
+    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 5);
+    assert_eq!(follower.term(), Term::new(5));
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
 
     let higher = fixture
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("new-leader"),
-            6,
+            Term::new(6),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: 6,
+                    index: LogIndex::new(1),
+                    term: Term::new(6),
                     command: set("new", 1),
                 }],
-                leader_commit: 1,
+                leader_commit: LogIndex::new(1),
             },
         ))
         .await;
     assert!(higher.payload.success);
-    assert_eq!(higher.metadata.term, 6);
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.entry(1).unwrap().unwrap().term, 6);
+    assert_eq!(higher.metadata.term, Term::new(6));
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(
+        fixture.log.entry(LogIndex::new(1)).unwrap().term,
+        Term::new(6)
+    );
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 6);
+    assert_eq!(follower.term(), Term::new(6));
     assert_eq!(follower.leader_id(), Some(&node_id("new-leader")));
 
     fixture.jobs.shutdown().await;
 }
 
 #[rstest]
-#[case::same_term(1)]
-#[case::higher_term(5)]
+#[case::same_term(Term::new(1))]
+#[case::higher_term(Term::new(5))]
 #[tokio::test]
-async fn an_append_entries_push_steps_a_leader_down(#[case] request_term: u64) {
+async fn an_append_entries_push_steps_a_leader_down(#[case] request_term: Term) {
     let fixture = leader_fixture().await;
 
     let response = fixture
@@ -695,10 +729,10 @@ async fn an_append_entries_push_steps_a_leader_down(#[case] request_term: u64) {
             node_id("new-leader"),
             request_term,
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: Vec::new(),
-                leader_commit: 0,
+                leader_commit: LogIndex::new(0),
             },
         ))
         .await;
@@ -721,12 +755,18 @@ async fn a_same_term_heartbeat_steps_a_leader_down() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("node2", 1, 0, 0, 0))
+        .process_heartbeat(heartbeat(
+            "node2",
+            Term::new(1),
+            LogIndex::new(0),
+            Term::new(0),
+            LogIndex::new(0),
+        ))
         .await
         .unwrap();
 
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 1);
+    assert_eq!(follower.term(), Term::new(1));
     assert_eq!(follower.leader_id(), Some(&node_id("node2")));
 
     fixture.jobs.shutdown().await;
@@ -737,44 +777,44 @@ async fn a_stale_log_request_is_rejected_and_a_higher_term_steps_the_leader_down
     let fixture = leader_fixture().await;
     let leader = expect_leader(&fixture.handle.load());
     leader.push(set("alpha", 1)).await.unwrap();
-    assert_eq!(fixture.log.last_index(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
 
     let stale = fixture
         .supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            0,
+            Term::new(0),
             LogReplicationRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 chunk_size: 10,
             },
         ))
         .await;
     assert!(!stale.payload.success);
-    assert_eq!(stale.metadata.term, 1);
+    assert_eq!(stale.metadata.term, Term::new(1));
     assert!(is_leader(&fixture.handle.load()));
-    assert_eq!(fixture.log.last_index(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
 
     let higher = fixture
         .supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            5,
+            Term::new(5),
             LogReplicationRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 chunk_size: 10,
             },
         ))
         .await;
     assert!(!higher.payload.success);
-    assert_eq!(higher.metadata.term, 5);
+    assert_eq!(higher.metadata.term, Term::new(5));
     let node = fixture.handle.load();
     let follower = expect_follower(&node);
-    assert_eq!(follower.term(), 5);
+    assert_eq!(follower.term(), Term::new(5));
     assert_eq!(follower.leader_id(), None);
-    assert_eq!(fixture.log.last_index(), 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
 
     fixture.jobs.shutdown().await;
 }
@@ -789,11 +829,13 @@ async fn a_follower_does_not_accept_client_writes() {
         Err(NodeStateError::NotLeader { .. })
     ));
     assert!(matches!(
-        follower.push(Command::Update(Utc::now())).await,
+        follower
+            .push(Command::Update(key("alpha"), Utc::now()))
+            .await,
         Err(NodeStateError::UnsupportedCommand { command: "Update" })
     ));
     assert!(follower.push(Command::Get(key("alpha"))).await.is_ok());
-    assert_eq!(fixture.log.last_index(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
 
     fixture.jobs.shutdown().await;
 }
@@ -821,16 +863,16 @@ async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            1,
+            Term::new(1),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: 1,
+                    index: LogIndex::new(1),
+                    term: Term::new(1),
                     command: set("alpha", 1),
                 }],
-                leader_commit: 1,
+                leader_commit: LogIndex::new(1),
             },
         ))
         .await;
@@ -838,26 +880,32 @@ async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
         !response.payload.success,
         "the apply failure must fail the request"
     );
-    assert_eq!(log.last_index(), 1);
+    assert_eq!(log.last_index(), LogIndex::new(1));
     assert_eq!(
         log.commit_index(),
-        1,
+        LogIndex::new(1),
         "the entry stays committed so a later attempt can retry"
     );
     assert_eq!(
         log.last_applied(),
-        0,
+        LogIndex::new(0),
         "the applied cursor must not pass the failing entry"
     );
     assert_eq!(storage.get(key("alpha")).unwrap(), None);
 
     storage.allow_apply();
     supervisor
-        .process_heartbeat(heartbeat("leader", 1, 1, 1, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(1),
+            Term::new(1),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
 
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.last_applied(), LogIndex::new(1));
     assert_eq!(
         storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))
@@ -892,17 +940,25 @@ async fn a_leader_does_not_commit_before_the_quorum_reply() {
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
 
     wait_until(|| peer.appends.load(Ordering::SeqCst) == 1).await;
-    assert_eq!(log.last_index(), 1, "the leader appended its entry");
-    assert_eq!(log.commit_index(), 0, "the quorum reply is still in flight");
-    assert_eq!(log.last_applied(), 0);
+    assert_eq!(
+        log.last_index(),
+        LogIndex::new(1),
+        "the leader appended its entry"
+    );
+    assert_eq!(
+        log.commit_index(),
+        LogIndex::new(0),
+        "the quorum reply is still in flight"
+    );
+    assert_eq!(log.last_applied(), LogIndex::new(0));
     assert_eq!(storage.get(key("alpha")).unwrap(), None);
 
     tokio::time::advance(Duration::from_millis(20)).await;
     settle().await;
     push.await.expect("push task panicked").unwrap();
 
-    assert_eq!(log.commit_index(), 1);
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.commit_index(), LogIndex::new(1));
+    assert_eq!(log.last_applied(), LogIndex::new(1));
     assert_eq!(
         storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))
@@ -920,11 +976,13 @@ async fn a_current_term_write_commits_earlier_uncommitted_entries() {
     );
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
-    log.append(1, set("old", 1)).unwrap();
+    log.append(Term::new(1), set("old", 1)).unwrap();
 
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
     // Learn term 1 without committing the entry that belongs to it.
-    state.process_vote(vote_request("node2", 1)).unwrap();
+    state
+        .process_vote(vote_request("node2", Term::new(1)))
+        .unwrap();
     let leader = state.into_candidate().start_election().await.unwrap();
     let (_supervisor, jobs, handle) = harness(
         Node::Leader(leader),
@@ -934,16 +992,16 @@ async fn a_current_term_write_commits_earlier_uncommitted_entries() {
         log.clone(),
     );
     let leader = expect_leader(&handle.load());
-    assert_eq!(leader.term(), 2);
-    assert_eq!(log.commit_index(), 0);
-    assert_eq!(log.last_applied(), 0);
+    assert_eq!(leader.term(), Term::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(0));
+    assert_eq!(log.last_applied(), LogIndex::new(0));
     assert_eq!(storage.get(key("old")).unwrap(), None);
 
     leader.push(set("new", 2)).await.unwrap();
 
-    assert_eq!(log.last_index(), 2);
-    assert_eq!(log.commit_index(), 2);
-    assert_eq!(log.last_applied(), 2);
+    assert_eq!(log.last_index(), LogIndex::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(2));
+    assert_eq!(log.last_applied(), LogIndex::new(2));
     assert_eq!(storage.get(key("old")).unwrap(), Some(Payload::Integer(1)));
     assert_eq!(storage.get(key("new")).unwrap(), Some(Payload::Integer(2)));
 
@@ -965,31 +1023,31 @@ async fn a_follower_applies_an_append_entries_push_once_the_leader_commit_covers
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            1,
+            Term::new(1),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![
                     LogEntry {
-                        index: 1,
-                        term: 1,
+                        index: LogIndex::new(1),
+                        term: Term::new(1),
                         command: set("alpha", 1),
                     },
                     LogEntry {
-                        index: 2,
-                        term: 1,
+                        index: LogIndex::new(2),
+                        term: Term::new(1),
                         command: set("beta", 2),
                     },
                 ],
-                leader_commit: 2,
+                leader_commit: LogIndex::new(2),
             },
         ))
         .await;
 
     assert!(response.payload.success);
-    assert_eq!(fixture.log.last_index(), 2);
-    assert_eq!(fixture.log.commit_index(), 2);
-    assert_eq!(fixture.log.last_applied(), 2);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(2));
     assert_eq!(
         fixture.storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))
@@ -1007,10 +1065,10 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let first = set("a", 1);
-    log.append(1, first.clone()).unwrap();
-    log.append(1, set("b", 2)).unwrap();
-    log.advance_commit(1).unwrap();
-    log.advance_applied(1).unwrap();
+    log.append(Term::new(1), first.clone()).unwrap();
+    log.append(Term::new(1), set("b", 2)).unwrap();
+    log.advance_commit(LogIndex::new(1)).unwrap();
+    log.advance_applied(LogIndex::new(1)).unwrap();
     storage.apply(&first).unwrap();
 
     let scripted = ScriptedFollower::new("leader");
@@ -1022,7 +1080,13 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
         Arc::clone(&client),
     );
     state
-        .process_heartbeat(heartbeat("leader", 1, 2, 1, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(2),
+            Term::new(1),
+            LogIndex::new(1),
+        ))
         .unwrap();
     assert_eq!(state.leader_id(), Some(&node_id("leader")));
 
@@ -1037,28 +1101,36 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            1,
+            Term::new(1),
             AppendEntriesRequest {
-                prev_index: 1,
-                prev_term: 9,
+                prev_index: LogIndex::new(1),
+                prev_term: Term::new(9),
                 entries: vec![LogEntry {
-                    index: 2,
-                    term: 2,
+                    index: LogIndex::new(2),
+                    term: Term::new(2),
                     command: set("replacement", 9),
                 }],
-                leader_commit: 2,
+                leader_commit: LogIndex::new(2),
             },
         ))
         .await;
 
     assert!(!response.payload.success);
-    assert_eq!(response.payload.conflict_index, Some(1));
-    assert_eq!(response.payload.conflict_term, Some(1));
-    assert_eq!(response.metadata.term, 1);
-    assert_eq!(log.last_index(), 2, "the rejected entry is not appended");
-    assert_eq!(log.last_term(), 1);
-    assert_eq!(log.commit_index(), 1, "a rejection does not advance commit");
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(response.payload.conflict_index, Some(LogIndex::new(1)));
+    assert_eq!(response.payload.conflict_term, Some(Term::new(1)));
+    assert_eq!(response.metadata.term, Term::new(1));
+    assert_eq!(
+        log.last_index(),
+        LogIndex::new(2),
+        "the rejected entry is not appended"
+    );
+    assert_eq!(log.last_term(), Term::new(1));
+    assert_eq!(
+        log.commit_index(),
+        LogIndex::new(1),
+        "a rejection does not advance commit"
+    );
+    assert_eq!(log.last_applied(), LogIndex::new(1));
     assert_eq!(storage.get(key("a")).unwrap(), Some(Payload::Integer(1)));
     assert!(
         jobs.is_running(JobKey::ElectionCountdown),
@@ -1068,10 +1140,11 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
     wait_until(|| scripted.requests().len() == 1).await;
     let requests = scripted.requests();
     assert_eq!(
-        requests[0].prev_index, 2,
+        requests[0].prev_index,
+        LogIndex::new(2),
         "the rejected append starts the catch-up round"
     );
-    assert_eq!(requests[0].prev_term, 1);
+    assert_eq!(requests[0].prev_term, Term::new(1));
     wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
 
     jobs.shutdown().await;
@@ -1085,15 +1158,15 @@ async fn a_lagging_follower_truncates_an_uncommitted_suffix_when_the_leader_is_s
     let two = set("two", 2);
     leader_state.push(one.clone()).await.unwrap();
     leader_state.push(two.clone()).await.unwrap();
-    assert_eq!(leader.log.last_index(), 2);
+    assert_eq!(leader.log.last_index(), LogIndex::new(2));
 
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
-    log.append(1, one.clone()).unwrap();
-    log.append(1, two.clone()).unwrap();
-    log.append(1, set("extra", 99)).unwrap();
-    log.advance_commit(1).unwrap();
-    log.advance_applied(1).unwrap();
+    log.append(Term::new(1), one.clone()).unwrap();
+    log.append(Term::new(1), two.clone()).unwrap();
+    log.append(Term::new(1), set("extra", 99)).unwrap();
+    log.advance_commit(LogIndex::new(1)).unwrap();
+    log.advance_applied(LogIndex::new(1)).unwrap();
     storage.apply(&one).unwrap();
 
     let client = supervisor_peer_client("node2", "node1", &leader.supervisor);
@@ -1107,27 +1180,33 @@ async fn a_lagging_follower_truncates_an_uncommitted_suffix_when_the_leader_is_s
 
     follower
         .supervisor
-        .process_heartbeat(heartbeat("node1", 1, 2, 1, 2))
+        .process_heartbeat(heartbeat(
+            "node1",
+            Term::new(1),
+            LogIndex::new(2),
+            Term::new(1),
+            LogIndex::new(2),
+        ))
         .await
         .unwrap();
     wait_until(|| {
-        follower.log.last_index() == 2
-            && log.entry(3).unwrap().is_none()
+        follower.log.last_index() == LogIndex::new(2)
+            && log.entry(LogIndex::new(3)).is_none()
             && !follower.jobs.is_running(JobKey::LogReplication)
     })
     .await;
 
-    assert_eq!(log.last_index(), 2);
-    assert_eq!(log.entry(3).unwrap(), None);
+    assert_eq!(log.last_index(), LogIndex::new(2));
+    assert!(log.entry(LogIndex::new(3)).is_none());
     assert_eq!(
-        log.entry(1).unwrap().unwrap().command,
+        log.entry(LogIndex::new(1)).unwrap().command,
         one,
         "the committed entry is preserved"
     );
-    assert_eq!(log.commit_index(), 2);
-    assert_eq!(log.last_applied(), 2);
-    let second = log.entry(2).unwrap().unwrap();
-    assert_eq!(second.term, 1);
+    assert_eq!(log.commit_index(), LogIndex::new(2));
+    assert_eq!(log.last_applied(), LogIndex::new(2));
+    let second = log.entry(LogIndex::new(2)).unwrap();
+    assert_eq!(second.term, Term::new(1));
     assert_eq!(second.command, two);
     assert_eq!(storage.get(key("extra")).unwrap(), None);
     assert_eq!(storage.get(key("two")).unwrap(), Some(Payload::Integer(2)));
@@ -1137,18 +1216,18 @@ async fn a_lagging_follower_truncates_an_uncommitted_suffix_when_the_leader_is_s
 }
 
 #[rstest]
-#[case::conflict_below_commit(2)]
-#[case::leader_shorter_than_commit(1)]
+#[case::conflict_below_commit(LogIndex::new(2))]
+#[case::leader_shorter_than_commit(LogIndex::new(1))]
 #[tokio::test]
 async fn a_catch_up_conflict_that_would_truncate_committed_entries_is_rejected(
-    #[case] leader_last_index: u64,
+    #[case] leader_last_index: LogIndex,
 ) {
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
-    log.append(1, set("committed", 1)).unwrap();
-    log.append(1, set("committed-2", 2)).unwrap();
-    log.advance_commit(2).unwrap();
-    log.advance_applied(2).unwrap();
+    log.append(Term::new(1), set("committed", 1)).unwrap();
+    log.append(Term::new(1), set("committed-2", 2)).unwrap();
+    log.advance_commit(LogIndex::new(2)).unwrap();
+    log.advance_applied(LogIndex::new(2)).unwrap();
     storage.apply(&set("committed", 1)).unwrap();
     storage.apply(&set("committed-2", 2)).unwrap();
 
@@ -1156,11 +1235,11 @@ async fn a_catch_up_conflict_that_would_truncate_committed_entries_is_rejected(
     scripted.enqueue(LogReplicationResponse {
         success: false,
         entries: Vec::new(),
-        leader_commit: 2,
-        conflict_index: Some(1),
-        conflict_term: Some(1),
+        leader_commit: LogIndex::new(2),
+        conflict_index: Some(LogIndex::new(1)),
+        conflict_term: Some(Term::new(1)),
         leader_last_index,
-        leader_last_term: 2,
+        leader_last_term: Term::new(2),
         snapshot: None,
     });
     let client = scripted_client("leader", Arc::clone(&scripted));
@@ -1174,17 +1253,23 @@ async fn a_catch_up_conflict_that_would_truncate_committed_entries_is_rejected(
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 2, 2, 2))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(2),
+            Term::new(2),
+            LogIndex::new(2),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(fixture.log.last_index(), 2);
-    assert_eq!(fixture.log.commit_index(), 2);
-    assert_eq!(fixture.log.last_applied(), 2);
-    assert_eq!(log.entry(1).unwrap().unwrap().term, 1);
-    assert_eq!(log.entry(2).unwrap().unwrap().term, 1);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(2));
+    assert_eq!(log.entry(LogIndex::new(1)).unwrap().term, Term::new(1));
+    assert_eq!(log.entry(LogIndex::new(2)).unwrap().term, Term::new(1));
     assert_eq!(
         fixture.storage.get(key("committed")).unwrap(),
         Some(Payload::Integer(1))
@@ -1201,8 +1286,8 @@ async fn a_catch_up_conflict_that_would_truncate_committed_entries_is_rejected(
 async fn a_stale_heartbeat_does_not_advance_commit_or_change_the_log() {
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
-    log.append(1, set("one", 1)).unwrap();
-    log.append(1, set("two", 2)).unwrap();
+    log.append(Term::new(1), set("one", 1)).unwrap();
+    log.append(Term::new(1), set("two", 2)).unwrap();
 
     let scripted = ScriptedFollower::new("leader");
     let client = scripted_client("leader", Arc::clone(&scripted));
@@ -1216,34 +1301,46 @@ async fn a_stale_heartbeat_does_not_advance_commit_or_change_the_log() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 2, 1, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(2),
+            Term::new(1),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
-    assert_eq!(log.commit_index(), 1);
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.commit_index(), LogIndex::new(1));
+    assert_eq!(log.last_applied(), LogIndex::new(1));
 
     let error = fixture
         .supervisor
-        .process_heartbeat(heartbeat("stale-leader", 1, 2, 1, 2))
+        .process_heartbeat(heartbeat(
+            "stale-leader",
+            Term::new(1),
+            LogIndex::new(2),
+            Term::new(1),
+            LogIndex::new(2),
+        ))
         .await
         .unwrap_err();
     assert!(matches!(
         error,
         SupervisorError::StaleHeartbeat {
-            request_term: 1,
-            local_term: 2
-        }
+            request_term,
+            local_term
+        } if request_term == Term::new(1) && local_term == Term::new(2)
     ));
-    assert_eq!(log.last_index(), 2);
+    assert_eq!(log.last_index(), LogIndex::new(2));
     assert_eq!(
         log.commit_index(),
-        1,
+        LogIndex::new(1),
         "a stale heartbeat must not advance commit"
     );
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.last_applied(), LogIndex::new(1));
     assert_eq!(fixture.storage.get(key("two")).unwrap(), None);
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
 
     fixture.jobs.shutdown().await;
@@ -1271,10 +1368,13 @@ async fn snapshots_are_threshold_gated_and_can_be_forced_on_demand() {
     assert_eq!(fixture.log.snapshot().unwrap(), None);
     assert_eq!(fixture.log.retained_len(), 3);
 
-    assert_eq!(fixture.supervisor.snapshot().unwrap(), Some(3));
+    assert_eq!(
+        fixture.supervisor.snapshot().unwrap(),
+        Some(LogIndex::new(3))
+    );
     let stored = fixture.log.snapshot().unwrap().expect("snapshot stored");
-    assert_eq!(stored.last_included_index, 3);
-    assert_eq!(stored.last_included_term, 1);
+    assert_eq!(stored.last_included_index, LogIndex::new(3));
+    assert_eq!(stored.last_included_term, Term::new(1));
     assert_eq!(fixture.log.retained_len(), 0);
 
     assert_eq!(fixture.supervisor.maybe_snapshot().unwrap(), None);
@@ -1305,7 +1405,7 @@ async fn maybe_snapshot_takes_a_snapshot_at_the_threshold_boundary() {
 
     assert_eq!(
         fixture.supervisor.maybe_snapshot().unwrap(),
-        Some(2),
+        Some(LogIndex::new(2)),
         "applied - snapshot == threshold triggers a snapshot"
     );
     assert_eq!(
@@ -1315,7 +1415,7 @@ async fn maybe_snapshot_takes_a_snapshot_at_the_threshold_boundary() {
             .unwrap()
             .expect("snapshot stored")
             .last_included_index,
-        2
+        LogIndex::new(2)
     );
     assert_eq!(fixture.log.retained_len(), 0);
 
@@ -1326,19 +1426,19 @@ async fn maybe_snapshot_takes_a_snapshot_at_the_threshold_boundary() {
 async fn a_stale_catch_up_response_is_not_applied() {
     let scripted = ScriptedFollower::new("leader");
     scripted.enqueue_with_term(
-        1,
+        Term::new(1),
         LogReplicationResponse {
             success: true,
             entries: vec![LogEntry {
-                index: 1,
-                term: 1,
+                index: LogIndex::new(1),
+                term: Term::new(1),
                 command: set("stale", 1),
             }],
-            leader_commit: 1,
+            leader_commit: LogIndex::new(1),
             conflict_index: None,
             conflict_term: None,
-            leader_last_index: 1,
-            leader_last_term: 1,
+            leader_last_index: LogIndex::new(1),
+            leader_last_term: Term::new(1),
             snapshot: None,
         },
     );
@@ -1353,7 +1453,13 @@ async fn a_stale_catch_up_response_is_not_applied() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 1, 1, 1))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(1),
+            Term::new(1),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
@@ -1361,14 +1467,14 @@ async fn a_stale_catch_up_response_is_not_applied() {
 
     assert_eq!(
         fixture.log.last_index(),
-        0,
+        LogIndex::new(0),
         "a stale response must not append entries"
     );
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("stale")).unwrap(), None);
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
 
     fixture.jobs.shutdown().await;
@@ -1378,15 +1484,15 @@ async fn a_stale_catch_up_response_is_not_applied() {
 async fn a_higher_term_catch_up_response_raises_the_local_term() {
     let scripted = ScriptedFollower::new("leader");
     scripted.enqueue_with_term(
-        2,
+        Term::new(2),
         LogReplicationResponse {
             success: false,
             entries: Vec::new(),
-            leader_commit: 0,
+            leader_commit: LogIndex::new(0),
             conflict_index: None,
             conflict_term: None,
-            leader_last_index: 1,
-            leader_last_term: 1,
+            leader_last_index: LogIndex::new(1),
+            leader_last_term: Term::new(1),
             snapshot: None,
         },
     );
@@ -1401,18 +1507,24 @@ async fn a_higher_term_catch_up_response_raises_the_local_term() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 1, 1, 1, 0))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(1),
+            Term::new(1),
+            LogIndex::new(0),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(fixture.log.last_index(), 0);
-    assert_eq!(fixture.log.commit_index(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
     let follower = expect_follower(&fixture.handle.load());
     assert_eq!(
         follower.term(),
-        2,
+        Term::new(2),
         "a catch-up response's higher term is merged"
     );
     assert_eq!(follower.leader_id(), Some(&node_id("leader")));
@@ -1429,14 +1541,14 @@ async fn a_failed_snapshot_install_restores_the_previous_storage() {
     let source = InMemoryStorage::default();
     source.apply(&set("from-snapshot", 2)).unwrap();
     let snapshot = LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 1,
+        last_included_index: LogIndex::new(3),
+        last_included_term: Term::new(1),
         data: source.snapshot().unwrap(),
     };
     log.fail_install_snapshot();
 
     let scripted = ScriptedFollower::new("leader");
-    scripted.enqueue_snapshot(snapshot, 3, 3, 1);
+    scripted.enqueue_snapshot(snapshot, LogIndex::new(3), LogIndex::new(3), Term::new(1));
     let client = scripted_client("leader", Arc::clone(&scripted));
     let state = follower_state(
         "follower",
@@ -1453,16 +1565,22 @@ async fn a_failed_snapshot_install_restores_the_previous_storage() {
     );
 
     supervisor
-        .process_heartbeat(heartbeat("leader", 1, 3, 1, 3))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(3),
+            Term::new(1),
+            LogIndex::new(3),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !jobs.is_running(JobKey::LogReplication)).await;
 
     assert_eq!(log.snapshot().unwrap(), None);
-    assert_eq!(log.last_index(), 0);
-    assert_eq!(log.commit_index(), 0);
-    assert_eq!(log.last_applied(), 0);
+    assert_eq!(log.last_index(), LogIndex::new(0));
+    assert_eq!(log.commit_index(), LogIndex::new(0));
+    assert_eq!(log.last_applied(), LogIndex::new(0));
     assert_eq!(
         storage.get(key("kept")).unwrap(),
         Some(Payload::Integer(1)),
@@ -1479,22 +1597,22 @@ async fn a_catch_up_refuses_a_stale_snapshot_without_touching_storage() {
     let storage = Arc::new(InMemoryStorage::default());
     let one = set("one", 1);
     let two = set("two", 2);
-    log.append(1, one.clone()).unwrap();
-    log.append(1, two.clone()).unwrap();
-    log.advance_commit(2).unwrap();
-    log.advance_applied(2).unwrap();
+    log.append(Term::new(1), one.clone()).unwrap();
+    log.append(Term::new(1), two.clone()).unwrap();
+    log.advance_commit(LogIndex::new(2)).unwrap();
+    log.advance_applied(LogIndex::new(2)).unwrap();
     storage.apply(&one).unwrap();
     storage.apply(&two).unwrap();
 
     let source = InMemoryStorage::default();
     source.apply(&set("stale", 9)).unwrap();
     let snapshot = LogSnapshot {
-        last_included_index: 1,
-        last_included_term: 1,
+        last_included_index: LogIndex::new(1),
+        last_included_term: Term::new(1),
         data: source.snapshot().unwrap(),
     };
     let scripted = ScriptedFollower::new("leader");
-    scripted.enqueue_snapshot(snapshot, 1, 2, 2);
+    scripted.enqueue_snapshot(snapshot, LogIndex::new(1), LogIndex::new(2), Term::new(2));
     let client = scripted_client("leader", Arc::clone(&scripted));
     let fixture = follower_fixture(
         "follower",
@@ -1506,18 +1624,24 @@ async fn a_catch_up_refuses_a_stale_snapshot_without_touching_storage() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 2, 2, 2))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(2),
+            Term::new(2),
+            LogIndex::new(2),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
     assert_eq!(fixture.log.snapshot().unwrap(), None);
-    assert_eq!(fixture.log.last_index(), 2);
-    assert_eq!(fixture.log.commit_index(), 2);
-    assert_eq!(fixture.log.last_applied(), 2);
-    assert_eq!(log.entry(1).unwrap().unwrap().command, one);
-    assert_eq!(log.entry(2).unwrap().unwrap().command, two);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(2));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(2));
+    assert_eq!(log.entry(LogIndex::new(1)).unwrap().command, one);
+    assert_eq!(log.entry(LogIndex::new(2)).unwrap().command, two);
     assert_eq!(
         fixture.storage.get(key("one")).unwrap(),
         Some(Payload::Integer(1))
@@ -1554,36 +1678,36 @@ async fn a_failed_apply_does_not_apply_later_entries_and_retries() {
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("leader"),
-            1,
+            Term::new(1),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![
                     LogEntry {
-                        index: 1,
-                        term: 1,
+                        index: LogIndex::new(1),
+                        term: Term::new(1),
                         command: set("first", 1),
                     },
                     LogEntry {
-                        index: 2,
-                        term: 1,
+                        index: LogIndex::new(2),
+                        term: Term::new(1),
                         command: set("second", 2),
                     },
                 ],
-                leader_commit: 2,
+                leader_commit: LogIndex::new(2),
             },
         ))
         .await;
     assert!(!response.payload.success);
-    assert_eq!(log.last_index(), 2);
+    assert_eq!(log.last_index(), LogIndex::new(2));
     assert_eq!(
         log.commit_index(),
-        2,
+        LogIndex::new(2),
         "both entries stay committed so a retry can apply them"
     );
     assert_eq!(
         log.last_applied(),
-        0,
+        LogIndex::new(0),
         "the applied cursor must not pass the failing entry"
     );
     assert_eq!(storage.get(key("first")).unwrap(), None);
@@ -1595,11 +1719,17 @@ async fn a_failed_apply_does_not_apply_later_entries_and_retries() {
 
     storage.allow_apply();
     supervisor
-        .process_heartbeat(heartbeat("leader", 1, 2, 1, 2))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(1),
+            LogIndex::new(2),
+            Term::new(1),
+            LogIndex::new(2),
+        ))
         .await
         .unwrap();
 
-    assert_eq!(log.last_applied(), 2);
+    assert_eq!(log.last_applied(), LogIndex::new(2));
     assert_eq!(
         storage.get(key("first")).unwrap(),
         Some(Payload::Integer(1))
@@ -1613,11 +1743,11 @@ async fn a_failed_apply_does_not_apply_later_entries_and_retries() {
 }
 
 #[rstest]
-#[case::same_term(1)]
-#[case::lower_term(0)]
+#[case::same_term(Term::new(1))]
+#[case::lower_term(Term::new(0))]
 #[tokio::test]
 async fn a_leader_denies_votes_at_its_own_or_lower_term_and_stays_leader(
-    #[case] request_term: u64,
+    #[case] request_term: Term,
 ) {
     let fixture = leader_fixture().await;
 
@@ -1628,10 +1758,10 @@ async fn a_leader_denies_votes_at_its_own_or_lower_term_and_stays_leader(
         .unwrap();
 
     assert!(!response.payload.voted);
-    assert_eq!(response.metadata.term, 1);
+    assert_eq!(response.metadata.term, Term::new(1));
     assert_eq!(response.metadata.node_id, node_id("node1"));
     assert!(is_leader(&fixture.handle.load()));
-    assert_eq!(node_term(&fixture.handle.load()), 1);
+    assert_eq!(node_term(&fixture.handle.load()), Term::new(1));
 
     fixture.jobs.shutdown().await;
 }
@@ -1643,17 +1773,20 @@ async fn a_leader_returns_its_snapshot_for_a_mismatched_snapshot_boundary() {
     leader.push(set("one", 1)).await.unwrap();
     leader.push(set("two", 2)).await.unwrap();
     leader.push(set("three", 3)).await.unwrap();
-    assert_eq!(fixture.supervisor.snapshot().unwrap(), Some(3));
+    assert_eq!(
+        fixture.supervisor.snapshot().unwrap(),
+        Some(LogIndex::new(3))
+    );
     let stored = fixture.log.snapshot().unwrap().expect("snapshot stored");
 
     let response = fixture
         .supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            1,
+            Term::new(1),
             LogReplicationRequest {
-                prev_index: 3,
-                prev_term: 99,
+                prev_index: LogIndex::new(3),
+                prev_term: Term::new(99),
                 chunk_size: 10,
             },
         ))
@@ -1662,9 +1795,9 @@ async fn a_leader_returns_its_snapshot_for_a_mismatched_snapshot_boundary() {
     assert!(!response.payload.success);
     assert_eq!(response.payload.snapshot, Some(stored));
     assert!(response.payload.entries.is_empty());
-    assert_eq!(response.payload.leader_last_index, 3);
-    assert_eq!(response.payload.leader_last_term, 1);
-    assert_eq!(response.payload.leader_commit, 3);
+    assert_eq!(response.payload.leader_last_index, LogIndex::new(3));
+    assert_eq!(response.payload.leader_last_term, Term::new(1));
+    assert_eq!(response.payload.leader_commit, LogIndex::new(3));
 
     fixture.jobs.shutdown().await;
 }
@@ -1680,20 +1813,20 @@ async fn a_leader_reports_a_conflict_for_a_mismatched_prev_term() {
         .supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            1,
+            Term::new(1),
             LogReplicationRequest {
-                prev_index: 1,
-                prev_term: 9,
+                prev_index: LogIndex::new(1),
+                prev_term: Term::new(9),
                 chunk_size: 10,
             },
         ))
         .await;
 
     assert!(!response.payload.success);
-    assert_eq!(response.payload.conflict_index, Some(1));
-    assert_eq!(response.payload.conflict_term, Some(1));
-    assert_eq!(response.payload.leader_last_index, 2);
-    assert_eq!(response.payload.leader_last_term, 1);
+    assert_eq!(response.payload.conflict_index, Some(LogIndex::new(1)));
+    assert_eq!(response.payload.conflict_term, Some(Term::new(1)));
+    assert_eq!(response.payload.leader_last_index, LogIndex::new(2));
+    assert_eq!(response.payload.leader_last_term, Term::new(1));
     assert!(response.payload.entries.is_empty());
     assert!(response.payload.snapshot.is_none());
 
@@ -1707,10 +1840,10 @@ async fn a_leader_returns_at_most_the_requested_chunk_size() {
     for position in 1..=5 {
         leader.push(set("k", position)).await.unwrap();
     }
-    let request = |prev_index: u64, prev_term: u64| {
+    let request = |prev_index: LogIndex, prev_term: Term| {
         ClusterMessage::new(
             node_id("node2"),
-            1,
+            Term::new(1),
             LogReplicationRequest {
                 prev_index,
                 prev_term,
@@ -1719,38 +1852,47 @@ async fn a_leader_returns_at_most_the_requested_chunk_size() {
         )
     };
 
-    let first = fixture.supervisor.handle_log_request(request(0, 0)).await;
+    let first = fixture
+        .supervisor
+        .handle_log_request(request(LogIndex::new(0), Term::new(0)))
+        .await;
     assert!(first.payload.success);
     assert_eq!(
         first
             .payload
             .entries
             .iter()
-            .map(|entry| entry.index)
+            .map(|entry| entry.index.as_u64())
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    assert_eq!(first.payload.leader_last_index, 5);
-    assert_eq!(first.payload.leader_commit, 5);
+    assert_eq!(first.payload.leader_last_index, LogIndex::new(5));
+    assert_eq!(first.payload.leader_commit, LogIndex::new(5));
 
-    let second = fixture.supervisor.handle_log_request(request(2, 1)).await;
+    let second = fixture
+        .supervisor
+        .handle_log_request(request(LogIndex::new(2), Term::new(1)))
+        .await;
     assert_eq!(
         second
             .payload
             .entries
             .iter()
-            .map(|entry| entry.index)
+            .map(|entry| entry.index.as_u64())
             .collect::<Vec<_>>(),
         vec![3, 4]
     );
 
-    let third = fixture.supervisor.handle_log_request(request(4, 1)).await;
+    let third = fixture
+        .supervisor
+        .handle_log_request(request(LogIndex::new(4), Term::new(1)))
+        .await;
     assert_eq!(
         third
             .payload
             .entries
             .iter()
-            .map(|entry| entry.index)
+            .map(|entry| entry.index.as_u64())
             .collect::<Vec<_>>(),
         vec![5]
     );
@@ -1764,16 +1906,16 @@ async fn a_catch_up_round_stops_when_the_leader_makes_no_progress() {
     scripted.enqueue(LogReplicationResponse {
         success: true,
         entries: Vec::new(),
-        leader_commit: 0,
+        leader_commit: LogIndex::new(0),
         conflict_index: None,
         conflict_term: None,
-        leader_last_index: 2,
-        leader_last_term: 2,
+        leader_last_index: LogIndex::new(2),
+        leader_last_term: Term::new(2),
         snapshot: None,
     });
     let client = scripted_client("leader", Arc::clone(&scripted));
     let log = Arc::new(InMemoryCommandLog::default());
-    log.append(1, set("one", 1)).unwrap();
+    log.append(Term::new(1), set("one", 1)).unwrap();
     let fixture = follower_fixture(
         "follower",
         client,
@@ -1784,15 +1926,25 @@ async fn a_catch_up_round_stops_when_the_leader_makes_no_progress() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("leader", 2, 2, 2, 0))
+        .process_heartbeat(heartbeat(
+            "leader",
+            Term::new(2),
+            LogIndex::new(2),
+            Term::new(2),
+            LogIndex::new(0),
+        ))
         .await
         .unwrap();
     wait_until(|| scripted.requests().len() == 1).await;
     wait_until(|| !fixture.jobs.is_running(JobKey::LogReplication)).await;
 
-    assert_eq!(fixture.log.last_index(), 1, "no entries were appended");
-    assert_eq!(fixture.log.last_term(), 1);
-    assert_eq!(fixture.log.commit_index(), 0);
+    assert_eq!(
+        fixture.log.last_index(),
+        LogIndex::new(1),
+        "no entries were appended"
+    );
+    assert_eq!(fixture.log.last_term(), Term::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
     assert_eq!(
         scripted.requests().len(),
         1,
@@ -1819,29 +1971,29 @@ async fn a_voter_that_grants_a_vote_accepts_the_winners_same_term_heartbeat_and_
 
     let vote = fixture
         .supervisor
-        .process_vote(vote_request("node1", 2))
+        .process_vote(vote_request("node1", Term::new(2)))
         .await
         .unwrap();
     assert!(vote.payload.voted);
-    assert_eq!(vote.metadata.term, 2);
+    assert_eq!(vote.metadata.term, Term::new(2));
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(follower.leader_id(), None);
 
     let append = fixture
         .supervisor
         .process_append_entries(ClusterMessage::new(
             node_id("node1"),
-            2,
+            Term::new(2),
             AppendEntriesRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 entries: vec![LogEntry {
-                    index: 1,
-                    term: 2,
+                    index: LogIndex::new(1),
+                    term: Term::new(2),
                     command: set("greeting", 42),
                 }],
-                leader_commit: 0,
+                leader_commit: LogIndex::new(0),
             },
         ))
         .await;
@@ -1849,29 +2001,38 @@ async fn a_voter_that_grants_a_vote_accepts_the_winners_same_term_heartbeat_and_
         append.payload.success,
         "the winner's same-term append must be accepted after the vote"
     );
-    assert_eq!(append.metadata.term, 2);
+    assert_eq!(append.metadata.term, Term::new(2));
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(follower.leader_id(), Some(&node_id("node1")));
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.entry(1).unwrap().unwrap().term, 2);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(
+        fixture.log.entry(LogIndex::new(1)).unwrap().term,
+        Term::new(2)
+    );
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("node1", 2, 1, 2, 1))
+        .process_heartbeat(heartbeat(
+            "node1",
+            Term::new(2),
+            LogIndex::new(1),
+            Term::new(2),
+            LogIndex::new(1),
+        ))
         .await
         .unwrap();
 
-    assert_eq!(fixture.log.commit_index(), 1);
-    assert_eq!(fixture.log.last_applied(), 1);
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(1));
     assert_eq!(
         fixture.storage.get(key("greeting")).unwrap(),
         Some(Payload::Integer(42))
     );
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(follower.leader_id(), Some(&node_id("node1")));
 
     fixture.jobs.shutdown().await;
@@ -1898,7 +2059,13 @@ async fn a_same_term_winner_replaces_an_old_lower_term_leader() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("old-leader", 1, 0, 0, 0))
+        .process_heartbeat(heartbeat(
+            "old-leader",
+            Term::new(1),
+            LogIndex::new(0),
+            Term::new(0),
+            LogIndex::new(0),
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -1908,13 +2075,13 @@ async fn a_same_term_winner_replaces_an_old_lower_term_leader() {
 
     let vote = fixture
         .supervisor
-        .process_vote(vote_request("node1", 2))
+        .process_vote(vote_request("node1", Term::new(2)))
         .await
         .unwrap();
     assert!(vote.payload.voted);
-    assert_eq!(vote.metadata.term, 2);
+    assert_eq!(vote.metadata.term, Term::new(2));
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(
         follower.leader_id(),
         Some(&node_id("old-leader")),
@@ -1923,12 +2090,18 @@ async fn a_same_term_winner_replaces_an_old_lower_term_leader() {
 
     fixture
         .supervisor
-        .process_heartbeat(heartbeat("node1", 2, 0, 0, 0))
+        .process_heartbeat(heartbeat(
+            "node1",
+            Term::new(2),
+            LogIndex::new(0),
+            Term::new(0),
+            LogIndex::new(0),
+        ))
         .await
         .unwrap();
 
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), 2);
+    assert_eq!(follower.term(), Term::new(2));
     assert_eq!(
         follower.leader_id(),
         Some(&node_id("node1")),
@@ -1944,8 +2117,10 @@ async fn a_leader_rejects_a_write_after_the_shared_term_advanced_without_a_role_
     let leader = expect_leader(&fixture.handle.load());
     let detached = leader.clone().into_follower(node_id("node2"));
 
-    detached.process_vote(vote_request("node2", 2)).unwrap();
-    assert_eq!(detached.term(), 2);
+    detached
+        .process_vote(vote_request("node2", Term::new(2)))
+        .unwrap();
+    assert_eq!(detached.term(), Term::new(2));
     assert!(
         is_leader(&fixture.handle.load()),
         "the supervisor has not transitioned the role yet"
@@ -1954,15 +2129,13 @@ async fn a_leader_rejects_a_write_after_the_shared_term_advanced_without_a_role_
     let error = leader.push(set("alpha", 1)).await.unwrap_err();
     assert!(matches!(
         error,
-        NodeStateError::TermChanged {
-            expected: 1,
-            current: 2
-        }
+        NodeStateError::TermChanged { expected, current }
+            if expected == Term::new(1) && current == Term::new(2)
     ));
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.log.last_index(), 0);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture.jobs.shutdown().await;
@@ -1982,9 +2155,9 @@ async fn a_stepped_down_leader_rejects_a_write_before_appending() {
     let error = leader.push(set("alpha", 1)).await.unwrap_err();
     assert!(matches!(error, NodeStateError::NotLeader { .. }));
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.log.last_index(), 0);
-    assert_eq!(fixture.log.commit_index(), 0);
-    assert_eq!(fixture.log.last_applied(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
     fixture.jobs.shutdown().await;
@@ -1997,29 +2170,29 @@ async fn a_leader_serves_a_consistent_log_response_while_a_write_is_in_flight() 
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
 
     wait_until(|| fixture.peer.appends.load(Ordering::SeqCst) == 1).await;
-    assert_eq!(fixture.log.last_index(), 1);
-    assert_eq!(fixture.log.commit_index(), 0);
+    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
 
     let response = fixture
         .supervisor
         .handle_log_request(ClusterMessage::new(
             node_id("node2"),
-            1,
+            Term::new(1),
             LogReplicationRequest {
-                prev_index: 0,
-                prev_term: 0,
+                prev_index: LogIndex::new(0),
+                prev_term: Term::new(0),
                 chunk_size: 10,
             },
         ))
         .await;
 
     assert!(response.payload.success);
-    assert_eq!(response.payload.leader_last_index, 1);
-    assert_eq!(response.payload.leader_last_term, 1);
-    assert_eq!(response.payload.leader_commit, 0);
+    assert_eq!(response.payload.leader_last_index, LogIndex::new(1));
+    assert_eq!(response.payload.leader_last_term, Term::new(1));
+    assert_eq!(response.payload.leader_commit, LogIndex::new(0));
     assert_eq!(response.payload.entries.len(), 1);
-    assert_eq!(response.payload.entries[0].index, 1);
-    assert_eq!(response.payload.entries[0].term, 1);
+    assert_eq!(response.payload.entries[0].index, LogIndex::new(1));
+    assert_eq!(response.payload.entries[0].term, Term::new(1));
     assert_eq!(
         response.payload.leader_last_index,
         response.payload.entries.last().unwrap().index,
@@ -2027,8 +2200,8 @@ async fn a_leader_serves_a_consistent_log_response_while_a_write_is_in_flight() 
     );
 
     push.await.expect("push task panicked").unwrap();
-    assert_eq!(fixture.log.commit_index(), 1);
-    assert_eq!(fixture.log.last_applied(), 1);
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
+    assert_eq!(fixture.log.last_applied(), LogIndex::new(1));
     assert_eq!(
         fixture.storage.get(key("alpha")).unwrap(),
         Some(Payload::Integer(1))

@@ -2,27 +2,134 @@
 
 use chrono::Utc;
 use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
-use rafty::transport::model::Key;
 use rafty::transport::model::command::{Command, Payload};
+use rafty::transport::model::{Key, LogIndex, Term};
 
 fn set(key: &str, value: i64) -> Command {
     Command::Set(Key::new(key), Payload::Integer(value), Utc::now())
 }
 
-fn entry(index: u64, term: u64, value: i64) -> LogEntry {
+fn index(value: u64) -> LogIndex {
+    LogIndex::new(value)
+}
+
+fn term(value: u64) -> Term {
+    Term::new(value)
+}
+
+fn entry(index_value: u64, term_value: u64, value: i64) -> LogEntry {
     LogEntry {
-        index,
-        term,
+        index: index(index_value),
+        term: term(term_value),
         command: set("k", value),
     }
 }
 
 fn log_with_entries(terms: &[u64]) -> InMemoryCommandLog {
     let log = InMemoryCommandLog::default();
-    for (position, &term) in terms.iter().enumerate() {
-        log.append(term, set("k", position as i64)).unwrap();
+    for (position, &term_value) in terms.iter().enumerate() {
+        log.append(term(term_value), set("k", position as i64))
+            .unwrap();
     }
     log
+}
+
+#[test]
+fn log_index_and_term_boundaries_use_explicit_constructors_and_the_numeric_wire_form() {
+    let position = LogIndex::new(7);
+
+    assert_eq!(position.as_u64(), 7);
+    assert!(!position.is_none());
+    assert_eq!(position, index(7));
+    assert_eq!(LogIndex::new(0).as_u64(), 0);
+    assert!(LogIndex::new(0).is_none());
+    assert_eq!(LogIndex::default(), index(0));
+    assert!(LogIndex::default().is_none());
+    assert_eq!(LogIndex::default().as_u64(), 0);
+    assert_eq!(LogIndex::default().next(), Some(index(1)));
+    assert_eq!(position.next(), Some(index(8)));
+    assert_eq!(index(u64::MAX).next(), None);
+    assert_eq!(position.checked_sub(3), Some(index(4)));
+    assert_eq!(position.checked_sub(7), Some(index(0)));
+    assert!(position.checked_sub(8).is_none());
+    assert_eq!(position.distance_from(index(3)), Some(4));
+    assert_eq!(position.distance_from(position), Some(0));
+    assert!(position.distance_from(index(8)).is_none());
+
+    assert_eq!(Term::new(7).get(), 7);
+    assert_eq!(Term::default(), term(0));
+    assert_eq!(Term::default().get(), 0);
+
+    assert_eq!(serde_json::to_string(&LogIndex::default()).unwrap(), "0");
+    assert_eq!(serde_json::to_string(&position).unwrap(), "7");
+    assert_eq!(serde_json::to_string(&Term::new(4)).unwrap(), "4");
+    assert_eq!(
+        serde_json::to_string(&Some(LogIndex::default())).unwrap(),
+        "0"
+    );
+    assert_eq!(
+        serde_json::to_string(&Option::<LogIndex>::None).unwrap(),
+        "null"
+    );
+    assert_eq!(
+        serde_json::from_str::<LogIndex>("0").unwrap(),
+        LogIndex::default()
+    );
+    assert_eq!(serde_json::from_str::<LogIndex>("7").unwrap(), position);
+    assert_eq!(serde_json::from_str::<Term>("4").unwrap(), term(4));
+    assert_eq!(
+        serde_json::from_str::<Option<LogIndex>>("null").unwrap(),
+        None
+    );
+
+    let snapshot = LogSnapshot {
+        last_included_index: position,
+        last_included_term: term(3),
+        data: vec![1, 2, 3].into(),
+    };
+    let encoded = serde_json::to_string(&snapshot).unwrap();
+    assert_eq!(
+        serde_json::from_str::<LogSnapshot>(&encoded).unwrap(),
+        snapshot
+    );
+}
+
+#[test]
+fn index_overflow_is_typed_and_the_final_representable_entry_is_allowed() {
+    let log = InMemoryCommandLog::default();
+    let maximum = index(u64::MAX);
+    log.install_snapshot(LogSnapshot {
+        last_included_index: index(u64::MAX - 1),
+        last_included_term: term(1),
+        data: Vec::new().into(),
+    })
+    .unwrap();
+
+    assert_eq!(
+        log.append_entries(index(u64::MAX - 1), term(1), vec![entry(u64::MAX, 2, 10)],)
+            .unwrap(),
+        AppendOutcome::Accepted {
+            last_matched_index: maximum
+        }
+    );
+    assert_eq!(log.last_index(), maximum);
+    assert_eq!(log.last_term(), term(2));
+
+    assert!(matches!(
+        log.append(term(3), set("k", 11)),
+        Err(LogError::IndexOverflow { index }) if index == maximum
+    ));
+    assert!(matches!(
+        log.append_entries(maximum, term(2), vec![entry(u64::MAX, 3, 12)]),
+        Err(LogError::IndexOverflow { index }) if index == maximum
+    ));
+    assert_eq!(
+        log.append_entries(maximum, term(2), Vec::new()).unwrap(),
+        AppendOutcome::Accepted {
+            last_matched_index: maximum
+        },
+        "an empty batch needs no next index"
+    );
 }
 
 #[test]
@@ -31,211 +138,244 @@ fn append_assigns_contiguous_indices_and_preserves_entries() {
     let first = set("a", 1);
     let second = set("b", 2);
 
-    assert_eq!(log.append(1, first.clone()).unwrap(), 1);
-    assert_eq!(log.append(2, second.clone()).unwrap(), 2);
+    assert_eq!(log.append(term(1), first.clone()).unwrap(), index(1));
+    assert_eq!(log.append(term(2), second.clone()).unwrap(), index(2));
 
-    assert_eq!(log.last_index(), 2);
-    assert_eq!(log.last_term(), 2);
-    assert_eq!(log.term_at(0).unwrap(), Some(0));
-    assert_eq!(log.term_at(1).unwrap(), Some(1));
-    assert_eq!(log.term_at(2).unwrap(), Some(2));
-    assert_eq!(log.term_at(3).unwrap(), None);
+    assert_eq!(log.last_index(), index(2));
+    assert_eq!(log.last_term(), term(2));
+    assert_eq!(log.term_at(index(0)), Some(Term::default()));
+    assert_eq!(log.term_at(index(1)), Some(term(1)));
+    assert_eq!(log.term_at(index(2)), Some(term(2)));
+    assert_eq!(log.term_at(index(3)), None);
 
-    let stored = log.entry(1).unwrap().unwrap();
-    assert_eq!(stored.index, 1);
-    assert_eq!(stored.term, 1);
+    let stored = log.entry(index(1)).unwrap();
+    assert_eq!(stored.index, index(1));
+    assert_eq!(stored.term, term(1));
     assert_eq!(stored.command, first);
-    assert_eq!(log.entry(2).unwrap().unwrap().command, second);
-    assert_eq!(log.entry(0).unwrap(), None);
-    assert_eq!(log.entry(3).unwrap(), None);
+    assert_eq!(log.entry(index(2)).unwrap().command, second);
+    assert_eq!(log.entry(index(0)), None);
+    assert_eq!(log.entry(index(3)), None);
 }
 
 #[test]
 fn term_at_handles_the_snapshot_boundary_and_compacted_indices() {
     let log = log_with_entries(&[1, 1, 2, 2, 3]);
-    log.advance_commit(5).unwrap();
-    log.advance_applied(5).unwrap();
+    log.advance_commit(index(5)).unwrap();
+    log.advance_applied(index(5)).unwrap();
     log.compact(LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![1, 2, 3],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![1, 2, 3].into(),
     })
     .unwrap();
 
-    assert_eq!(log.term_at(0).unwrap(), Some(0));
+    assert_eq!(log.term_at(index(0)), Some(Term::default()));
     assert_eq!(
-        log.term_at(1).unwrap(),
+        log.term_at(index(1)),
         None,
         "an index below the snapshot is compacted"
     );
-    assert_eq!(log.term_at(2).unwrap(), None);
-    assert_eq!(log.term_at(3).unwrap(), Some(2));
-    assert_eq!(log.term_at(4).unwrap(), Some(2));
-    assert_eq!(log.term_at(5).unwrap(), Some(3));
-    assert_eq!(log.term_at(6).unwrap(), None);
+    assert_eq!(log.term_at(index(2)), None);
+    assert_eq!(log.term_at(index(3)), Some(term(2)));
+    assert_eq!(log.term_at(index(4)), Some(term(2)));
+    assert_eq!(log.term_at(index(5)), Some(term(3)));
+    assert_eq!(log.term_at(index(6)), None);
 
     assert_eq!(
-        log.entry(3).unwrap(),
+        log.entry(index(3)),
         None,
         "the snapshot boundary is not a retained entry"
     );
-    assert_eq!(log.entry(4).unwrap().unwrap().term, 2);
+    assert_eq!(log.entry(index(4)).unwrap().term, term(2));
     assert!(
-        log.entries_after(3, 10)
+        log.entries_after(index(3), 10)
             .unwrap()
             .iter()
-            .all(|e| e.index > 3)
+            .all(|e| e.index > index(3))
     );
     assert!(matches!(
-        log.entries_after(2, 10),
-        Err(LogError::UnavailableIndex { index: 2 })
+        log.entries_after(index(2), 10),
+        Err(LogError::UnavailableIndex { index: unavailable }) if unavailable.as_u64() == 2
     ));
 }
 
 #[test]
 fn append_entries_accepts_a_matching_prefix() {
     let log = log_with_entries(&[1, 2]);
-    let existing = log.entry(2).unwrap().unwrap();
+    let existing = log.entry(index(2)).unwrap();
     let incoming = vec![existing.clone(), entry(3, 2, 33)];
 
-    let outcome = log.append_entries(1, 1, incoming).unwrap();
+    let outcome = log.append_entries(index(1), term(1), incoming).unwrap();
 
     assert_eq!(
         outcome,
         AppendOutcome::Accepted {
-            last_matched_index: 3
+            last_matched_index: index(3)
         }
     );
-    assert_eq!(log.last_index(), 3);
-    assert_eq!(log.entry(2).unwrap(), Some(existing));
-    assert_eq!(log.entry(3).unwrap().unwrap().term, 2);
+    assert_eq!(log.last_index(), index(3));
+    assert_eq!(log.entry(index(2)), Some(existing));
+    assert_eq!(log.entry(index(3)).unwrap().term, term(2));
 
-    let empty = log.append_entries(3, 2, Vec::new()).unwrap();
+    let empty = log.append_entries(index(3), term(2), Vec::new()).unwrap();
     assert_eq!(
         empty,
         AppendOutcome::Accepted {
-            last_matched_index: 3
+            last_matched_index: index(3)
         }
     );
-    assert_eq!(log.last_index(), 3);
+    assert_eq!(log.last_index(), index(3));
 }
 
 #[test]
 fn append_entries_rejects_a_mismatched_prefix_without_mutation() {
     let log = log_with_entries(&[1, 2]);
-    log.advance_commit(1).unwrap();
+    log.advance_commit(index(1)).unwrap();
 
-    let outcome = log.append_entries(1, 9, vec![entry(2, 9, 99)]).unwrap();
+    let outcome = log
+        .append_entries(index(1), term(9), vec![entry(2, 9, 99)])
+        .unwrap();
 
     assert_eq!(
         outcome,
         AppendOutcome::Rejected {
-            conflict_index: 1,
-            conflict_term: 1,
+            conflict_index: index(1),
+            conflict_term: term(1),
         }
     );
-    assert_eq!(log.last_index(), 2);
-    assert_eq!(log.last_term(), 2);
-    assert_eq!(log.entry(2).unwrap().unwrap().term, 2);
-    assert_eq!(log.commit_index(), 1);
+    assert_eq!(log.last_index(), index(2));
+    assert_eq!(log.last_term(), term(2));
+    assert_eq!(log.entry(index(2)).unwrap().term, term(2));
+    assert_eq!(log.commit_index(), index(1));
 
-    let beyond = log.append_entries(5, 2, vec![entry(6, 2, 6)]).unwrap();
+    let beyond = log
+        .append_entries(index(5), term(2), vec![entry(6, 2, 6)])
+        .unwrap();
     assert_eq!(
         beyond,
         AppendOutcome::Rejected {
-            conflict_index: 2,
-            conflict_term: 2,
+            conflict_index: index(2),
+            conflict_term: term(2),
         }
     );
-    assert_eq!(log.last_index(), 2);
+    assert_eq!(log.last_index(), index(2));
 }
 
 #[test]
 fn append_entries_truncates_an_uncommitted_conflicting_suffix() {
     let log = log_with_entries(&[1, 1, 1]);
-    log.advance_commit(1).unwrap();
+    log.advance_commit(index(1)).unwrap();
 
     let outcome = log
-        .append_entries(1, 1, vec![entry(2, 2, 20), entry(3, 2, 30)])
+        .append_entries(index(1), term(1), vec![entry(2, 2, 20), entry(3, 2, 30)])
         .unwrap();
 
     assert_eq!(
         outcome,
         AppendOutcome::Accepted {
-            last_matched_index: 3
+            last_matched_index: index(3)
         }
     );
-    assert_eq!(log.entry(1).unwrap().unwrap().term, 1);
-    assert_eq!(log.entry(2).unwrap().unwrap().term, 2);
-    assert_eq!(log.entry(3).unwrap().unwrap().term, 2);
-    assert_eq!(log.commit_index(), 1);
+    assert_eq!(log.entry(index(1)).unwrap().term, term(1));
+    assert_eq!(log.entry(index(2)).unwrap().term, term(2));
+    assert_eq!(log.entry(index(3)).unwrap().term, term(2));
+    assert_eq!(log.commit_index(), index(1));
 }
 
 #[test]
 fn truncation_and_append_entries_refuse_to_remove_committed_entries() {
     let log = log_with_entries(&[1, 1, 1]);
-    log.advance_commit(2).unwrap();
+    log.advance_commit(index(2)).unwrap();
 
-    let truncation = log.truncate_after(1).unwrap_err();
+    let truncation = log.truncate_after(index(1)).unwrap_err();
     assert!(matches!(
         truncation,
         LogError::CommittedTruncation {
-            index: 1,
-            commit_index: 2
-        }
+            index: truncated,
+            commit_index,
+        } if truncated.as_u64() == 1 && commit_index.as_u64() == 2
     ));
-    assert_eq!(log.last_index(), 3, "a refused truncation changes nothing");
+    assert_eq!(
+        log.last_index(),
+        index(3),
+        "a refused truncation changes nothing"
+    );
 
-    log.truncate_after(2).unwrap();
-    assert_eq!(log.last_index(), 2);
-    assert_eq!(log.entry(2).unwrap().unwrap().term, 1);
+    log.truncate_after(index(2)).unwrap();
+    assert_eq!(log.last_index(), index(2));
+    assert_eq!(log.entry(index(2)).unwrap().term, term(1));
 
     let conflict = log
-        .append_entries(1, 1, vec![entry(2, 9, 99), entry(3, 9, 99)])
+        .append_entries(index(1), term(1), vec![entry(2, 9, 99), entry(3, 9, 99)])
         .unwrap_err();
     assert!(matches!(
         conflict,
         LogError::CommittedTruncation {
-            index: 2,
-            commit_index: 2
-        }
+            index: truncated,
+            commit_index,
+        } if truncated.as_u64() == 2 && commit_index.as_u64() == 2
     ));
-    assert_eq!(log.entry(2).unwrap().unwrap().term, 1);
-    assert_eq!(log.last_index(), 2);
+    assert_eq!(log.entry(index(2)).unwrap().term, term(1));
+    assert_eq!(log.last_index(), index(2));
 }
 
 #[test]
 fn advance_commit_and_advance_applied_are_monotonic_and_bounded() {
     let log = log_with_entries(&[1, 1, 1]);
 
-    log.advance_commit(2).unwrap();
-    assert!(log.advance_commit(1).is_err(), "commit must not decrease");
-    assert!(log.advance_commit(4).is_err(), "commit cannot exceed last");
-    assert_eq!(log.commit_index(), 2);
+    log.advance_commit(index(2)).unwrap();
+    assert!(
+        matches!(
+            log.advance_commit(index(1)),
+            Err(LogError::CommitIndexDecrease { current, requested })
+                if current.as_u64() == 2 && requested.as_u64() == 1
+        ),
+        "commit must not decrease"
+    );
+    assert!(
+        matches!(
+            log.advance_commit(index(4)),
+            Err(LogError::CommitAheadOfLog { index, last_index })
+                if index.as_u64() == 4 && last_index.as_u64() == 3
+        ),
+        "commit cannot exceed last"
+    );
+    assert_eq!(log.commit_index(), index(2));
 
     assert!(
-        log.advance_applied(3).is_err(),
+        matches!(
+            log.advance_applied(index(3)),
+            Err(LogError::AppliedAheadOfCommit { index, commit_index })
+                if index.as_u64() == 3 && commit_index.as_u64() == 2
+        ),
         "applied cannot exceed commit"
     );
-    log.advance_applied(2).unwrap();
-    assert!(log.advance_applied(1).is_err(), "applied must not decrease");
-    assert_eq!(log.last_applied(), 2);
+    log.advance_applied(index(2)).unwrap();
+    assert!(
+        matches!(
+            log.advance_applied(index(1)),
+            Err(LogError::AppliedIndexDecrease { current, requested })
+                if current.as_u64() == 2 && requested.as_u64() == 1
+        ),
+        "applied must not decrease"
+    );
+    assert_eq!(log.last_applied(), index(2));
 
-    log.advance_commit(3).unwrap();
-    log.advance_applied(3).unwrap();
-    assert_eq!(log.commit_index(), 3);
-    assert_eq!(log.last_applied(), 3);
+    log.advance_commit(index(3)).unwrap();
+    log.advance_applied(index(3)).unwrap();
+    assert_eq!(log.commit_index(), index(3));
+    assert_eq!(log.last_applied(), index(3));
 }
 
 #[test]
 fn compact_drops_only_covered_entries_and_stores_the_snapshot() {
     let log = log_with_entries(&[1, 1, 2, 2, 3]);
-    log.advance_commit(5).unwrap();
-    log.advance_applied(5).unwrap();
+    log.advance_commit(index(5)).unwrap();
+    log.advance_applied(index(5)).unwrap();
     let snapshot = LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![7, 8, 9],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![7, 8, 9].into(),
     };
 
     log.compact(snapshot.clone()).unwrap();
@@ -246,20 +386,27 @@ fn compact_drops_only_covered_entries_and_stores_the_snapshot() {
         2,
         "entries at or below the snapshot are freed"
     );
-    assert_eq!(log.last_index(), 5);
-    assert_eq!(log.term_at(3).unwrap(), Some(2));
-    let retained = log.entries_after(3, 10).unwrap();
+    assert_eq!(log.last_index(), index(5));
+    assert_eq!(log.term_at(index(3)), Some(term(2)));
+    let retained = log.entries_after(index(3), 10).unwrap();
     assert_eq!(
         retained.iter().map(|e| e.index).collect::<Vec<_>>(),
-        vec![4, 5]
+        vec![index(4), index(5)]
     );
 
     let invalid = log.compact(LogSnapshot {
-        last_included_index: 4,
-        last_included_term: 3,
-        data: Vec::new(),
+        last_included_index: index(4),
+        last_included_term: term(3),
+        data: Vec::new().into(),
     });
-    assert!(matches!(invalid, Err(LogError::InvalidMetadata { .. })));
+    assert!(matches!(
+        invalid,
+        Err(LogError::SnapshotTermMismatch {
+            index,
+            snapshot_term,
+            log_term,
+        }) if index.as_u64() == 4 && snapshot_term.get() == 3 && log_term.get() == 2
+    ));
     assert_eq!(
         log.retained_len(),
         2,
@@ -270,79 +417,93 @@ fn compact_drops_only_covered_entries_and_stores_the_snapshot() {
 #[test]
 fn install_snapshot_clears_the_log_and_sets_the_cursors() {
     let log = log_with_entries(&[1, 1, 1]);
-    log.advance_commit(2).unwrap();
-    log.advance_applied(1).unwrap();
+    log.advance_commit(index(2)).unwrap();
+    log.advance_applied(index(1)).unwrap();
     let snapshot = LogSnapshot {
-        last_included_index: 5,
-        last_included_term: 3,
-        data: vec![1, 2, 3, 4, 5],
+        last_included_index: index(5),
+        last_included_term: term(3),
+        data: vec![1, 2, 3, 4, 5].into(),
     };
 
     log.install_snapshot(snapshot.clone()).unwrap();
 
     assert_eq!(log.snapshot().unwrap(), Some(snapshot));
     assert_eq!(log.retained_len(), 0);
-    assert_eq!(log.last_index(), 5);
-    assert_eq!(log.last_term(), 3);
-    assert_eq!(log.commit_index(), 5);
-    assert_eq!(log.last_applied(), 5);
-    assert_eq!(log.term_at(5).unwrap(), Some(3));
-    assert_eq!(log.entry(5).unwrap(), None);
-    assert!(log.entries_after(5, 10).unwrap().is_empty());
+    assert_eq!(log.last_index(), index(5));
+    assert_eq!(log.last_term(), term(3));
+    assert_eq!(log.commit_index(), index(5));
+    assert_eq!(log.last_applied(), index(5));
+    assert_eq!(log.term_at(index(5)), Some(term(3)));
+    assert_eq!(log.entry(index(5)), None);
+    assert!(log.entries_after(index(5), 10).unwrap().is_empty());
 
     let older = log.install_snapshot(LogSnapshot {
-        last_included_index: 4,
-        last_included_term: 2,
-        data: Vec::new(),
+        last_included_index: index(4),
+        last_included_term: term(2),
+        data: Vec::new().into(),
     });
-    assert!(matches!(older, Err(LogError::InvalidMetadata { .. })));
+    assert!(matches!(
+        older,
+        Err(LogError::SnapshotBehindCommit {
+            snapshot_index,
+            commit_index,
+        }) if snapshot_index.as_u64() == 4 && commit_index.as_u64() == 5
+    ));
 }
 
 #[test]
 fn append_entries_rejects_non_contiguous_entries() {
     let log = InMemoryCommandLog::default();
 
-    let error = log.append_entries(0, 0, vec![entry(2, 1, 1)]).unwrap_err();
+    let error = log
+        .append_entries(index(0), term(0), vec![entry(2, 1, 1)])
+        .unwrap_err();
     assert!(matches!(
         error,
         LogError::NonContiguousEntries {
-            expected: 1,
-            actual: 2
-        }
+            expected,
+            actual,
+        } if expected.as_u64() == 1 && actual.as_u64() == 2
     ));
-    assert_eq!(log.last_index(), 0);
+    assert_eq!(log.last_index(), LogIndex::default());
 }
 
 #[test]
 fn append_entries_reports_the_snapshot_boundary_as_conflict_hint() {
     let log = log_with_entries(&[1, 1, 2, 2, 3]);
-    log.advance_commit(5).unwrap();
-    log.advance_applied(5).unwrap();
+    log.advance_commit(index(5)).unwrap();
+    log.advance_applied(index(5)).unwrap();
     log.compact(LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![1, 2, 3],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![1, 2, 3].into(),
     })
     .unwrap();
 
-    let behind = log.append_entries(2, 2, vec![entry(3, 2, 30)]).unwrap();
+    let behind = log
+        .append_entries(index(2), term(2), vec![entry(3, 2, 30)])
+        .unwrap();
     assert_eq!(
         behind,
         AppendOutcome::Rejected {
-            conflict_index: 3,
-            conflict_term: 2,
+            conflict_index: index(3),
+            conflict_term: term(2),
         },
         "a follower behind the snapshot boundary is told where to retry"
     );
-    assert_eq!(log.last_index(), 5, "a rejection does not modify the log");
+    assert_eq!(
+        log.last_index(),
+        index(5),
+        "a rejection does not modify the log"
+    );
     assert_eq!(log.retained_len(), 2);
 
-    let wrong_boundary_term = log.append_entries(3, 9, Vec::new()).unwrap();
+    let wrong_boundary_term = log.append_entries(index(3), term(9), Vec::new()).unwrap();
     assert_eq!(
         wrong_boundary_term,
         AppendOutcome::Rejected {
-            conflict_index: 3,
-            conflict_term: 2,
+            conflict_index: index(3),
+            conflict_term: term(2),
         },
         "a mismatched term at the boundary reports the snapshot term"
     );
@@ -352,17 +513,20 @@ fn append_entries_reports_the_snapshot_boundary_as_conflict_hint() {
 #[test]
 fn compact_refuses_snapshots_ahead_of_applied_or_behind_the_stored_one() {
     let log = log_with_entries(&[1, 1, 2, 2, 3]);
-    log.advance_commit(3).unwrap();
-    log.advance_applied(3).unwrap();
+    log.advance_commit(index(3)).unwrap();
+    log.advance_applied(index(3)).unwrap();
 
     let ahead_of_applied = log.compact(LogSnapshot {
-        last_included_index: 4,
-        last_included_term: 2,
-        data: Vec::new(),
+        last_included_index: index(4),
+        last_included_term: term(2),
+        data: Vec::new().into(),
     });
     assert!(matches!(
         ahead_of_applied,
-        Err(LogError::InvalidMetadata { .. })
+        Err(LogError::SnapshotAheadOfApplied {
+            snapshot_index,
+            last_applied,
+        }) if snapshot_index.as_u64() == 4 && last_applied.as_u64() == 3
     ));
     assert_eq!(log.snapshot().unwrap(), None);
     assert_eq!(
@@ -372,27 +536,30 @@ fn compact_refuses_snapshots_ahead_of_applied_or_behind_the_stored_one() {
     );
 
     let snapshot = LogSnapshot {
-        last_included_index: 3,
-        last_included_term: 2,
-        data: vec![1, 2, 3],
+        last_included_index: index(3),
+        last_included_term: term(2),
+        data: vec![1, 2, 3].into(),
     };
     log.compact(snapshot.clone()).unwrap();
     assert_eq!(log.snapshot().unwrap(), Some(snapshot));
     assert_eq!(log.retained_len(), 2);
 
     let behind_the_stored_snapshot = log.compact(LogSnapshot {
-        last_included_index: 2,
-        last_included_term: 1,
-        data: Vec::new(),
+        last_included_index: index(2),
+        last_included_term: term(1),
+        data: Vec::new().into(),
     });
     assert!(matches!(
         behind_the_stored_snapshot,
-        Err(LogError::InvalidMetadata { .. })
+        Err(LogError::StaleSnapshot {
+            snapshot_index,
+            current_snapshot_index,
+        }) if snapshot_index.as_u64() == 2 && current_snapshot_index.as_u64() == 3
     ));
     assert_eq!(log.retained_len(), 2);
     assert_eq!(
         log.snapshot().unwrap().unwrap().last_included_index,
-        3,
+        index(3),
         "a stale compaction must not replace the stored snapshot"
     );
 }
@@ -400,28 +567,34 @@ fn compact_refuses_snapshots_ahead_of_applied_or_behind_the_stored_one() {
 #[test]
 fn install_snapshot_refuses_a_snapshot_below_the_commit_index() {
     let log = log_with_entries(&[1, 1, 1]);
-    log.advance_commit(2).unwrap();
-    log.advance_applied(1).unwrap();
+    log.advance_commit(index(2)).unwrap();
+    log.advance_applied(index(1)).unwrap();
 
     let stale = log.install_snapshot(LogSnapshot {
-        last_included_index: 1,
-        last_included_term: 1,
-        data: Vec::new(),
+        last_included_index: index(1),
+        last_included_term: term(1),
+        data: Vec::new().into(),
     });
-    assert!(matches!(stale, Err(LogError::InvalidMetadata { .. })));
+    assert!(matches!(
+        stale,
+        Err(LogError::SnapshotBehindCommit {
+            snapshot_index,
+            commit_index,
+        }) if snapshot_index.as_u64() == 1 && commit_index.as_u64() == 2
+    ));
     assert_eq!(log.snapshot().unwrap(), None);
     assert_eq!(
         log.last_index(),
-        3,
+        index(3),
         "a refused installation keeps the existing log"
     );
-    assert_eq!(log.commit_index(), 2);
-    assert_eq!(log.last_applied(), 1);
+    assert_eq!(log.commit_index(), index(2));
+    assert_eq!(log.last_applied(), index(1));
 
     let at_commit = LogSnapshot {
-        last_included_index: 2,
-        last_included_term: 1,
-        data: vec![1, 2],
+        last_included_index: index(2),
+        last_included_term: term(1),
+        data: vec![1, 2].into(),
     };
     log.install_snapshot(at_commit.clone()).unwrap();
 
@@ -429,20 +602,16 @@ fn install_snapshot_refuses_a_snapshot_below_the_commit_index() {
     assert_eq!(log.retained_len(), 0);
     assert_eq!(
         log.last_index(),
-        2,
+        index(2),
         "the suffix after the installed snapshot is discarded"
     );
-    assert_eq!(log.last_term(), 1);
-    assert_eq!(log.commit_index(), 2);
-    assert_eq!(log.last_applied(), 2);
-    assert_eq!(log.term_at(0).unwrap(), Some(0));
-    assert_eq!(
-        log.term_at(1).unwrap(),
-        None,
-        "compacted below the snapshot"
-    );
-    assert_eq!(log.term_at(2).unwrap(), Some(1));
-    assert_eq!(log.term_at(3).unwrap(), None);
-    assert_eq!(log.entry(2).unwrap(), None);
-    assert_eq!(log.entry(3).unwrap(), None);
+    assert_eq!(log.last_term(), term(1));
+    assert_eq!(log.commit_index(), index(2));
+    assert_eq!(log.last_applied(), index(2));
+    assert_eq!(log.term_at(index(0)), Some(Term::default()));
+    assert_eq!(log.term_at(index(1)), None, "compacted below the snapshot");
+    assert_eq!(log.term_at(index(2)), Some(term(1)));
+    assert_eq!(log.term_at(index(3)), None);
+    assert_eq!(log.entry(index(2)), None);
+    assert_eq!(log.entry(index(3)), None);
 }

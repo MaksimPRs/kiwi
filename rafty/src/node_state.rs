@@ -1,5 +1,5 @@
 use crate::cluster::{ClusterConfiguration, ConfigChange};
-use crate::log::{AppendOutcome, CommandLog, LogError, LogIndex, LogSnapshot, Term};
+use crate::log::{AppendOutcome, CommandLog, LogError, LogSnapshot};
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::{ClusterClient, ClusterClientError};
 use crate::storage::{Storage, StorageError};
@@ -12,7 +12,7 @@ use crate::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
-use crate::transport::model::{ClusterMessage, Metadata, NodeAware};
+use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Term};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,8 +50,8 @@ impl std::str::FromStr for NodeId {
 }
 
 pub mod states {
-    use crate::log::Term;
     use crate::node_state::NodeId;
+    use crate::transport::model::Term;
     use std::fmt::Debug;
 
     pub(crate) trait StateOption: Debug + Clone {}
@@ -90,13 +90,16 @@ pub enum NodeStateError {
     #[error("node [{candidate_id}] not found")]
     UnknownCandidate { candidate_id: NodeId },
     #[error("node's term [{local_term}] is greater than request's [{request_term}]")]
-    HeartbeatTermTooLow { local_term: u64, request_term: u64 },
+    HeartbeatTermTooLow {
+        local_term: Term,
+        request_term: Term,
+    },
     #[error("command [{command}] is not supported")]
     UnsupportedCommand { command: &'static str },
     #[error("node [{node_id}] is not the leader")]
     NotLeader { node_id: NodeId },
     #[error("term changed from [{expected}] to [{current}] while the write was in flight")]
-    TermChanged { expected: u64, current: u64 },
+    TermChanged { expected: Term, current: Term },
     #[error("log entry at index [{index}] is missing")]
     MissingLogEntry { index: LogIndex },
     #[error("the leader is already a voter")]
@@ -223,13 +226,13 @@ impl<S: StateOption> State<S> {
         &self.node_id
     }
 
-    pub fn term(&self) -> u64 {
-        self.term.load(Ordering::Relaxed)
+    pub fn term(&self) -> Term {
+        Term::new(self.term.load(Ordering::Relaxed))
     }
 
     /// Raises the shared term to at least `term`, returning the previous value.
     pub(crate) fn raise_term(&self, term: Term) -> Term {
-        self.term.fetch_max(term, Ordering::Relaxed)
+        Term::new(self.term.fetch_max(term.get(), Ordering::Relaxed))
     }
 
     /// Increments the shared role generation and returns the new value.
@@ -289,8 +292,9 @@ impl<S: StateOption> State<S> {
             if applied >= commit {
                 return Ok(());
             }
-            let index = applied + 1;
-            let Some(entry) = self.log.entry(index)? else {
+            let index = applied.next()
+                .ok_or(LogError::IndexOverflow { index: applied })?;
+            let Some(entry) = self.log.entry(index) else {
                 return Err(NodeStateError::MissingLogEntry { index });
             };
             self.storage.apply(&entry.command)?;
@@ -308,17 +312,18 @@ impl<S: StateOption> State<S> {
         let current_snapshot = self
             .log
             .snapshot()?
-            .map(|current| current.last_included_index)
-            .unwrap_or(0);
+            .map_or_default(|current| current.last_included_index);
         let commit_index = self.log.commit_index();
-        if snapshot.last_included_index < commit_index
-            || snapshot.last_included_index < current_snapshot
-        {
-            return Err(NodeStateError::Log(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is older than local commit [{commit_index}] or snapshot [{current_snapshot}]",
-                    snapshot.last_included_index
-                ),
+        if snapshot.last_included_index < commit_index {
+            return Err(NodeStateError::Log(LogError::SnapshotBehindCommit {
+                snapshot_index: snapshot.last_included_index,
+                commit_index,
+            }));
+        }
+        if snapshot.last_included_index < current_snapshot {
+            return Err(NodeStateError::Log(LogError::StaleSnapshot {
+                snapshot_index: snapshot.last_included_index,
+                current_snapshot_index: current_snapshot,
             }));
         }
         let previous = self.storage.snapshot()?;
@@ -343,25 +348,23 @@ impl<S: StateOption> State<S> {
         let current_snapshot = self
             .log
             .snapshot()?
-            .map(|current| current.last_included_index)
-            .unwrap_or(0);
+            .map_or_default(|current| current.last_included_index);
         let applied = self.log.last_applied();
         if applied <= current_snapshot {
             return Ok(None);
         }
         if let Some(threshold) = threshold
-            && applied.saturating_sub(current_snapshot) < threshold
+            && applied.distance_from(current_snapshot).unwrap_or_default() < threshold
         {
             return Ok(None);
         }
-        let Some(term) = self.log.term_at(applied)? else {
+        let Some(term) = self.log.term_at(applied) else {
             return Err(NodeStateError::MissingLogEntry { index: applied });
         };
-        let data = self.storage.snapshot()?;
         let snapshot = LogSnapshot {
             last_included_index: applied,
             last_included_term: term,
-            data,
+            data: self.storage.snapshot()?,
         };
         self.log.compact(snapshot)?;
         Ok(Some(applied))
@@ -380,81 +383,46 @@ impl<S: StateOption> State<S> {
         let snapshot_term = snapshot
             .as_ref()
             .map(|stored| stored.last_included_term)
-            .unwrap_or(0);
+            .unwrap_or_default();
         let leader_last_index = self.log.last_index();
         let leader_last_term = self.log.last_term();
-        let leader_commit = self.log.commit_index();
         let prev_index = request.prev_index;
         let prev_term = request.prev_term;
+        let mut response = LogReplicationResponse {
+            leader_commit: self.log.commit_index(),
+            leader_last_index,
+            leader_last_term,
+            ..Default::default()
+        };
 
         if let Some(stored) = &snapshot
             && (prev_index < stored.last_included_index
                 || (prev_index == stored.last_included_index && prev_term != snapshot_term))
         {
-            return Ok(LogReplicationResponse {
-                success: false,
-                entries: Vec::new(),
-                leader_commit,
-                conflict_index: None,
-                conflict_term: None,
-                leader_last_index,
-                leader_last_term,
-                snapshot: Some(stored.clone()),
-            });
+            response.snapshot = Some(stored.clone());
+            return Ok(response);
         }
 
         if prev_index > leader_last_index {
-            return Ok(LogReplicationResponse {
-                success: false,
-                entries: Vec::new(),
-                leader_commit,
-                conflict_index: Some(leader_last_index),
-                conflict_term: Some(leader_last_term),
-                leader_last_index,
-                leader_last_term,
-                snapshot: None,
-            });
+            response.conflict_index = Some(leader_last_index);
+            response.conflict_term = Some(leader_last_term);
+            return Ok(response);
         }
 
-        let local_term = match self.log.term_at(prev_index)? {
-            Some(term) => term,
-            None => {
-                return Ok(LogReplicationResponse {
-                    success: false,
-                    entries: Vec::new(),
-                    leader_commit,
-                    conflict_index: Some(prev_index),
-                    conflict_term: None,
-                    leader_last_index,
-                    leader_last_term,
-                    snapshot: None,
-                });
-            }
+        let Some(local_term) = self.log.term_at(prev_index) else {
+            response.conflict_index = Some(prev_index);
+            return Ok(response);
         };
         if local_term != prev_term {
-            return Ok(LogReplicationResponse {
-                success: false,
-                entries: Vec::new(),
-                leader_commit,
-                conflict_index: Some(prev_index),
-                conflict_term: Some(local_term),
-                leader_last_index,
-                leader_last_term,
-                snapshot: None,
-            });
+            response.conflict_index = Some(prev_index);
+            response.conflict_term = Some(local_term);
+            return Ok(response);
         }
 
         let entries = self.log.entries_after(prev_index, request.chunk_size)?;
-        Ok(LogReplicationResponse {
-            success: true,
-            entries,
-            leader_commit,
-            conflict_index: None,
-            conflict_term: None,
-            leader_last_index,
-            leader_last_term,
-            snapshot: None,
-        })
+        response.success = true;
+        response.entries = entries;
+        Ok(response)
     }
 
     fn _process_vote(
@@ -468,7 +436,7 @@ impl<S: StateOption> State<S> {
             });
         }
         let proposed_term = request.metadata.term;
-        let current_term = self.term.fetch_max(proposed_term, Ordering::Relaxed);
+        let current_term = Term::new(self.term.fetch_max(proposed_term.get(), Ordering::Relaxed));
         let local_last_term = self.log.last_term();
         let local_last_index = self.log.last_index();
         let candidate_last_term = request.payload.last_term;
@@ -478,19 +446,11 @@ impl<S: StateOption> State<S> {
         let payload = VoteResponse {
             voted: proposed_term > current_term && up_to_date,
         };
-        Ok(ClusterMessage::new(
-            self.node_id.clone(),
-            self.term.load(Ordering::Relaxed),
-            payload,
-        ))
+        Ok(self._construct_msg(payload))
     }
 
     fn _construct_msg<T>(&self, payload: T) -> ClusterMessage<T> {
-        ClusterMessage::new(
-            self.node_id.clone(),
-            self.term.load(Ordering::Relaxed),
-            payload,
-        )
+        ClusterMessage::new(self.node_id.clone(), self.term(), payload)
     }
 
     pub fn cluster_nodes(&self) -> Arc<ClusterClient> {
@@ -509,7 +469,7 @@ impl<S: StateOption> State<S> {
         &self,
         request: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
-        let current_term = self.term.load(Ordering::Relaxed);
+        let current_term = self.term();
         let ack = if request.metadata.term < current_term {
             ConfigurationAck::rejected(
                 self.configuration().index,
@@ -519,11 +479,10 @@ impl<S: StateOption> State<S> {
                 ),
             )
         } else {
-            self.term
-                .fetch_max(request.metadata.term, Ordering::Relaxed);
+            self.term.fetch_max(request.metadata.term.get(), Ordering::Relaxed);
             self.cluster_nodes.install_configuration(request).await
         };
-        ClusterMessage::new(self.node_id.clone(), self.term.load(Ordering::Relaxed), ack)
+        self._construct_msg(ack)
     }
 
     fn _join_response(&self, payload: JoinResponse) -> ClusterMessage<JoinResponse> {
@@ -584,9 +543,10 @@ impl State<Follower> {
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         match command {
             Command::Get(_) => Ok(()),
-            Command::Set(_, _, _)
-            | Command::Update(_, _)
-            | Command::Delete(_, _) => Err(NodeStateError::NotLeader { node_id: self.node_id.clone() }),
+            Command::Update(_, _) => Err(NodeStateError::UnsupportedCommand { command: "Update" }),
+            Command::Set(_, _, _) | Command::Delete(_, _) => Err(NodeStateError::NotLeader {
+                node_id: self.node_id.clone(),
+            }),
         }
     }
 
@@ -607,14 +567,10 @@ impl State<Follower> {
         sender: NodeId,
         proposed_term: Term,
     ) -> Result<(), NodeStateError> {
-        let previous_term = self.term.fetch_max(proposed_term, Ordering::Relaxed);
-        if previous_term > proposed_term {
-            return Err(NodeStateError::HeartbeatTermTooLow {
-                local_term: previous_term,
-                request_term: proposed_term,
-            });
+        let previous_term = Term::new(self.term.fetch_max(proposed_term.get(), Ordering::Relaxed));
+        if proposed_term > previous_term {
+            self.set_leader(sender);
         }
-        self.set_leader(sender);
         Ok(())
     }
 
@@ -627,10 +583,10 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), NodeStateError> {
-        let sender = request.metadata.node_id;
-        let term = request.metadata.term;
-        let payload = request.payload;
+        let Metadata { node_id: sender, term } = request.metadata;
         self.apply_leader_message(sender, term)?;
+
+        let payload = request.payload;
         if self.log.last_index() == payload.last_index && self.log.last_term() == payload.last_term
         {
             let target = payload.commit_index.min(payload.last_index);
@@ -649,7 +605,7 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<ClusterMessage<AppendEntriesResponse>, NodeStateError> {
-        let Metadata { node_id: sender, term, ..} = request.metadata;
+        let Metadata { node_id: sender, term } = request.metadata;
         self.apply_leader_message(sender, term)?;
 
         let payload = request.payload;
@@ -707,10 +663,8 @@ impl State<Candidate> {
     }
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
-        let election_term = self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let request = ClusterMessage::new(
-            self.node_id.clone(),
-            election_term,
+        let election_term = Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
+        let request = self._construct_msg(
             VoteRequest {
                 last_index: self.log.last_index(),
                 last_term: self.log.last_term(),
@@ -728,7 +682,7 @@ impl State<Candidate> {
                 // let it land before committing, then refuse a win that the
                 // node no longer holds.
                 tokio::task::yield_now().await;
-                if self.term.load(Ordering::Relaxed) == election_term {
+                if self.term() == election_term {
                     Ok(self.into_leader())
                 } else {
                     Err(self._into(Follower { leader_id: None }))
@@ -786,16 +740,11 @@ impl State<Leader> {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
             let index = self.log.append(elected_term, command)?;
-            let prev_index = index
-                .checked_sub(1)
-                .ok_or(NodeStateError::MissingLogEntry { index: 0 })?;
-            let prev_term = self
-                .log
-                .term_at(prev_index)?
+            let prev_index = index.checked_sub(1)
+                .ok_or(LogError::IndexOverflow { index })?;
+            let prev_term = self.log.term_at(prev_index)
                 .ok_or(NodeStateError::MissingLogEntry { index: prev_index })?;
-            let entry = self
-                .log
-                .entry(index)?
+            let entry = self.log.entry(index)
                 .ok_or(NodeStateError::MissingLogEntry { index })?;
             let request = AppendEntriesRequest {
                 prev_index,
@@ -884,38 +833,39 @@ impl State<Leader> {
             }));
         }
 
-        if let Some(member) = current.get(&payload.node_id) {
-            if member.address != payload.address {
-                return Ok(self._join_response(JoinResponse::Rejected {
+        match current.get(&payload.node_id) {
+            Some(member) if member.address != payload.address => {
+                Ok(self._join_response(JoinResponse::Rejected {
                     reason: format!(
                         "node [{}] is already a member at [{}]; address changes require remove + add",
                         payload.node_id, member.address
                     ),
-                }));
+                }))
             }
-            return Ok(self._join_response(JoinResponse::Accepted {
+            Some(member) => Ok(self._join_response(JoinResponse::Accepted {
                 leader_id: self.node_id.clone(),
                 configuration: (*current).clone(),
                 voter: member.is_voter(),
-            }));
+            })),
+            None => {
+                let next = self
+                    .cluster_nodes
+                    .change_configuration(
+                        ConfigChange::AddLearner {
+                            node_id: payload.node_id.clone(),
+                            address: payload.address.clone(),
+                        },
+                        self.term(),
+                    )
+                    .await?;
+
+                Ok(self._join_response(JoinResponse::Accepted {
+                    leader_id: self.node_id.clone(),
+                    configuration: (*next).clone(),
+                    voter: false,
+                }))
+            }
         }
-
-        let next = self
-            .cluster_nodes
-            .change_configuration(
-                ConfigChange::AddLearner {
-                    node_id: payload.node_id.clone(),
-                    address: payload.address.clone(),
-                },
-                self.term(),
-            )
-            .await?;
-
-        Ok(self._join_response(JoinResponse::Accepted {
-            leader_id: self.node_id.clone(),
-            configuration: (*next).clone(),
-            voter: false,
-        }))
     }
 
     /// Promotes a caught-up learner to a voter.

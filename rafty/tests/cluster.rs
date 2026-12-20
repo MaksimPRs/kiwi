@@ -9,9 +9,9 @@ use rafty::job::registry::{Control, Job, JobContext};
 use rafty::node_state::NodeId;
 use rafty::node_state::{Node, State, states::Leader};
 use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeError, RemoteNodeFactory};
-use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::membership::{ConfigurationBroadcast, JoinRequest, JoinResponse};
 use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
 use async_trait::async_trait;
@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 fn join_request(cluster: &str, id: &str, addr: &str) -> ClusterMessage<JoinRequest> {
     ClusterMessage::new(
         node_id(id),
-        0,
+        Term::default(),
         JoinRequest::new(cluster_id(cluster), node_id(id), address(addr)),
     )
 }
@@ -67,7 +67,7 @@ async fn leader_admits_a_learner_and_broadcasts_the_configuration() {
         } => {
             assert_eq!(leader_id, node_id("node1"));
             assert!(!voter, "a new node must start as a learner");
-            assert_eq!(configuration.index, 1);
+            assert_eq!(configuration.index, LogIndex::new(1));
             assert!(configuration.is_learner(&node_id("node4")));
             assert_eq!(configuration.voter_count(), 3);
         }
@@ -76,10 +76,10 @@ async fn leader_admits_a_learner_and_broadcasts_the_configuration() {
 
     assert_eq!(peer2.configurations.load(Ordering::SeqCst), 1);
     assert_eq!(peer3.configurations.load(Ordering::SeqCst), 1);
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(client.configuration().index, LogIndex::new(1));
     let history = client.configuration_history().unwrap();
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0].index, 1);
+    assert_eq!(history[0].index, LogIndex::new(1));
 }
 
 #[tokio::test]
@@ -113,7 +113,8 @@ async fn joining_an_existing_member_is_idempotent() {
         } => {
             assert!(!voter);
             assert_eq!(
-                configuration.index, 1,
+                configuration.index,
+                LogIndex::new(1),
                 "no new entry for an existing member"
             );
         }
@@ -133,14 +134,14 @@ async fn a_node_from_another_cluster_is_rejected() {
         .unwrap();
 
     assert!(matches!(response.payload, JoinResponse::Rejected { .. }));
-    assert_eq!(client.configuration().index, 0);
+    assert_eq!(client.configuration().index, LogIndex::default());
 }
 
 #[tokio::test]
 async fn a_follower_redirects_the_joiner_to_its_leader() {
     let configuration = configuration(
         "demo",
-        0,
+        LogIndex::default(),
         &[
             ("node1", "node1:1001", ClusterMember::voter),
             ("node2", "node2:1002", ClusterMember::voter),
@@ -178,7 +179,7 @@ async fn a_follower_redirects_the_joiner_to_its_leader() {
 async fn configuration_change_replicates_and_applies_on_a_follower() {
     let configuration = configuration(
         "demo",
-        0,
+        LogIndex::default(),
         &[
             ("node1", "node1:1001", ClusterMember::voter),
             ("node2", "node2:1002", ClusterMember::voter),
@@ -204,9 +205,9 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
     let next = configuration.applied(&change).unwrap();
     let message = ClusterMessage::new(
         node_id("node3"),
-        4,
+        Term::new(4),
         ConfigurationBroadcast {
-            entry: ConfigurationEntry::new(next.index, 4, change),
+            entry: ConfigurationEntry::new(next.index, Term::new(4), change),
             configuration: next,
         },
     );
@@ -217,24 +218,24 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
         "unexpected rejection: {:?}",
         ack.payload.reason
     );
-    assert_eq!(ack.metadata.term, 4);
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(ack.metadata.term, Term::new(4));
+    assert_eq!(client.configuration().index, LogIndex::new(1));
     assert!(client.configuration().is_learner(&node_id("node4")));
 
     // Retries of the same entry are accepted and do not advance the index.
     let replay = node.apply_configuration(&message).await;
     assert!(replay.payload.is_accepted());
-    assert_eq!(ack.metadata.term, 4);
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(ack.metadata.term, Term::new(4));
+    assert_eq!(client.configuration().index, LogIndex::new(1));
 
     // Skipping an entry is rejected: membership would otherwise miss a change.
     let gap = ClusterMessage::new(
         node_id("node3"),
-        4,
+        Term::new(4),
         ConfigurationBroadcast {
             entry: ConfigurationEntry::new(
-                3,
-                4,
+                LogIndex::new(3),
+                Term::new(4),
                 ConfigChange::Promote {
                     node_id: node_id("node4"),
                 },
@@ -245,7 +246,7 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
     assert!(!node.apply_configuration(&gap).await.payload.is_accepted());
 
     // A message from an older term is rejected without touching membership.
-    let stale = ClusterMessage::new(node_id("node3"), 1, gap.payload.clone());
+    let stale = ClusterMessage::new(node_id("node3"), Term::new(1), gap.payload.clone());
     assert!(!node.apply_configuration(&stale).await.payload.is_accepted());
 }
 
@@ -277,7 +278,7 @@ async fn a_configuration_change_without_a_quorum_is_not_applied() {
         result.is_err(),
         "the leader must not commit without a quorum"
     );
-    assert_eq!(client.configuration().index, 0);
+    assert_eq!(client.configuration().index, LogIndex::default());
     assert!(!client.configuration().contains(&node_id("node4")));
 }
 
@@ -304,7 +305,7 @@ async fn an_unreachable_follower_does_not_defeat_a_formed_quorum() {
         .unwrap();
 
     assert!(matches!(response.payload, JoinResponse::Accepted { .. }));
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(client.configuration().index, LogIndex::new(1));
     assert_eq!(peer2.configurations.load(Ordering::SeqCst), 1);
     assert_eq!(peer3.configurations.load(Ordering::SeqCst), 1);
 }
@@ -372,7 +373,7 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
     let factory = Arc::new(RecordingFactory::default());
     let membership = Arc::new(ClusterMembership::new(configuration(
         "demo",
-        0,
+        LogIndex::default(),
         &[
             ("node1", "node1:1001", ClusterMember::voter),
             ("node2", "node2:1002", ClusterMember::voter),
@@ -407,14 +408,18 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
         1,
         "the learner must receive the configuration that admits it"
     );
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(client.configuration().index, LogIndex::new(1));
 }
 
 #[tokio::test]
 async fn a_node_that_has_not_joined_cannot_form_a_quorum() {
     let client = Arc::new(ClusterClient::with_membership(
         node_id("node4"),
-        Arc::new(ClusterMembership::new(configuration("demo", 0, &[]))),
+        Arc::new(ClusterMembership::new(configuration(
+            "demo",
+            LogIndex::default(),
+            &[],
+        ))),
         Arc::new(DashMap::new()),
         Duration::from_millis(40),
     ));
@@ -426,10 +431,10 @@ async fn a_node_that_has_not_joined_cannot_form_a_quorum() {
             &term,
             ClusterMessage::new(
                 node_id("node4"),
-                1,
+                Term::new(1),
                 VoteRequest {
-                    last_index: 0,
-                    last_term: 0,
+                    last_index: LogIndex::default(),
+                    last_term: Term::default(),
                 },
             ),
         )
@@ -445,7 +450,7 @@ async fn a_node_that_has_not_joined_cannot_form_a_quorum() {
 async fn join_job_installs_the_configuration_returned_by_the_leader() {
     let membership = configuration(
         "demo",
-        0,
+        LogIndex::default(),
         &[
             ("node1", "node1:1001", ClusterMember::voter),
             ("node2", "node2:1002", ClusterMember::voter),
@@ -489,7 +494,7 @@ async fn join_job_installs_the_configuration_returned_by_the_leader() {
     let context = JobContext::detached();
 
     assert_eq!(job.execute(&context).await, Control::Done);
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(client.configuration().index, LogIndex::new(1));
     assert!(client.configuration().is_learner(&node_id("node4")));
     assert_eq!(responder.calls(), 1);
 }
@@ -498,7 +503,7 @@ async fn join_job_installs_the_configuration_returned_by_the_leader() {
 async fn join_job_follows_a_redirect_and_retries_afterwards() {
     let membership = configuration(
         "demo",
-        0,
+        LogIndex::default(),
         &[
             ("node1", "node1:1001", ClusterMember::voter),
             ("node2", "node2:1002", ClusterMember::voter),
@@ -563,12 +568,16 @@ async fn join_job_follows_a_redirect_and_retries_afterwards() {
     assert_eq!(job.execute(&context).await, Control::Done);
     assert_eq!(seed_responder.calls(), 1);
     assert_eq!(leader_responder.calls(), 1);
-    assert_eq!(client.configuration().index, 1);
+    assert_eq!(client.configuration().index, LogIndex::new(1));
 }
 
 #[tokio::test]
 async fn join_job_keeps_retrying_when_every_seed_rejects() {
-    let membership = configuration("demo", 0, &[("node1", "node1:1001", ClusterMember::voter)]);
+    let membership = configuration(
+        "demo",
+        LogIndex::default(),
+        &[("node1", "node1:1001", ClusterMember::voter)],
+    );
     let responder = JoinResponder::new(
         "node1",
         JoinResponse::Rejected {
@@ -600,6 +609,6 @@ async fn join_job_keeps_retrying_when_every_seed_rejects() {
     let context = JobContext::detached();
 
     assert_eq!(job.execute(&context).await, Control::Continue);
-    assert_eq!(client.configuration().index, 0);
+    assert_eq!(client.configuration().index, LogIndex::default());
     assert_eq!(responder.calls(), 1);
 }

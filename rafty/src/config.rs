@@ -17,6 +17,7 @@ use crate::cluster::{
     NodeAddress,
 };
 use crate::node_state::NodeId;
+use crate::transport::model::LogIndex;
 use crate::transport::model::membership::JoinRequest;
 use crate::validation::{Unvalidated, Valid};
 use serde::{Deserialize, Deserializer, de};
@@ -179,7 +180,7 @@ impl Config {
         } else {
             Vec::new()
         };
-        ClusterConfiguration::new(self.cluster_id.clone(), 0, members)
+        ClusterConfiguration::new(self.cluster_id.clone(), LogIndex::default(), members)
     }
 
     /// The membership this node starts with. See [`Config::initial_configuration`].
@@ -507,7 +508,7 @@ config:
         assert_eq!(config.initial_configuration().unwrap().voter_count(), 0);
 
         let client = cluster_client(&config, DashMap::new()).unwrap();
-        assert_eq!(client.configuration().index, 0);
+        assert_eq!(client.configuration().index, LogIndex::default());
         assert_eq!(client.configuration().voter_count(), 0);
     }
 

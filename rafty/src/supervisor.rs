@@ -20,7 +20,7 @@ use crate::job::heartbeat_polling::HeartbeatPollingJob;
 use crate::job::log_replication::LogReplicationJob;
 use crate::job::registry::{JobContext, JobKey, JobRegistry};
 use crate::job::snapshot::SnapshotJob;
-use crate::log::{AppendOutcome, CommandLog, LogError, LogIndex, Term};
+use crate::log::{AppendOutcome, CommandLog, LogError};
 use crate::node_state::{Node, NodeId, NodeStateError, State, states::Follower};
 use crate::remote_node::ClusterClient;
 use crate::transport::model::common::HeartbeatRequest;
@@ -28,12 +28,12 @@ use crate::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
-use crate::transport::model::{ClusterMessage, Metadata};
+use crate::transport::model::{ClusterMessage, LogIndex, Metadata, Term};
 use arc_swap::ArcSwap;
 use log::warn;
 use std::ops::Mul;
 use std::range::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard};
@@ -72,11 +72,36 @@ pub(crate) enum ElectionOutcome {
     NotFollower,
 }
 
+enum AppendEntriesPath {
+    Follower {
+        changed: bool,
+        stale_term: bool,
+        leader_is_sender: bool,
+    },
+    StepDown,
+}
+
+struct AppendEntriesOutcome {
+    follower: State<Follower>,
+    response: ClusterMessage<AppendEntriesResponse>,
+    path: AppendEntriesPath,
+}
+
 /// A failure in a supervised state transition or inbound RPC.
 #[derive(Debug, Error)]
 pub enum SupervisorError {
     #[error("request's heartbeat term {request_term} is lower than node's term {local_term}")]
-    StaleHeartbeat { request_term: u64, local_term: u64 },
+    StaleHeartbeat {
+        request_term: Term,
+        local_term: Term,
+    },
+    #[error(
+        "leader confirmed entries that no longer match at [{conflict_index}] term [{conflict_term}]"
+    )]
+    UnexpectedAppendRejection {
+        conflict_index: LogIndex,
+        conflict_term: Term,
+    },
     #[error(transparent)]
     Node(#[from] NodeStateError),
     #[error(transparent)]
@@ -91,6 +116,7 @@ pub struct NodeSupervisor {
     cluster_nodes: Arc<ClusterClient>,
     log: Arc<dyn CommandLog>,
     config: Arc<NodeConfig>,
+    weak_self: Weak<Self>,
     /// Synchronizes every writer of `node`.
     transition: Mutex<()>,
 }
@@ -102,15 +128,20 @@ impl NodeSupervisor {
         config: Arc<NodeConfig>,
         cluster_nodes: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak_self| Self {
             node,
             job_registry: jobs,
             cluster_nodes,
             log,
             config,
+            weak_self: weak_self.clone(),
             transition: Mutex::new(()),
-        }
+        })
+    }
+
+    fn weak_self(&self) -> Weak<Self> {
+        self.weak_self.clone()
     }
 
     pub fn load(&self) -> Arc<Node> {
@@ -122,7 +153,7 @@ impl NodeSupervisor {
     /// For a follower this is the election countdown; for a leader it is the
     /// heartbeat job. The snapshot threshold job is started in every role.
     /// Starting twice replaces the previous run.
-    pub async fn start(self: &Arc<Self>) -> Result<(), SupervisorError> {
+    pub async fn start(&self) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
         let current = self.load();
 
@@ -151,7 +182,7 @@ impl NodeSupervisor {
     ///
     /// This is the demotion path that does not need a heartbeat: a leader can
     /// yield the role without another node having to claim it.
-    pub async fn step_down(self: &Arc<Self>, leader_id: NodeId) -> Result<(), SupervisorError> {
+    pub async fn step_down(&self, leader_id: NodeId) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
         let current = self.load();
 
@@ -185,7 +216,7 @@ impl NodeSupervisor {
     /// observes a higher term steps down to a leaderless follower before it
     /// answers; a vote for the node's own term is denied.
     pub async fn process_vote(
-        self: &Arc<Self>,
+        &self,
         request: ClusterMessage<VoteRequest>,
     ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
         let _guard = self.transition.lock().await;
@@ -195,17 +226,21 @@ impl NodeSupervisor {
         match &*node {
             Node::Follower(follower) => Ok(follower.process_vote(request)?),
             Node::Candidate(candidate) if request_term > candidate.term() => {
-                let follower = candidate.clone().into_follower_without_leader();
-                let response = follower.process_vote(request)?;
-                self.install_follower(follower, &_guard).await;
-                Ok(response)
+                self.process_vote_after_step_down(
+                    candidate.clone().into_follower_without_leader(),
+                    request,
+                    &_guard,
+                )
+                .await
             }
             Node::Candidate(candidate) => Ok(candidate.process_vote(request)?),
             Node::Leader(leader) if request_term > leader.term() => {
-                let follower = leader.clone().into_follower_without_leader();
-                let response = follower.process_vote(request)?;
-                self.install_follower(follower, &_guard).await;
-                Ok(response)
+                self.process_vote_after_step_down(
+                    leader.clone().into_follower_without_leader(),
+                    request,
+                    &_guard,
+                )
+                .await
             }
             Node::Leader(leader) => Ok(ClusterMessage::new(
                 leader.node_id().clone(),
@@ -213,6 +248,17 @@ impl NodeSupervisor {
                 VoteResponse { voted: false },
             )),
         }
+    }
+
+    async fn process_vote_after_step_down(
+        &self,
+        follower: State<Follower>,
+        request: ClusterMessage<VoteRequest>,
+        _guard: &MutexGuard<'_, ()>,
+    ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
+        let response = follower.process_vote(request)?;
+        self.install_follower(follower, _guard).await;
+        Ok(response)
     }
 
     /// Handles an inbound heartbeat for every role.
@@ -232,14 +278,16 @@ impl NodeSupervisor {
     /// countdown. Everything else takes the transition lock and updates the
     /// state.
     pub async fn process_heartbeat(
-        self: &Arc<Self>,
+        &self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), SupervisorError> {
         let node = self.load();
         Self::reject_stale(&node, &request.metadata)?;
 
         if let Node::Follower(follower) = &*node
-            && self.heartbeat_is_steady(follower, &request) && Arc::ptr_eq(&node, &self.load()) {
+            && self.heartbeat_is_steady(follower, &request)
+            && Arc::ptr_eq(&node, &self.load())
+        {
             self.reset_or_start_countdown();
             return Ok(());
         }
@@ -248,7 +296,7 @@ impl NodeSupervisor {
     }
 
     async fn process_heartbeat_locked(
-        self: &Arc<Self>,
+        &self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), SupervisorError> {
         let _guard = self.transition.lock().await;
@@ -256,7 +304,7 @@ impl NodeSupervisor {
         Self::reject_stale(&node, &request.metadata)?;
         let sender = request.metadata.node_id.clone();
 
-        match &*node {
+        let mut follower = match &*node {
             Node::Follower(follower) => {
                 let before_term = follower.term();
                 let before_leader = follower.leader_id();
@@ -264,8 +312,8 @@ impl NodeSupervisor {
                 let outcome = updated.process_heartbeat(request.clone());
                 let stale_term =
                     matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
-                let changed =
-                    updated.term() != before_term || updated.leader_id().as_ref() != before_leader.as_ref();
+                let changed = updated.term() != before_term
+                    || updated.leader_id().as_ref() != before_leader.as_ref();
                 if changed {
                     self.commit_follower(updated, &_guard);
                 } else if !stale_term {
@@ -277,20 +325,14 @@ impl NodeSupervisor {
                     }
                 }
                 outcome?;
+                return Ok(());
             }
-            Node::Candidate(candidate) => {
-                let mut follower = candidate.clone().into_follower(sender);
-                let outcome = follower.process_heartbeat(request);
-                self.install_follower(follower, &_guard).await;
-                outcome?;
-            }
-            Node::Leader(leader) => {
-                let mut follower = leader.clone().into_follower(sender);
-                let outcome = follower.process_heartbeat(request);
-                self.install_follower(follower, &_guard).await;
-                outcome?;
-            }
-        }
+            Node::Candidate(candidate) => candidate.clone().into_follower(sender),
+            Node::Leader(leader) => leader.clone().into_follower(sender),
+        };
+        let outcome = follower.process_heartbeat(request);
+        self.install_follower(follower, &_guard).await;
+        outcome?;
         Ok(())
     }
 
@@ -305,7 +347,7 @@ impl NodeSupervisor {
     /// sender as the leader for the current term; only a lower term is
     /// rejected.
     pub async fn process_append_entries(
-        self: &Arc<Self>,
+        &self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> ClusterMessage<AppendEntriesResponse> {
         let _guard = self.transition.lock().await;
@@ -313,95 +355,80 @@ impl NodeSupervisor {
         let local_id = node.node_id().clone();
         let local_term = node.term();
         if request.metadata.term < local_term {
-            return ClusterMessage::new(
-                local_id,
-                local_term,
-                AppendEntriesResponse {
-                    success: false,
-                    conflict_index: None,
-                    conflict_term: None,
-                },
-            );
+            return ClusterMessage::new(local_id, local_term, AppendEntriesResponse::default());
         }
-        let sender = request.metadata.node_id.clone();
 
-        match &*node {
-            Node::Follower(follower) => {
-                let before_term = follower.term();
-                let before_leader = follower.leader_id().cloned();
-                let mut updated = follower.clone();
-                let outcome = updated.process_append_entries(request.clone());
-                let stale_term =
-                    matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
-                let response = match outcome {
-                    Ok(response) => response,
-                    Err(error) => {
-                        warn!("[append entries] request from [{sender}] rejected: {error}");
-                        ClusterMessage::new(
-                            updated.node_id().clone(),
-                            updated.term(),
-                            AppendEntriesResponse {
-                                success: false,
-                                conflict_index: None,
-                                conflict_term: None,
-                            },
-                        )
-                    }
-                };
-                let changed =
-                    updated.term() != before_term || updated.leader_id() != before_leader.as_ref();
+        let AppendEntriesOutcome {
+            follower,
+            response,
+            path,
+        } = self.process_append_entries_request(&node, request);
+        match path {
+            AppendEntriesPath::Follower {
+                changed,
+                stale_term,
+                leader_is_sender,
+            } => {
                 if changed {
-                    self.commit_follower(updated, &_guard);
+                    self.commit_follower(follower, &_guard);
                 } else if !stale_term {
                     self.reset_or_start_countdown();
-                    if !response.success && updated.leader_id() == Some(&sender) {
-                        self.start_replication_if_idle(&updated);
+                    if !response.success && leader_is_sender {
+                        self.start_replication_if_idle(&follower);
                     }
                 }
-                response
             }
-            Node::Candidate(candidate) => {
-                let mut follower = candidate.clone().into_follower(sender);
-                let outcome = follower.process_append_entries(request);
-                let response = match outcome {
-                    Ok(response) => response,
-                    Err(error) => {
-                        warn!("[append entries] request rejected while stepping down: {error}");
-                        ClusterMessage::new(
-                            follower.node_id().clone(),
-                            follower.term(),
-                            AppendEntriesResponse {
-                                success: false,
-                                conflict_index: None,
-                                conflict_term: None,
-                            },
-                        )
-                    }
-                };
+            AppendEntriesPath::StepDown => {
                 self.install_follower(follower, &_guard).await;
-                response
             }
-            Node::Leader(leader) => {
-                let mut follower = leader.clone().into_follower(sender);
-                let outcome = follower.process_append_entries(request);
-                let response = match outcome {
-                    Ok(response) => response,
-                    Err(error) => {
-                        warn!("[append entries] request rejected while stepping down: {error}");
-                        ClusterMessage::new(
-                            follower.node_id().clone(),
-                            follower.term(),
-                            AppendEntriesResponse {
-                                success: false,
-                                conflict_index: None,
-                                conflict_term: None,
-                            },
-                        )
-                    }
-                };
-                self.install_follower(follower, &_guard).await;
-                response
+        }
+        response
+    }
+
+    fn process_append_entries_request(
+        &self,
+        node: &Node,
+        request: ClusterMessage<AppendEntriesRequest>,
+    ) -> AppendEntriesOutcome {
+        let sender = request.metadata.node_id.clone();
+        let (mut follower, before) = match node {
+            Node::Follower(follower) => (
+                follower.clone(),
+                Some((follower.term(), follower.leader_id().cloned())),
+            ),
+            Node::Candidate(candidate) => (candidate.clone().into_follower(sender.clone()), None),
+            Node::Leader(leader) => (leader.clone().into_follower(sender.clone()), None),
+        };
+        let outcome = follower.process_append_entries(request);
+        let stale_term = matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
+        let response = match outcome {
+            Ok(response) => response,
+            Err(error) => {
+                if before.is_some() {
+                    warn!("[append entries] request from [{sender}] rejected: {error}");
+                } else {
+                    warn!("[append entries] request rejected while stepping down: {error}");
+                }
+                ClusterMessage::new(
+                    follower.node_id().clone(),
+                    follower.term(),
+                    AppendEntriesResponse::default(),
+                )
             }
+        };
+        let path = match before {
+            Some((before_term, before_leader)) => AppendEntriesPath::Follower {
+                changed: follower.term() != before_term
+                    || follower.leader_id() != before_leader.as_ref(),
+                stale_term,
+                leader_is_sender: follower.leader_id() == Some(&sender),
+            },
+            None => AppendEntriesPath::StepDown,
+        };
+        AppendEntriesOutcome {
+            follower,
+            response,
+            path,
         }
     }
 
@@ -413,7 +440,7 @@ impl NodeSupervisor {
     /// returns a failure carrying its current term and log bounds so the caller
     /// learns that it must look elsewhere.
     pub async fn handle_log_request(
-        self: &Arc<Self>,
+        &self,
         request: ClusterMessage<LogReplicationRequest>,
     ) -> ClusterMessage<LogReplicationResponse> {
         let _guard = self.transition.lock().await;
@@ -427,30 +454,20 @@ impl NodeSupervisor {
         }
 
         if request_term > local_term {
-            match &*node {
+            let follower = match &*node {
                 Node::Follower(follower) => {
                     let raised = follower.clone();
                     raised.raise_term(request_term);
                     self.reset_or_start_countdown();
                     return self.log_failure_response(raised.node_id().clone(), raised.term());
                 }
-                Node::Candidate(candidate) => {
-                    let follower = candidate.clone().into_follower_without_leader();
-                    follower.raise_term(request_term);
-                    let response =
-                        self.log_failure_response(follower.node_id().clone(), follower.term());
-                    self.install_follower(follower, &_guard).await;
-                    return response;
-                }
-                Node::Leader(leader) => {
-                    let follower = leader.clone().into_follower_without_leader();
-                    follower.raise_term(request_term);
-                    let response =
-                        self.log_failure_response(follower.node_id().clone(), follower.term());
-                    self.install_follower(follower, &_guard).await;
-                    return response;
-                }
-            }
+                Node::Candidate(candidate) => candidate.clone().into_follower_without_leader(),
+                Node::Leader(leader) => leader.clone().into_follower_without_leader(),
+            };
+            follower.raise_term(request_term);
+            let response = self.log_failure_response(follower.node_id().clone(), follower.term());
+            self.install_follower(follower, &_guard).await;
+            return response;
         }
 
         match &*node {
@@ -516,20 +533,15 @@ impl NodeSupervisor {
         follower: &State<Follower>,
         request: &ClusterMessage<HeartbeatRequest>,
     ) -> bool {
-        if request.metadata.term != follower.term()
-            || follower.leader_id() != Some(&request.metadata.node_id)
-        {
-            return false;
-        }
-        if self.log.last_index() != request.last_index || self.log.last_term() != request.last_term
-        {
-            return false;
-        }
-        let commit = self.log.commit_index();
-        if request.commit_index.min(request.last_index) > commit {
-            return false;
-        }
-        self.log.last_applied() >= commit
+        request.metadata.term == follower.term()
+            && follower.leader_id() == Some(&request.metadata.node_id)
+            && self.log.last_index() == request.last_index
+            && self.log.last_term() == request.last_term
+            && {
+                let commit = self.log.commit_index();
+                request.commit_index.min(request.last_index) <= commit
+                    && self.log.last_applied() >= commit
+            }
     }
 
     /// Sends one heartbeat if this node is still the leader.
@@ -549,7 +561,7 @@ impl NodeSupervisor {
     /// On success the node is a leader and the heartbeat job is running. On
     /// failure the node is a follower again. The countdown job is the caller and
     /// is deliberately absent from the stop list: it survives both outcomes
-    pub(crate) async fn run_election(self: &Arc<Self>) -> ElectionOutcome {
+    pub(crate) async fn run_election(&self) -> ElectionOutcome {
         let _guard = self.transition.lock().await;
         let current = self.load();
         let Node::Follower(follower) = &*current else {
@@ -589,11 +601,7 @@ impl NodeSupervisor {
     /// All the changes have already been applied to `follower`, a detached clone,
     /// so the stop cannot kill work the message started. The commit runs after
     /// the stop and is what starts the follower's work.
-    async fn install_follower(
-        self: &Arc<Self>,
-        follower: State<Follower>,
-        _guard: &MutexGuard<'_, ()>,
-    ) {
+    async fn install_follower(&self, follower: State<Follower>, _guard: &MutexGuard<'_, ()>) {
         self.stop_jobs(&[
             JobKey::HeartbeatPooling,
             JobKey::LogReplication,
@@ -603,7 +611,7 @@ impl NodeSupervisor {
         self.commit_follower(follower, _guard);
     }
 
-    fn commit_follower(self: &Arc<Self>, follower: State<Follower>, _guard: &MutexGuard<()>) {
+    fn commit_follower(&self, follower: State<Follower>, _guard: &MutexGuard<()>) {
         follower.bump_role_generation();
         self.node.store(Arc::new(Node::Follower(follower.clone())));
         self.ensure_snapshot_job();
@@ -616,15 +624,15 @@ impl NodeSupervisor {
     /// The round is bound to the leader it dials, so starting a new one replaces
     /// any round in progress: `register_and_start` fences the old context and
     /// aborts its driver.
-    fn start_replication(self: &Arc<Self>, follower: &State<Follower>) {
+    fn start_replication(&self, follower: &State<Follower>) {
         let Some(leader_id) = follower.leader_id().cloned() else {
             return;
         };
-        let replication = LogReplicationJob::new(Arc::downgrade(self), leader_id);
+        let replication = LogReplicationJob::new(self.weak_self(), leader_id);
         self.job_registry.register_and_start(Arc::new(replication));
     }
 
-    fn start_replication_if_idle(self: &Arc<Self>, follower: &State<Follower>) {
+    fn start_replication_if_idle(&self, follower: &State<Follower>) {
         if self.job_registry.is_running(JobKey::LogReplication) {
             return;
         }
@@ -639,7 +647,7 @@ impl NodeSupervisor {
     /// the request was in flight. The loop stops on no progress, on the leader's
     /// snapshot boundary, or when the log matches the leader.
     pub(crate) async fn catch_up(
-        self: &Arc<Self>,
+        &self,
         context: &JobContext,
         leader_id: &NodeId,
     ) -> Result<(), SupervisorError> {
@@ -664,7 +672,7 @@ impl NodeSupervisor {
                     let index = self.log.last_index();
                     let term = self
                         .log
-                        .term_at(index)?
+                        .term_at(index)
                         .ok_or(NodeStateError::MissingLogEntry { index })?;
                     (index, term)
                 }
@@ -748,12 +756,10 @@ impl NodeSupervisor {
                         conflict_index,
                         conflict_term,
                     } => {
-                        return Err(LogError::InvalidMetadata {
-                            reason: format!(
-                                "leader confirmed entries that no longer match at [{conflict_index}] term [{conflict_term}]"
-                            ),
-                        }
-                        .into());
+                        return Err(SupervisorError::UnexpectedAppendRejection {
+                            conflict_index,
+                            conflict_term,
+                        });
                     }
                 };
                 let target = payload.leader_commit.min(last_matched);
@@ -801,7 +807,7 @@ impl NodeSupervisor {
                 let next_index = conflict_index.saturating_sub(1);
                 let next_term = self
                     .log
-                    .term_at(next_index)?
+                    .term_at(next_index)
                     .ok_or(NodeStateError::MissingLogEntry { index: next_index })?;
                 probe = Some((next_index, next_term));
                 drop(_guard);
@@ -823,8 +829,7 @@ impl NodeSupervisor {
             .snapshot()
             .ok()
             .flatten()
-            .map(|snapshot| snapshot.last_included_index)
-            .unwrap_or(0);
+            .map_or_default(|snapshot| snapshot.last_included_index);
         (last_index, last_term, snapshot_index)
     }
 
@@ -839,7 +844,7 @@ impl NodeSupervisor {
         }
     }
 
-    fn reset_or_start_countdown(self: &Arc<Self>) {
+    fn reset_or_start_countdown(&self) {
         if self.job_registry.is_running(JobKey::ElectionCountdown) {
             self.job_registry.reset(JobKey::ElectionCountdown);
         } else {
@@ -847,29 +852,29 @@ impl NodeSupervisor {
         }
     }
 
-    fn start_countdown(self: &Arc<Self>) {
+    fn start_countdown(&self) {
         let job = Arc::new(ElectionCountdownJob::with_timeout_range(
             self.config.election_timeout,
-            Arc::downgrade(self),
+            self.weak_self(),
         ));
         self.job_registry.register_and_start(job);
     }
 
-    fn start_heartbeat(self: &Arc<Self>) {
+    fn start_heartbeat(&self) {
         let job = Arc::new(HeartbeatPollingJob::new(
             self.config.heartbeat_period,
-            Arc::downgrade(self),
+            self.weak_self(),
         ));
         self.job_registry.register_and_start(job);
     }
 
-    fn ensure_snapshot_job(self: &Arc<Self>) {
+    fn ensure_snapshot_job(&self) {
         if self.job_registry.is_running(JobKey::Snapshot) {
             return;
         }
         let job = Arc::new(SnapshotJob::new(
             self.config.snapshot_interval,
-            Arc::downgrade(self),
+            self.weak_self(),
         ));
         self.job_registry.register_and_start(job);
     }

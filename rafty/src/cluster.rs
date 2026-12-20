@@ -14,6 +14,7 @@
 //! received from the leader.
 
 use crate::node_state::NodeId;
+use crate::transport::model::{LogIndex, Term};
 use crate::validation::{Unvalidated, Valid, ValidateWith};
 use arc_swap::ArcSwap;
 use http::uri::Authority;
@@ -262,18 +263,18 @@ pub enum ConfigurationError {
 /// The full membership of a cluster at a given configuration index.
 ///
 /// The index is the Raft log index of the entry that produced this configuration.
-/// Bootstrap configuration has index `0`.
+/// Bootstrap configuration has index `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfiguration {
     pub cluster_id: ClusterId,
-    pub index: u64,
+    pub index: LogIndex,
     pub members: HashMap<NodeId, ClusterMember>,
 }
 
 impl ClusterConfiguration {
     pub fn new(
         cluster_id: ClusterId,
-        index: u64,
+        index: LogIndex,
         members: impl IntoIterator<Item = ClusterMember>,
     ) -> Result<Valid<Self>, ConfigurationError> {
         let mut by_id = HashMap::new();
@@ -391,10 +392,7 @@ impl ConfigChange {
     ) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
         self.validate_with(current.as_ref())?;
         let mut next = current.into_inner();
-        next.index = next
-            .index
-            .checked_add(1)
-            .ok_or(ConfigurationError::IndexOverflow)?;
+        next.index = next.index.next().ok_or(ConfigurationError::IndexOverflow)?;
         match self {
             ConfigChange::AddLearner { node_id, address } => {
                 next.members.insert(
@@ -450,13 +448,13 @@ impl ConfigurationChangePlan {
 /// index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigurationEntry {
-    pub index: u64,
-    pub term: u64,
+    pub index: LogIndex,
+    pub term: Term,
     pub change: ConfigChange,
 }
 
 impl ConfigurationEntry {
-    pub fn new(index: u64, term: u64, change: ConfigChange) -> Self {
+    pub fn new(index: LogIndex, term: Term, change: ConfigChange) -> Self {
         Self {
             index,
             term,
@@ -527,11 +525,11 @@ pub enum MembershipError {
     },
     #[error("refusing stale configuration snapshot: index {snapshot_index} < {current_index}")]
     StaleSnapshot {
-        snapshot_index: u64,
-        current_index: u64,
+        snapshot_index: LogIndex,
+        current_index: LogIndex,
     },
     #[error("configuration entry gap: got index {got}, expected {expected}")]
-    EntryGap { got: u64, expected: u64 },
+    EntryGap { got: LogIndex, expected: LogIndex },
     #[error(transparent)]
     Configuration(#[from] ConfigurationError),
     #[error(transparent)]
@@ -637,10 +635,14 @@ impl ClusterMembership {
         if entry.index <= current.index {
             return Ok(current);
         }
-        if entry.index != current.index + 1 {
+        let expected = current
+            .index
+            .next()
+            .ok_or(ConfigurationError::IndexOverflow)?;
+        if entry.index != expected {
             return Err(MembershipError::EntryGap {
                 got: entry.index,
-                expected: current.index + 1,
+                expected,
             });
         }
         let next = current.validated_plan(&entry.change)?;
@@ -668,7 +670,7 @@ mod tests {
     fn three_voters() -> Valid<ClusterConfiguration> {
         ClusterConfiguration::new(
             cluster_id(),
-            0,
+            LogIndex::default(),
             [
                 ClusterMember::voter(id("node1"), address("node1:1001")),
                 ClusterMember::voter(id("node2"), address("node2:1002")),
@@ -687,7 +689,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(next.index, 1);
+        assert_eq!(next.index, LogIndex::new(1));
         assert_eq!(next.voter_count(), 3);
         assert!(next.is_learner(&id("node4")));
     }
@@ -714,7 +716,7 @@ mod tests {
     fn removing_the_last_voter_is_rejected() {
         let single = ClusterConfiguration::new(
             cluster_id(),
-            0,
+            LogIndex::default(),
             [ClusterMember::voter(id("node1"), address("node1:1001"))],
         )
         .unwrap();
@@ -756,7 +758,7 @@ mod tests {
         };
 
         let plan = current.validated_plan(&change).unwrap();
-        assert_eq!(plan.configuration().index, 1);
+        assert_eq!(plan.configuration().index, LogIndex::new(1));
         assert!(plan.configuration().is_learner(&id("node4")));
         assert_eq!(plan.into_configuration(), current.applied(&change).unwrap());
     }
@@ -780,8 +782,8 @@ mod tests {
     fn membership_ignores_replayed_entries_and_rejects_gaps() {
         let membership = ClusterMembership::new(three_voters());
         let entry = ConfigurationEntry::new(
-            1,
-            3,
+            LogIndex::new(1),
+            Term::new(3),
             ConfigChange::AddLearner {
                 node_id: id("node4"),
                 address: address("node4:1004"),
@@ -790,21 +792,19 @@ mod tests {
 
         membership.apply(entry.clone()).unwrap();
         membership.apply(entry).unwrap();
-        assert_eq!(membership.configuration().index, 1);
+        assert_eq!(membership.configuration().index, LogIndex::new(1));
 
         let gap = ConfigurationEntry::new(
-            3,
-            3,
+            LogIndex::new(3),
+            Term::new(3),
             ConfigChange::Promote {
                 node_id: id("node4"),
             },
         );
         assert!(matches!(
             membership.apply(gap),
-            Err(MembershipError::EntryGap {
-                got: 3,
-                expected: 2
-            })
+            Err(MembershipError::EntryGap { got, expected })
+                if got == LogIndex::new(3) && expected == LogIndex::new(2)
         ));
     }
 
@@ -823,8 +823,8 @@ mod tests {
         let journal = Arc::new(InMemoryConfigurationJournal::default());
         let membership = ClusterMembership::with_journal(three_voters(), journal.clone());
         let entry = ConfigurationEntry::new(
-            1,
-            2,
+            LogIndex::new(1),
+            Term::new(2),
             ConfigChange::AddLearner {
                 node_id: id("node4"),
                 address: address("node4:1004"),

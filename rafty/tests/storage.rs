@@ -87,7 +87,9 @@ fn get_and_update_are_rejected_as_storage_commands() {
     ));
     assert!(get_error.to_string().contains("Get"));
 
-    let update_error = storage.apply(&Command::Update(Utc::now())).unwrap_err();
+    let update_error = storage
+        .apply(&Command::Update(Key::new("greeting"), Utc::now()))
+        .unwrap_err();
     assert!(matches!(
         update_error,
         StorageError::UnsupportedCommand { command: "Update" }

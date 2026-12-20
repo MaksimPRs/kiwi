@@ -11,7 +11,7 @@ use crate::transport::model::membership::{
     ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
-use crate::transport::model::{ClusterMessage, NodeAware};
+use crate::transport::model::{ClusterMessage, LogIndex, NodeAware, Term};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dashmap::mapref::multiple::RefMulti;
@@ -68,7 +68,7 @@ pub trait LeaderClient: Debug + Send + Sync {
             req.node_id().clone(),
             req.metadata.term,
             ConfigurationAck::rejected(
-                0,
+                LogIndex::default(),
                 "configuration replication is not supported by this transport",
             ),
         )
@@ -234,9 +234,12 @@ impl ClusterClient {
             .chain(std::iter::once(node_id.clone()))
             .map(|id| ClusterMember::voter(id.clone(), NodeAddress::placeholder(&id)));
 
-        let configuration =
-            ClusterConfiguration::new(ClusterId::new("anonymous").expect("static"), 0, members)
-                .expect("in-memory cluster configuration is valid");
+        let configuration = ClusterConfiguration::new(
+            ClusterId::new("anonymous").expect("static"),
+            LogIndex::default(),
+            members,
+        )
+        .expect("in-memory cluster configuration is valid");
         Self::with_membership(
             node_id,
             Arc::new(ClusterMembership::new(configuration)),
@@ -325,7 +328,7 @@ impl ClusterClient {
         self.broadcast_call_quorum(
             &request,
             async |node, req| node.candidate_client.ask_for_vote(req).await,
-            |resp| resp.voted && term.load(Ordering::Relaxed) == resp.metadata.term,
+            |resp| resp.voted && Term::new(term.load(Ordering::Relaxed)) == resp.metadata.term,
         )
         .await
         .map(|_| ())
@@ -413,13 +416,18 @@ impl ClusterClient {
         if broadcast.entry.index <= current.index {
             return ConfigurationAck::accepted(current.index);
         }
-        if broadcast.entry.index != current.index + 1 {
+        let Some(expected) = current.index.next() else {
+            return ConfigurationAck::rejected(
+                current.index,
+                ConfigurationError::IndexOverflow.to_string(),
+            );
+        };
+        if broadcast.entry.index != expected {
             return ConfigurationAck::rejected(
                 current.index,
                 format!(
-                    "configuration entry gap: got index {}, expected {}",
-                    broadcast.entry.index,
-                    current.index + 1
+                    "configuration entry gap: got index {}, expected {expected}",
+                    broadcast.entry.index
                 ),
             );
         }
@@ -452,7 +460,7 @@ impl ClusterClient {
     pub async fn change_configuration(
         &self,
         change: ConfigChange,
-        term: u64,
+        term: Term,
     ) -> Result<Arc<ClusterConfiguration>, ClusterClientError> {
         let guard = self.begin_config_change()?;
 

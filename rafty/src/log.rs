@@ -7,16 +7,13 @@
 //! the entries after the snapshot boundary.
 
 use crate::transport::model::command::Command;
+use crate::transport::model::{LogIndex, Term};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use thiserror::Error;
-
-/// A Raft term (leader epoch).
-pub type Term = u64;
-
-/// A 1-based log position. `0` means "no entry" (`term_at(0) == 0`).
-pub type LogIndex = u64;
 
 /// One replicated command at a fixed log position and leader term.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,7 +30,9 @@ pub struct LogEntry {
 pub struct LogSnapshot {
     pub last_included_index: LogIndex,
     pub last_included_term: Term,
-    pub data: Vec<u8>,
+    /// Immutable bytes, so cloning a snapshot or serving it does not copy the
+    /// materialized state.
+    pub data: Arc<[u8]>,
 }
 
 /// The result of verifying the prefix of an [`CommandLog::append_entries`] call.
@@ -62,13 +61,60 @@ pub enum LogError {
         index: LogIndex,
         commit_index: LogIndex,
     },
-    #[error("invalid log metadata: {reason}")]
-    InvalidMetadata { reason: String },
     #[error("entries are not contiguous: expected index [{expected}], got [{actual}]")]
     NonContiguousEntries {
         expected: LogIndex,
         actual: LogIndex,
     },
+    #[error("log index overflow after [{index}]")]
+    IndexOverflow { index: LogIndex },
+    #[error("commit index cannot decrease from [{current}] to [{requested}]")]
+    CommitIndexDecrease {
+        current: LogIndex,
+        requested: LogIndex,
+    },
+    #[error("commit index [{index}] exceeds last index [{last_index}]")]
+    CommitAheadOfLog {
+        index: LogIndex,
+        last_index: LogIndex,
+    },
+    #[error("applied index cannot decrease from [{current}] to [{requested}]")]
+    AppliedIndexDecrease {
+        current: LogIndex,
+        requested: LogIndex,
+    },
+    #[error("applied index [{index}] exceeds commit index [{commit_index}]")]
+    AppliedAheadOfCommit {
+        index: LogIndex,
+        commit_index: LogIndex,
+    },
+    #[error(
+        "snapshot index [{snapshot_index}] is older than stored snapshot [{current_snapshot_index}]"
+    )]
+    StaleSnapshot {
+        snapshot_index: LogIndex,
+        current_snapshot_index: LogIndex,
+    },
+    #[error("snapshot index [{snapshot_index}] is above last applied [{last_applied}]")]
+    SnapshotAheadOfApplied {
+        snapshot_index: LogIndex,
+        last_applied: LogIndex,
+    },
+    #[error(
+        "snapshot term [{snapshot_term}] does not match log term [{log_term}] at index [{index}]"
+    )]
+    SnapshotTermMismatch {
+        index: LogIndex,
+        snapshot_term: Term,
+        log_term: Term,
+    },
+    #[error("snapshot index [{snapshot_index}] is below commit index [{commit_index}]")]
+    SnapshotBehindCommit {
+        snapshot_index: LogIndex,
+        commit_index: LogIndex,
+    },
+    #[error("log has no entry at index [{index}]")]
+    MissingEntry { index: LogIndex },
 }
 
 impl LogError {
@@ -94,13 +140,15 @@ pub trait CommandLog: Debug + Send + Sync {
     /// Term of the last entry, or the snapshot term when the log is empty.
     fn last_term(&self) -> Term;
 
-    /// `0` for index `0`; the snapshot term at the snapshot boundary; `None`
-    /// for a compacted index or an index above `last_index`.
-    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError>;
+    /// The default [`Term`] for the default [`LogIndex`]; the snapshot term at
+    /// the snapshot boundary; `None` for a compacted index or an index above
+    /// `last_index`.
+    fn term_at(&self, index: LogIndex) -> Option<Term>;
 
-    /// `None` for index `0`, the snapshot boundary, and compacted or absent
-    /// indices.
-    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError>;
+    /// `None` for the default [`LogIndex`], the snapshot boundary, and
+    /// compacted or absent indices. The entry is owned: an implementation may
+    /// need to release its internal lock before returning.
+    fn entry(&self, index: LogIndex) -> Option<LogEntry>;
 
     /// Entries with index strictly greater than `from`, at most `limit`, in order.
     ///
@@ -131,7 +179,8 @@ pub trait CommandLog: Debug + Send + Sync {
     fn commit_index(&self) -> LogIndex;
 
     /// Advances the commit index monotonically. It must not exceed `last_index`
-    /// or drop below `last_applied`.
+    /// or decrease; the maintained `last_applied <= commit_index` invariant
+    /// also keeps it at or above `last_applied`.
     fn advance_commit(&self, index: LogIndex) -> Result<(), LogError>;
 
     /// The highest applied index.
@@ -173,8 +222,7 @@ impl LogState {
     fn base(&self) -> LogIndex {
         self.snapshot
             .as_ref()
-            .map(|snapshot| snapshot.last_included_index)
-            .unwrap_or(0)
+            .map_or_default(|snapshot| snapshot.last_included_index)
     }
 
     fn last_index(&self) -> LogIndex {
@@ -189,145 +237,153 @@ impl LogState {
             .last()
             .map(|entry| entry.term)
             .or_else(|| self.snapshot.as_ref().map(|s| s.last_included_term))
-            .unwrap_or(0)
+            .unwrap_or_default()
     }
 
     fn term_at(&self, index: LogIndex) -> Option<Term> {
-        if index == 0 {
-            return Some(0);
+        if index.is_none() {
+            return Some(Term::default());
         }
         let base = self.base();
 
-        if let Some(snapshot) = &self.snapshot {
-            if index < base {
-                return None;
-            } else if index == base {
-                return Some(snapshot.last_included_term);
-            }
+        if let Some(snapshot) = &self.snapshot
+            && index <= base
+        {
+            return (index == base).then_some(snapshot.last_included_term);
         }
         if index > self.last_index() {
             return None;
         }
-        let position = usize::try_from(index.checked_sub(base)?.checked_sub(1)?).ok()?;
+        let position = usize::try_from(index.distance_from(base)?.checked_sub(1)?).ok()?;
         self.entries.get(position).map(|entry| entry.term)
     }
 
     fn entry(&self, index: LogIndex) -> Option<&LogEntry> {
-        if index == 0 {
-            return None;
-        }
         let base = self.base();
-        if self.snapshot.is_some() && index <= base {
+        if index.is_none()
+            || index > self.last_index()
+            || (index <= base && self.snapshot.is_some()) {
             return None;
         }
-        if index > self.last_index() {
-            return None;
-        }
-        let position = usize::try_from(index.checked_sub(base)?.checked_sub(1)?).ok()?;
+        let position = usize::try_from(index.distance_from(base)?.checked_sub(1)?).ok()?;
         self.entries.get(position)
     }
 
-    fn check_prefix(&self, prev_index: LogIndex, prev_term: Term) -> Result<(), (LogIndex, Term)> {
+    fn prefix_conflict(
+        &self,
+        prev_index: LogIndex,
+        prev_term: Term,
+    ) -> Result<Option<(LogIndex, Term)>, LogError> {
         if let Some(snapshot) = &self.snapshot
             && prev_index < snapshot.last_included_index
         {
-            return Err((snapshot.last_included_index, snapshot.last_included_term));
+            return Ok(Some((
+                snapshot.last_included_index,
+                snapshot.last_included_term,
+            )));
         }
-        if prev_index == 0 {
-            return if prev_term == 0 { Ok(()) } else { Err((0, 0)) };
+        if prev_index.is_none() {
+            return Ok((prev_term != Term::default()).then_some(Default::default()));
         }
         if prev_index > self.last_index() {
-            return Err((self.last_index(), self.last_term()));
+            return Ok(Some((self.last_index(), self.last_term())));
         }
-        match self.term_at(prev_index) {
-            Some(term) if term == prev_term => Ok(()),
-            Some(term) => Err((prev_index, term)),
-            None => Err((
-                self.base(),
-                self.snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.last_included_term)
-                    .unwrap_or(0),
-            )),
-        }
+        let local_term = self
+            .term_at(prev_index)
+            .ok_or(LogError::MissingEntry { index: prev_index })?;
+        Ok((local_term != prev_term).then_some((prev_index, local_term)))
     }
 
-    // TODO Way too complex function. Need to simplify it
-    fn append_entries(
-        &mut self,
-        prev_index: LogIndex,
-        prev_term: Term,
-        entries: Vec<LogEntry>,
-    ) -> Result<AppendOutcome, LogError> {
-        if let Err((conflict_index, conflict_term)) = self.check_prefix(prev_index, prev_term) {
-            return Ok(AppendOutcome::Rejected {
-                conflict_index,
-                conflict_term,
-            });
-        }
-
-        let mut expected = prev_index
-            .checked_add(1)
-            .ok_or_else(|| LogError::InvalidMetadata {
-                reason: format!("log index overflow after [{prev_index}]"),
-            })?;
-        for entry in &entries {
+    /// Checks that the incoming batch is consecutive after `prev_index`, and
+    /// returns the last index covered by the matched prefix and the batch.
+    fn validate_entries(prev_index: LogIndex, entries: &[LogEntry]) -> Result<LogIndex, LogError> {
+        let mut expected = prev_index;
+        for entry in entries {
+            expected = expected
+                .next()
+                .ok_or(LogError::IndexOverflow { index: expected })?;
             if entry.index != expected {
                 return Err(LogError::NonContiguousEntries {
                     expected,
                     actual: entry.index,
                 });
             }
-            expected = expected
-                .checked_add(1)
-                .ok_or_else(|| LogError::InvalidMetadata {
-                    reason: format!("log index overflow after [{}]", entry.index),
-                })?;
         }
+        Ok(expected)
+    }
 
-        let last_index = self.last_index();
-        let mut append_from = None;
-        for (position, entry) in entries.iter().enumerate() {
-            if entry.index <= last_index {
-                let existing = self.term_at(entry.index)
-                    .ok_or_else(|| LogError::InvalidMetadata {
-                        reason: format!(
-                            "entry at index [{}] is unexpectedly missing",
-                            entry.index
-                        ),
-                    })?;
-                if existing != entry.term {
-                    if entry.index <= self.commit_index {
-                        return Err(LogError::CommittedTruncation {
-                            index: entry.index,
-                            commit_index: self.commit_index,
-                        });
-                    }
-                    append_from = Some(position);
-                    break;
-                }
-            } else {
-                append_from = Some(position);
-                break;
+    /// Plans the suffix replacement without mutating the log. All fallible
+    /// checks happen here, under the same lock as the mutation.
+    fn merge_plan(
+        &self,
+        prev_index: LogIndex,
+        entries: &[LogEntry],
+    ) -> Result<MergePlan, LogError> {
+        let start = self
+            .entries
+            .partition_point(|entry| entry.index <= prev_index);
+        let overlap = entries.len().min(self.entries.len() - start);
+
+        for position in 0..overlap {
+            if self.entries[start + position].term == entries[position].term {
+                continue;
             }
+            let index = entries[position].index;
+            if index <= self.commit_index {
+                return Err(LogError::CommittedTruncation {
+                    index,
+                    commit_index: self.commit_index,
+                });
+            }
+            return Ok(MergePlan {
+                append_from: position,
+                truncate_to: Some(start + position),
+            });
         }
 
-        if let Some(position) = append_from {
-            let from_index = entries[position].index;
-            let keep = self
-                .entries
-                .partition_point(|entry| entry.index < from_index);
+        Ok(MergePlan {
+            append_from: overlap,
+            truncate_to: None,
+        })
+    }
+
+    fn apply_merge(&mut self, plan: MergePlan, entries: Vec<LogEntry>) {
+        if let Some(keep) = plan.truncate_to {
             self.entries.truncate(keep);
             self.entries.shrink_to_fit();
-            self.entries.extend(entries[position..].iter().cloned());
+        }
+        self.entries
+            .extend(entries.into_iter().skip(plan.append_from));
+    }
+
+    fn append_entries(
+        &mut self,
+        prev_index: LogIndex,
+        prev_term: Term,
+        entries: Vec<LogEntry>,
+    ) -> Result<AppendOutcome, LogError> {
+        if let Some((conflict_index, conflict_term)) =
+            self.prefix_conflict(prev_index, prev_term)?
+        {
+            return Ok(AppendOutcome::Rejected {
+                conflict_index,
+                conflict_term,
+            });
         }
 
-        let last_matched_index = entries
-            .last()
-            .map(|entry| entry.index)
-            .unwrap_or(prev_index);
+        let last_matched_index = Self::validate_entries(prev_index, &entries)?;
+        let plan = self.merge_plan(prev_index, &entries)?;
+        self.apply_merge(plan, entries);
         Ok(AppendOutcome::Accepted { last_matched_index })
     }
+}
+
+struct MergePlan {
+    /// Position in the incoming batch from which entries are appended.
+    append_from: usize,
+    /// Length to truncate the retained suffix to before appending, if the
+    /// incoming batch conflicts with an existing uncommitted suffix.
+    truncate_to: Option<usize>,
 }
 
 /// The reference in-memory [`CommandLog`].
@@ -341,9 +397,7 @@ pub struct InMemoryCommandLog {
 
 impl InMemoryCommandLog {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, LogState> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Number of retained entries since the snapshot boundary.
@@ -357,12 +411,9 @@ impl InMemoryCommandLog {
 impl CommandLog for InMemoryCommandLog {
     fn append(&self, term: Term, command: Command) -> Result<LogIndex, LogError> {
         let mut state = self.lock_state();
-        let index = state
-            .last_index()
-            .checked_add(1)
-            .ok_or_else(|| LogError::InvalidMetadata {
-                reason: "log index overflow".to_owned(),
-            })?;
+        let index = state.last_index().next().ok_or(LogError::IndexOverflow {
+            index: state.last_index(),
+        })?;
         state.entries.push(LogEntry {
             index,
             term,
@@ -379,12 +430,12 @@ impl CommandLog for InMemoryCommandLog {
         self.lock_state().last_term()
     }
 
-    fn term_at(&self, index: LogIndex) -> Result<Option<Term>, LogError> {
-        Ok(self.lock_state().term_at(index))
+    fn term_at(&self, index: LogIndex) -> Option<Term> {
+        self.lock_state().term_at(index)
     }
 
-    fn entry(&self, index: LogIndex) -> Result<Option<LogEntry>, LogError> {
-        Ok(self.lock_state().entry(index).cloned())
+    fn entry(&self, index: LogIndex) -> Option<LogEntry> {
+        self.lock_state().entry(index).cloned()
     }
 
     fn entries_after(&self, from: LogIndex, limit: usize) -> Result<Vec<LogEntry>, LogError> {
@@ -392,13 +443,8 @@ impl CommandLog for InMemoryCommandLog {
         if from < state.base() {
             return Err(LogError::UnavailableIndex { index: from });
         }
-        Ok(state
-            .entries
-            .iter()
-            .filter(|entry| entry.index > from)
-            .take(limit)
-            .cloned()
-            .collect())
+        let start = state.entries.partition_point(|entry| entry.index <= from);
+        Ok(state.entries[start..].iter().take(limit).cloned().collect())
     }
 
     fn append_entries(
@@ -419,14 +465,6 @@ impl CommandLog for InMemoryCommandLog {
                 commit_index: state.commit_index,
             });
         }
-        if index < state.base() {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "cannot truncate below the snapshot boundary [{}]",
-                    state.base()
-                ),
-            });
-        }
         if index >= state.last_index() {
             return Ok(());
         }
@@ -443,27 +481,15 @@ impl CommandLog for InMemoryCommandLog {
     fn advance_commit(&self, index: LogIndex) -> Result<(), LogError> {
         let mut state = self.lock_state();
         if index < state.commit_index {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "commit index cannot decrease from [{}] to [{index}]",
-                    state.commit_index
-                ),
+            return Err(LogError::CommitIndexDecrease {
+                current: state.commit_index,
+                requested: index,
             });
         }
         if index > state.last_index() {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "commit index [{index}] exceeds last index [{}]",
-                    state.last_index()
-                ),
-            });
-        }
-        if index < state.last_applied {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "commit index [{index}] is below last applied [{}]",
-                    state.last_applied
-                ),
+            return Err(LogError::CommitAheadOfLog {
+                index,
+                last_index: state.last_index(),
             });
         }
         state.commit_index = index;
@@ -476,23 +502,9 @@ impl CommandLog for InMemoryCommandLog {
 
     fn advance_applied(&self, index: LogIndex) -> Result<(), LogError> {
         let mut state = self.lock_state();
-        if index < state.last_applied {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "applied index cannot decrease from [{}] to [{index}]",
-                    state.last_applied
-                ),
-            });
+        if index >= state.last_applied && index <= state.commit_index {
+            state.last_applied = index;
         }
-        if index > state.commit_index {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "applied index [{index}] exceeds commit index [{}]",
-                    state.commit_index
-                ),
-            });
-        }
-        state.last_applied = index;
         Ok(())
     }
 
@@ -505,49 +517,31 @@ impl CommandLog for InMemoryCommandLog {
         let current_snapshot_index = state
             .snapshot
             .as_ref()
-            .map(|current| current.last_included_index)
-            .unwrap_or(0);
+            .map_or_default(|current| current.last_included_index);
         if snapshot.last_included_index < current_snapshot_index {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is older than the stored snapshot [{}]",
-                    snapshot.last_included_index, current_snapshot_index
-                ),
+            return Err(LogError::StaleSnapshot {
+                snapshot_index: snapshot.last_included_index,
+                current_snapshot_index,
             });
         }
         if snapshot.last_included_index > state.last_applied {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is above last applied [{}]",
-                    snapshot.last_included_index, state.last_applied
-                ),
-            });
-        }
-        if snapshot.last_included_index > state.last_index() {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is above last index [{}]",
-                    snapshot.last_included_index,
-                    state.last_index()
-                ),
+            return Err(LogError::SnapshotAheadOfApplied {
+                snapshot_index: snapshot.last_included_index,
+                last_applied: state.last_applied,
             });
         }
         match state.term_at(snapshot.last_included_index) {
             Some(term) if term == snapshot.last_included_term => {}
             Some(term) => {
-                return Err(LogError::InvalidMetadata {
-                    reason: format!(
-                        "snapshot term [{}] does not match log term [{term}] at index [{}]",
-                        snapshot.last_included_term, snapshot.last_included_index
-                    ),
+                return Err(LogError::SnapshotTermMismatch {
+                    index: snapshot.last_included_index,
+                    snapshot_term: snapshot.last_included_term,
+                    log_term: term,
                 });
             }
             None => {
-                return Err(LogError::InvalidMetadata {
-                    reason: format!(
-                        "log has no term at snapshot index [{}]",
-                        snapshot.last_included_index
-                    ),
+                return Err(LogError::MissingEntry {
+                    index: snapshot.last_included_index,
                 });
             }
         }
@@ -565,25 +559,10 @@ impl CommandLog for InMemoryCommandLog {
 
     fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), LogError> {
         let mut state = self.lock_state();
-        let current_snapshot_index = state
-            .snapshot
-            .as_ref()
-            .map(|current| current.last_included_index)
-            .unwrap_or(0);
         if snapshot.last_included_index < state.commit_index {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is below commit index [{}]",
-                    snapshot.last_included_index, state.commit_index
-                ),
-            });
-        }
-        if snapshot.last_included_index < current_snapshot_index {
-            return Err(LogError::InvalidMetadata {
-                reason: format!(
-                    "snapshot index [{}] is older than the stored snapshot [{}]",
-                    snapshot.last_included_index, current_snapshot_index
-                ),
+            return Err(LogError::SnapshotBehindCommit {
+                snapshot_index: snapshot.last_included_index,
+                commit_index: state.commit_index,
             });
         }
         let index = snapshot.last_included_index;

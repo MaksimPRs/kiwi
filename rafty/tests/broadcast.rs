@@ -2,10 +2,10 @@
 
 mod support;
 
-use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
 use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
 use std::sync::Arc;
@@ -16,11 +16,11 @@ use tokio::time::timeout;
 fn heartbeat(from: &str) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
-        1,
+        Term::new(1),
         HeartbeatRequest {
-            last_index: 0,
-            last_term: 0,
-            commit_index: 0,
+            last_index: LogIndex::default(),
+            last_term: Term::default(),
+            commit_index: LogIndex::default(),
         },
     )
 }
@@ -28,12 +28,12 @@ fn heartbeat(from: &str) -> ClusterMessage<HeartbeatRequest> {
 fn append_request(from: &str) -> ClusterMessage<AppendEntriesRequest> {
     ClusterMessage::new(
         node_id(from),
-        1,
+        Term::new(1),
         AppendEntriesRequest {
-            prev_index: 0,
-            prev_term: 0,
+            prev_index: LogIndex::default(),
+            prev_term: Term::default(),
             entries: Vec::new(),
-            leader_commit: 0,
+            leader_commit: LogIndex::default(),
         },
     )
 }
@@ -41,10 +41,10 @@ fn append_request(from: &str) -> ClusterMessage<AppendEntriesRequest> {
 fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
     ClusterMessage::new(
         node_id(from),
-        term,
+        Term::new(term),
         VoteRequest {
-            last_index: 0,
-            last_term: 0,
+            last_index: LogIndex::default(),
+            last_term: Term::default(),
         },
     )
 }
@@ -231,10 +231,10 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    prev_index: 0,
-                    prev_term: 0,
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),
@@ -258,10 +258,10 @@ async fn ask_for_log_fails_for_an_unknown_node() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    prev_index: 0,
-                    prev_term: 0,
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),
@@ -284,10 +284,10 @@ async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    prev_index: 0,
-                    prev_term: 0,
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),
