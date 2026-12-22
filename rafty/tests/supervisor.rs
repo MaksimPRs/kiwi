@@ -8,7 +8,7 @@ use rafty::job::registry::JobKey;
 use rafty::log::{CommandLog, LogEntry};
 use rafty::node_state::Node;
 use rafty::storage::Storage;
-use rafty::supervisor::{NodeConfig, SupervisorError};
+use rafty::supervisor::{NodeConfig, SupervisorError, Transition};
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
@@ -119,6 +119,48 @@ fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
 
 fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
     heartbeat_at(from, term, 0, 0, 0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_transition_lock_serializes_supervisor_writes() {
+    let jobs = test_registry();
+    let client = cluster_client("node1", &[]);
+    let log: Arc<dyn CommandLog> = FakeLog::empty();
+    let state = follower_state(
+        "node1",
+        Arc::clone(&log),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
+    let transition = Arc::new(tokio::sync::Mutex::new(Transition));
+    let (supervisor, jobs, _handle) = harness_with_transition(
+        Node::Follower(state),
+        jobs,
+        config(PERIOD, HEARTBEAT_PERIOD),
+        client,
+        log,
+        Arc::clone(&transition),
+    );
+
+    let guard = transition.lock().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            supervisor.step_down(node_id("leader"))
+        )
+        .await
+        .is_err(),
+        "a supervisor write must wait for the transition lock"
+    );
+    assert_eq!(expect_follower(&supervisor.load()).leader_id(), None);
+
+    drop(guard);
+    supervisor.step_down(node_id("leader")).await.unwrap();
+    assert_eq!(
+        expect_follower(&supervisor.load()).leader_id(),
+        Some(&node_id("leader"))
+    );
+    jobs.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

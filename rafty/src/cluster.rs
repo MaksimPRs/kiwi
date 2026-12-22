@@ -492,8 +492,10 @@ pub trait ConfigurationJournal: Debug + Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct InMemoryConfigurationJournal {
-    entries: Mutex<Vec<ConfigurationEntry>>,
+    entries: Mutex<JournalEntries>,
 }
+
+type JournalEntries = Vec<ConfigurationEntry>;
 
 impl ConfigurationJournal for InMemoryConfigurationJournal {
     fn record(&self, entry: ConfigurationEntry) -> Result<(), JournalError> {

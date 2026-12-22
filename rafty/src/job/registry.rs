@@ -135,13 +135,15 @@ struct Running {
     handle: JoinHandle<()>,
 }
 
+type RetiredJobs = Vec<(JobKey, JoinHandle<()>)>;
+
 #[derive(Debug)]
 pub struct JobRegistry {
     registered_jobs: DashMap<JobKey, Arc<dyn Job>>,
     running_jobs: DashMap<JobKey, Running>,
     /// Handles of runs fenced by `start`, kept only so [`JobRegistry::stop`]
     /// and [`JobRegistry::shutdown`] can wait for them.
-    retired_jobs: Mutex<Vec<(JobKey, JoinHandle<()>)>>,
+    retired_jobs: Mutex<RetiredJobs>,
     next_generation: AtomicU64,
     executor: Executor,
 }
@@ -164,7 +166,7 @@ impl JobRegistry {
         Self {
             registered_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
             running_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
-            retired_jobs: Mutex::new(Vec::new()),
+            retired_jobs: Mutex::default(),
             next_generation: AtomicU64::new(0),
             executor,
         }
@@ -304,7 +306,7 @@ impl JobRegistry {
             .into_iter()
             .partition(|(key, _)| job_key.is_none_or(|wanted| *key == wanted));
         *retired = rest;
-        // drop(retired);
+        drop(retired);
         matching.into_iter().map(|(_, handle)| handle).collect()
     }
 

@@ -240,7 +240,7 @@ async fn a_term_change_during_replication_prevents_commit() {
 }
 
 #[tokio::test]
-async fn a_same_term_step_down_during_replication_prevents_commit() {
+async fn a_step_down_during_replication_advances_the_term_and_prevents_commit() {
     let fixture = leader_with(Behavior::delayed(Duration::from_millis(20)), long_config()).await;
     let leader = expect_leader(&fixture.handle.load());
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
@@ -255,8 +255,18 @@ async fn a_same_term_step_down_during_replication_prevents_commit() {
     let error = push
         .await
         .expect("push task panicked")
-        .expect_err("a leader replaced at the same term must not commit");
-    assert!(matches!(error, NodeStateError::NotLeader { .. }));
+        .expect_err("a demoted leader must not commit an in-flight write");
+    assert!(matches!(
+        error,
+        NodeStateError::TermChanged { expected, current }
+            if expected == Term::new(1) && current == Term::new(2)
+    ));
+    let follower = expect_follower(&fixture.handle.load());
+    assert_eq!(
+        follower.term(),
+        Term::new(2),
+        "a leader step-down must advance the shared term"
+    );
     assert_eq!(fixture.log.last_index(), LogIndex::new(1));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
     assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
@@ -715,10 +725,15 @@ async fn a_stale_append_does_not_change_the_log_and_a_higher_term_advances_the_t
 }
 
 #[rstest]
-#[case::same_term(Term::new(1))]
-#[case::higher_term(Term::new(5))]
+#[case::same_term(Term::new(1), false, Term::new(2), None)]
+#[case::higher_term(Term::new(5), true, Term::new(5), Some("new-leader"))]
 #[tokio::test]
-async fn an_append_entries_push_steps_a_leader_down(#[case] request_term: Term) {
+async fn an_append_entries_push_steps_a_leader_down(
+    #[case] request_term: Term,
+    #[case] expected_success: bool,
+    #[case] expected_term: Term,
+    #[case] expected_leader: Option<&str>,
+) {
     let fixture = leader_fixture().await;
 
     let response = fixture
@@ -735,19 +750,20 @@ async fn an_append_entries_push_steps_a_leader_down(#[case] request_term: Term) 
         ))
         .await;
 
-    assert!(response.payload.success);
-    assert_eq!(response.metadata.term, request_term);
+    assert_eq!(response.payload.success, expected_success);
+    assert_eq!(response.metadata.term, expected_term);
     let node = fixture.handle.load();
     let follower = expect_follower(&node);
-    assert_eq!(follower.term(), request_term);
-    assert_eq!(follower.leader_id(), Some(&node_id("new-leader")));
+    assert_eq!(follower.term(), expected_term);
+    let expected_leader = expected_leader.map(node_id);
+    assert_eq!(follower.leader_id(), expected_leader.as_ref());
     assert!(!fixture.jobs.is_running(JobKey::HeartbeatPooling));
 
     fixture.jobs.shutdown().await;
 }
 
 #[tokio::test]
-async fn a_same_term_heartbeat_steps_a_leader_down() {
+async fn a_same_term_heartbeat_demotes_a_leader_and_advances_the_term() {
     let fixture = leader_fixture().await;
     assert!(is_leader(&fixture.handle.load()));
 
@@ -764,8 +780,16 @@ async fn a_same_term_heartbeat_steps_a_leader_down() {
         .unwrap();
 
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(follower.term(), Term::new(1));
-    assert_eq!(follower.leader_id(), Some(&node_id("node2")));
+    assert_eq!(
+        follower.term(),
+        Term::new(2),
+        "a leader demotion must advance the term"
+    );
+    assert_eq!(
+        follower.leader_id(),
+        None,
+        "the same-term sender is not a leader for the new term"
+    );
 
     fixture.jobs.shutdown().await;
 }
@@ -2150,7 +2174,11 @@ async fn a_stepped_down_leader_rejects_a_write_before_appending() {
         .unwrap();
 
     let error = leader.push(set("alpha", 1)).await.unwrap_err();
-    assert!(matches!(error, NodeStateError::NotLeader { .. }));
+    assert!(matches!(
+        error,
+        NodeStateError::TermChanged { expected, current }
+            if expected == Term::new(1) && current == Term::new(2)
+    ));
     assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.log.last_index(), LogIndex::new(0));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(0));

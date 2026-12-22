@@ -38,6 +38,7 @@ flowchart LR
 
     subgraph Core["rafty"]
         Supervisor["NodeSupervisor<br/>role transitions · inbound RPCs · snapshots"]
+        Runtime["NodeRuntime<br/>shared handles · transition lock"]
         Handle["Shared node handle<br/>ArcSwap Node"]
         State["Typed state<br/>Follower / Candidate / Leader"]
         Log["CommandLog trait<br/>indexed entries · commit/apply · snapshot"]
@@ -53,9 +54,9 @@ flowchart LR
 
     Caller -->|"match on Node role"| Handle
     Caller -->|"heartbeat · vote · append · log request · snapshot"| Supervisor
-    Supervisor -->|"commit state, stop/start jobs"| Handle
-    Supervisor --> Jobs
-    Supervisor -->|"injects itself into the catch-up round"| Replication
+    Supervisor -->|"inbound RPCs · explicit transitions"| Handle
+    Supervisor -->|"start/stop role jobs"| Jobs
+    Supervisor -->|"shared handles · transition lock"| Runtime
     Handle --> State
     State --> Log
     State --> Store
@@ -64,12 +65,18 @@ flowchart LR
     Jobs --> Heartbeat
     Jobs --> Replication
     Jobs --> Snapshot
-    Election -->|"run_election"| Supervisor
-    Heartbeat -->|"send_heartbeat"| Supervisor
-    Snapshot -->|"maybe_snapshot"| Supervisor
+    Runtime --> Handle
+    Runtime --> Log
+    Runtime --> Cluster
+    Election -->|"election transitions"| Handle
+    Election -->|"starts heartbeat"| Heartbeat
+    Election -->|"ensures snapshot"| Snapshot
+    Heartbeat -->|"reads leader · sends heartbeat"| Handle
+    Snapshot -->|"thresholded snapshot"| Handle
     Cluster --> Remote
     Remote --> Peers["Peer RPC clients<br/>Candidate / Follower / Leader"]
-    Replication -->|"catch_up"| Supervisor
+    Replication -->|"reads log · commits/applies"| Log
+    Replication -->|"asks for log"| Cluster
 ```
 
 ### Roles and typed states
@@ -110,13 +117,14 @@ stateDiagram-v2
     Follower --> Candidate: election timeout / into_candidate()
     Candidate --> Leader: start_election() wins a quorum
     Candidate --> Follower: election rejected or timed out
-    Leader --> Follower: heartbeat / append / log request / explicit step_down(leader_id)
+    Leader --> Follower: higher- or equal-term message / explicit step_down(leader_id)
     Follower --> Follower: heartbeat / append entries / catch-up replication
     note right of Leader
-        NodeSupervisor steps a leader down on an
-        equal or newer-term heartbeat or append.
-        The raw State API still requires an
-        explicit transition.
+        NodeSupervisor steps a leader down on a
+        newer-term heartbeat or append. An equal-term
+        leader message advances the term and installs
+        a leaderless follower. Explicit step_down on a
+        leader also advances the term.
     end note
     note right of Follower
         A steady-state heartbeat (same term and
@@ -129,13 +137,24 @@ A node is always constructed as a `Follower`; the other states are reached throu
 The transition consumes `self` and returns the next typed state, reusing the same `node_id`, shared
 `term`, `log`, `storage`, and `cluster client`.
 
-`State::into_*` is a pure value conversion. A transition becomes visible only when
-`NodeSupervisor` commits it to the `ArcSwap`; the supervisor then stops the jobs of the old role and
-starts the jobs of the new one. Stale states (clones taken before the commit) can still be converted,
-but they cannot rewrite the job set. A committed role transition also increments a shared role
-generation, so a leader that was replaced — even at the same term — cannot commit an in-flight write.
+`State::into_*` is a pure value conversion. A transition becomes visible only when its writer
+commits it to the `ArcSwap` under the shared transition lock. Inbound operations and explicit
+transitions are handled by `NodeSupervisor`; the built-in jobs own their own transitions, including
+the election attempt. The writer stops the jobs of the old role before committing the new state
+and starts the new role's jobs after it. Stale states (clones taken before the commit) can still be
+converted, but they cannot rewrite the job set. Every leader demotion advances the shared term:
+`step_down`, an equal-term leader message, and a higher-term message each raise it. An in-flight
+leader write therefore fails its term check and cannot commit after the demotion.
 
-Role changes and writes to the shared node are serialized by the supervisor's transition mutex.
+Role changes and writes to the shared node are serialized by one transition mutex.
+`NodeSupervisor` and the built-in jobs share it through the crate-private `NodeRuntime`.
+Every mutex has a named payload type: the public `Transition` marker for node transitions,
+and domain-specific marker or state structs for the other locks.
+Helpers that require one of these locks to be held already receive its guard by reference,
+so an unlocked call cannot pass type checking. The witness belongs at the boundary that relies on
+the protected invariant; a synchronous helper reachable only through that boundary does not need
+a second copy of the guard. Starting or resetting the countdown job needs no transition guard:
+the job takes that lock itself before it acts.
 Inbound heartbeats are not all equal: `process_heartbeat` validates the term once without the lock
 (a heartbeat older than the local term is rejected for every role), then picks a path. A
 steady-state follower heartbeat — same term, sender already recorded as leader, `(last_index,
@@ -217,45 +236,46 @@ An election works as follows:
   installed. If the node adopted a higher term in the meantime, the win is discarded and the
   candidate steps back to a follower instead of leading a term it never won.
 - Inbound vote requests are handled by `NodeSupervisor::process_vote`, which takes the transition
-  lock. A vote that arrives while an election is in flight waits for that election to be committed,
-  then is answered against the role it installed: a winning candidate becomes leader and steps down
-  to a follower for the higher term in the same transition sequence. This is what makes the term
-  check above deterministic rather than a race that the caller has to win.
+  lock shared with `ElectionCountdownJob`. A vote that arrives while an election is in flight waits
+  for that election to be committed, then is answered against the role it installed: a winning
+  candidate becomes leader and steps down to a follower for the higher term in the same transition
+  sequence. This is what makes the term check above deterministic rather than a race that the
+  caller has to win.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Timer as ElectionCountdownJob
-    participant Supervisor as NodeSupervisor
+    participant Runtime as NodeRuntime
     participant Handle as Node handle
     participant Candidate as Candidate state
     participant Cluster as ClusterClient
     participant Peers as Remote peers
 
-    Timer->>Supervisor: run_election()
-    Supervisor->>Supervisor: lock transition
-    Supervisor->>Handle: commit Candidate
-    Supervisor->>Candidate: start_election()
+    Timer->>Runtime: lock transition
+    Timer->>Handle: commit Candidate
+    Timer->>Candidate: start_election()
     Candidate->>Candidate: term += 1
     Candidate->>Cluster: ask_for_vote(VoteRequest { last_index, last_term })
     Cluster->>Peers: broadcast with per-call timeout
     Peers-->>Cluster: VoteResponse
     Cluster-->>Candidate: quorum reached or error
-    Candidate-->>Supervisor: leader or recovered follower
+    Candidate-->>Timer: leader or recovered follower
     alt quorum reached
-        Supervisor->>Handle: commit Leader
-        Supervisor->>Supervisor: start HeartbeatPollingJob
+        Timer->>Handle: commit Leader
+        Timer->>Runtime: start HeartbeatPollingJob
         Timer-->>Timer: Control::Done
     else rejected or timed out
-        Supervisor->>Handle: commit Follower
+        Timer->>Handle: commit Follower
         Timer-->>Timer: Control::Continue (same run)
     end
 ```
 
 The timeout that triggers an election is owned by `ElectionCountdownJob`, not by the state
 machine. Its delay is redrawn from a range on every reset (`AfterQuiet` trigger), which is how
-split votes are reduced. The job asks `NodeSupervisor` to run the transition, so the job never
-replaces the shared node itself.
+split votes are reduced. When the timeout fires, the job locks the transition mutex, installs and
+runs the candidate itself, and commits either the leader or recovered follower. The supervisor
+does not run elections on the job's behalf.
 
 ### Heartbeats, replication and commit propagation
 
@@ -268,45 +288,49 @@ rules, then decides what to do:
   differs does not advance commit; the supervisor starts (or keeps) the follower catch-up round.
   Being behind, ahead with an uncommitted suffix, or having a different term at the same index all
   count as a mismatch.
-- A candidate or leader receiving a valid equal-or-newer heartbeat steps down to a follower
-  following the sender and resets its countdown.
+- A candidate receiving a valid equal-or-newer heartbeat steps down to a follower following the
+  sender and resets its countdown. A leader receiving a newer-term heartbeat steps down to a
+  follower following the sender. A leader receiving an equal-term heartbeat steps down to a
+  leaderless follower at the next term and ignores the heartbeat.
 - `State<Follower>::process_heartbeat` merges the term upwards and records the sender as leader.
-  Any non-stale leader message (request term at least the local term) records the sender as the
-  leader for the current term, replacing an older or same-term recorded leader; only a lower-term
-  message is rejected.
+  For a follower or candidate, any non-stale leader message (request term at least the local term)
+  records the sender as the leader for the current term, replacing an older or same-term recorded
+  leader; only a lower-term message is rejected.
 
 A leader write is a single append/replicate/commit/apply operation, not a separate `commit` call:
 
 1. `Get` is a no-op; reserved `Update` is rejected with a typed error.
 2. Writes are serialized so two appends cannot be replicated out of order.
-3. The leader checks that the shared term still equals the term it was elected in and that it is
-   still the installed leader; if not, it fails without appending. Otherwise it appends the
-   command with its elected term (never a term learned after the election) and gets its index.
+3. The leader checks that the shared term still equals the term it was elected in; if not, it fails
+   without appending. Otherwise it appends the command with its elected term (never a term learned
+   after the election) and gets its index.
 4. It broadcasts `AppendEntriesRequest { prev_index, prev_term, entries, leader_commit }` to the
    peers with the elected term in the message metadata.
-5. If a quorum accepts and the node is still the leader at the same term and role generation, it
-   advances `commit_index` to the entry's index and applies the committed prefix.
-6. If a quorum is not reached, or the term/role changed while the RPC was in flight, the entry
-   stays in the log uncommitted and unapplied and the call returns an error. A later leader may
-   truncate it.
+5. If a quorum accepts and the shared term still equals the elected term, it advances
+   `commit_index` to the entry's index and applies the committed prefix.
+6. If a quorum is not reached, or the term advanced while the RPC was in flight, the entry stays in
+   the log uncommitted and unapplied and the call returns an error. A later leader may truncate it.
 
 A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
 not-leader error for write commands.
 
 `NodeSupervisor::process_append_entries` is the inbound push handler. It applies the same
 term/leader/liveness rules as heartbeats (a stale term is rejected without touching the log, a
-higher term is raised, and a candidate/leader steps down), verifies the prefix, appends entries
-without truncating committed ones, advances commit to `min(leader_commit, matched index)`, and
-applies. A rejected prefix returns the conflict hint and still refreshes the leader/term/countdown
-state; it starts the catch-up round when it is not already running.
+higher term is raised, a candidate steps down following the sender, and a leader steps down on a
+higher term or rejects an equal-term append and steps down leaderless at the next term), verifies
+the prefix, appends entries without truncating committed ones, advances commit to
+`min(leader_commit, matched index)`, and applies. A rejected prefix returns the conflict hint and
+still refreshes the leader/term/countdown state; it starts the catch-up round when it is not
+already running.
 
 #### Follower catch-up
 
-`LogReplicationJob` is a thin trigger over `NodeSupervisor::catch_up`. Each request asks the leader
-for entries after `prev_index = local.last_index` with `prev_term = term_at(prev_index)` and the
-configured chunk size. The supervisor re-checks the job liveness, that the node is still a follower
-following that leader, the response sender, the response term, and that the local log did not change
-while the request was in flight before applying a response. One `execute` processes bounded chunks
+`LogReplicationJob` owns the catch-up loop. Each request asks the leader for entries after
+`prev_index = local.last_index` with `prev_term = term_at(prev_index)` and the configured chunk
+size. The job re-checks its liveness, that the node is still a follower following that leader, the
+response sender, the response term, and that the local log did not change while the request was in
+flight before applying a response. It takes the same transition lock as the supervisor only for
+the local state change after the network await. One `execute` processes bounded chunks
 until caught up, a failure, or no progress:
 
 - **Snapshot present:** verify the term rules, restore `Storage` from the snapshot bytes, install
@@ -347,8 +371,8 @@ sequenceDiagram
     participant Log as CommandLog
     participant Store as Storage
 
-    HB->>Supervisor: send_heartbeat()
-    Supervisor->>Cluster: heartbeat(last_index, last_term, commit_index)
+    HB->>Handle: load current Node
+    HB->>Cluster: leader.send_heartbeat(last_index, last_term, commit_index)
     Cluster->>Peer: HeartbeatRequest to every peer
 
     Note over Peer,Supervisor: on the receiving node
@@ -358,20 +382,27 @@ sequenceDiagram
         Supervisor->>Jobs: re-arm ElectionCountdown · no lock, no node write
     else transition or catch-up required
         Supervisor->>Supervisor: lock transition, re-load the node
-        opt candidate or leader on an equal or newer term
-            Supervisor->>Supervisor: step down to follower
+        alt leader receives an equal-term leader message
+            Supervisor->>Supervisor: raise term, install leaderless follower, ignore message
             Supervisor->>Jobs: stop leader jobs
+        else follower, candidate on an equal or newer term, or leader on a newer term
+            opt candidate or leader leaves its role
+                Supervisor->>Supervisor: step down to follower following sender
+                Supervisor->>Jobs: stop leader jobs
+            end
+            Supervisor->>Follower: clone, fetch_max(term), record leader
+            Supervisor->>Log: matching? advance_commit + apply
+            Supervisor->>Handle: store updated follower when term/leader changed
+            Follower->>Jobs: register_and_start(LogReplicationJob)
+            Note over Rep: execute() owns the bounded catch-up loop
+            Rep->>Handle: load follower
+            Rep->>Cluster: ask_for_log(prev_index, prev_term, chunk_size)
+            Cluster-->>Rep: entries or snapshot, commit, conflicts
+            Rep->>Rep: lock transition, re-check role · leader · term · log version
+            Rep->>Log: append_entries / install_snapshot / truncate_after
+            Rep->>Store: apply / restore
+            Rep->>Jobs: re-arm ElectionCountdown
         end
-        Supervisor->>Follower: clone, fetch_max(term), record leader
-        Supervisor->>Log: matching? advance_commit + apply
-        Supervisor->>Handle: store updated follower when term/leader changed
-        Follower->>Jobs: register_and_start(LogReplicationJob)
-        Rep->>Supervisor: catch_up(context, leader_id)
-        Supervisor->>Cluster: ask_for_log(prev_index, prev_term, chunk_size)
-        Cluster-->>Supervisor: entries or snapshot, commit, conflicts
-        Supervisor->>Log: append_entries / install_snapshot / truncate_after
-        Supervisor->>Store: apply / restore
-        Supervisor->>Jobs: re-arm ElectionCountdown
     end
 ```
 
@@ -395,8 +426,10 @@ Both read `S = last_applied` and its term, capture `Storage::snapshot()`, build
 exist. If any step fails, the old snapshot and log stay intact and the error is returned. The leader
 serves the log's stored latest snapshot to followers that are behind its boundary.
 
-`SnapshotJob` runs every `snapshot_interval` and calls `maybe_snapshot()`. It remains valid in every
-role and is never stopped by ordinary role transitions.
+`SnapshotJob` runs every `snapshot_interval`; it loads the shared node and performs the threshold
+check itself, then calls `take_snapshot` under the apply lock. `NodeSupervisor::maybe_snapshot()`
+remains a synchronous convenience for callers that need the same thresholded check. The job
+remains valid in every role and is never stopped by ordinary role transitions.
 
 ### Jobs
 
@@ -466,8 +499,8 @@ and its term.
 | `config` | `Config`, YAML loading, static bootstrap configuration, and `ConfigValidationError`. |
 | `cluster` | `ClusterId`, `NodeAddress`, `ClusterConfiguration`, `ConfigChange`, `ConfigurationPlan`, and `ClusterMembership`. |
 | `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions, role-scoped operations, apply/commit helpers, and snapshot coordination live here. |
-| `supervisor` | `NodeSupervisor` and `NodeConfig`. Commits role transitions, serializes writers, handles inbound RPCs, runs catch-up and snapshots, and builds/starts/stops role jobs. |
-| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. |
+| `supervisor` | `NodeSupervisor`, `NodeConfig`, and the `Transition` lock marker. Handles inbound RPCs and explicit role transitions, exposes snapshot entry points, and shares the node/job handles and transition lock through the crate-private runtime. |
+| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, the crate-private shared `NodeRuntime`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their execution and transition logic. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
@@ -664,7 +697,7 @@ use rafty::job::registry::JobRegistry;
 use rafty::log::InMemoryCommandLog;
 use rafty::node_state::{Node, NodeId, State, states::Follower};
 use rafty::storage::InMemoryStorage;
-use rafty::supervisor::{NodeConfig, NodeSupervisor};
+use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 
 // The registry is owned by the supervisor. The state has no job machinery.
 let jobs = Arc::new(JobRegistry::from_current());
@@ -685,28 +718,27 @@ let follower = State::<Follower>::new(
     Arc::clone(&storage),
 );
 
-// The caller owns the shared handles and injects them: the supervisor builds
-// the catch-up round and snapshots from the same handles the state uses.
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
+let transition = Arc::new(tokio::sync::Mutex::new(Transition));
 let supervisor = NodeSupervisor::new(
     Arc::clone(&node),
     Arc::clone(&jobs),
     config,
     cluster,
     log,
+    transition,
 );
 ```
 
-`NodeSupervisor::new` returns `Arc<NodeSupervisor>`: the supervisor keeps a `Weak` handle to itself so
-the jobs it owns can refer back without forming a reference cycle. The methods take `&self`.
+`NodeSupervisor::new` returns `Arc<NodeSupervisor>`. It stores the shared handles in a crate-private
+`NodeRuntime` shared with the jobs; the jobs hold a `Weak` reference to that runtime, so the job
+registry does not form a cycle. The methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
 
-`NodeSupervisor` is the component that replaces the node state. Keep the `Arc<ArcSwap<Node>>`,
-`Arc<JobRegistry>`, `Arc<ClusterClient>` and `Arc<dyn CommandLog>` handles you injected; do not
-create a second node handle and swap it yourself, because that would bypass job lifecycle
-management. `supervisor.load()` returns a snapshot of the current role.
+Node transitions are written under the transition lock. `supervisor.load()` returns a snapshot of
+the current role.
 
 ### 4. Start the role and snapshot jobs
 
@@ -722,10 +754,10 @@ role runs. The countdown's range, the heartbeat period, and the replication chun
 ### 5. Let the countdown run an election
 
 Elections are triggered by the countdown that `start` installed jobs. When its deadline passes,
-`ElectionCountdownJob` calls the supervisor's `run_election`, which stops the
-follower jobs, installs the candidate state, runs one election, and then installs either the
-leader state (starting heartbeats) or the follower state. A won election ends the countdown; a
-lost one leaves the same run timing the next attempt.
+`ElectionCountdownJob` takes the transition lock, stops the follower jobs, installs the
+candidate state, runs one election, and then installs either the leader state (starting heartbeats)
+or the follower state. A won election ends the countdown; a lost one leaves the same run timing the
+next attempt.
 
 When a leader must step down, use:
 
@@ -769,12 +801,13 @@ let value = storage.get(Key::new("greeting"))?;
 ```
 
 `push` appends the entry with the term the leader won its election in, replicates it to peers, and
-advances commit/apply only after a quorum accepts and the node is still the installed leader at
-that elected term and role generation. If the shared term has already advanced — even while the
-supervisor has not yet finished installing the follower — `push` fails before appending. A failed
-or timed-out quorum leaves the entry in the log uncommitted and unapplied and returns an error; a
-later leader may truncate it. There is no separate `commit(key)` call and no `Command::Commit`.
-Reserved `Update` is rejected and `Get` remains a no-op in the write path.
+advances commit/apply only after a quorum accepts and the shared term still equals that elected
+term. Every leader demotion advances the shared term, so if the supervisor demoted the leader while
+the write was in flight, `push` fails before committing. If the shared term has already advanced —
+even while the supervisor has not yet finished installing the follower — `push` fails before
+appending. A failed or timed-out quorum leaves the entry in the log uncommitted and unapplied and
+returns an error; a later leader may truncate it. There is no separate `commit(key)` call and no
+`Command::Commit`. Reserved `Update` is rejected and `Get` remains a no-op in the write path.
 
 ### 7. Route inbound RPCs to the supervisor
 
@@ -793,23 +826,26 @@ let vote_response = supervisor.process_vote(vote_request).await?;
 ```
 
 All four handlers apply term rules: every RPC rejects requests from a term lower than the
-receiver's, a receiver that sees a higher term raises its term, and a candidate or leader steps
-down when a heartbeat/append arrives from an equal or newer term. A non-stale heartbeat or
-append (request term at least local term) records its sender as the leader for the current term,
-including replacing another or an old lower-term leader. A leader answering `handle_log_request`
-serves only from its log/snapshot; a non-leader returns a failure that carries its current term
-and log bounds.
+receiver's, and a receiver that sees a higher term raises its term. A candidate steps down on an
+equal or newer heartbeat/append; a leader steps down on a newer term and follows the sender. An
+equal-term heartbeat or append to a leader installs a leaderless follower at the next term and
+does not apply the message (append also returns a failure). For a follower or candidate, a
+non-stale heartbeat or append records its sender as the leader for the current term, including
+replacing another or an old lower-term leader. A leader answering `handle_log_request` serves
+only from its log/snapshot; a non-leader returns a failure that carries its current term and log
+bounds.
 
 The raw `State<Follower>::process_heartbeat` only merges the term, records the sender as leader
 for any non-stale message, and applies the matching-log commit/apply part of the message: it does
 not reset the countdown, does not start or stop jobs, and does not step a candidate or leader down.
 `State<Follower>::process_append_entries` applies the prefix-checked append (and matching
-commit/apply), but job wiring and role transitions stay in the supervisor. Use the supervisor for
-the managed path.
+commit/apply), but have no job lifecycle to update. Use the supervisor for inbound operations and
+the owning jobs for elections and catch-up; their shared transition lock is what makes the managed
+path serialized.
 
-`Node` has no interior mutability. If you must mutate a raw state, clone it from the handle, mutate
-the clone, and commit it with `ArcSwap::compare_and_swap`; then update the job set yourself. The
-supervisor already serializes its own writers, so do not mix the two paths.
+`Node` has no interior mutability. Cloning a raw state and swapping the clone into the handle
+bypasses the transition lock and the job lifecycle; do not do that. All writers, including the
+built-in jobs, go through the shared `NodeRuntime` and its transition serialization.
 
 ### 8. Take or force a snapshot
 
@@ -817,7 +853,6 @@ supervisor already serializes its own writers, so do not mix the two paths.
 // Force a snapshot at the current applied index (if it advanced past the stored one).
 let taken = supervisor.snapshot()?;
 
-// Check the configured threshold (what SnapshotJob calls).
 let taken = supervisor.maybe_snapshot()?;
 ```
 
@@ -863,18 +898,17 @@ jobs.register_and_start(Arc::new(MyJob));
 | Method | Effect |
 | --- | --- |
 | `start()` | Installs the jobs of the current role and starts the snapshot job. Replaces existing role runs. |
-| `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown; the catch-up round is re-registered for `leader_id`. |
+| `step_down(leader_id)` | Any role -> follower following `leader_id`, with a fresh countdown; the catch-up round is re-registered for `leader_id`. Demoting a leader advances the shared term; demoting a candidate keeps it. |
 | `process_heartbeat(request)` | Applies term/leader rules, resets the countdown, advances commit/apply on a matching log, or starts/steps down and starts catch-up. A steady-state follower heartbeat is served without the transition lock. |
 | `process_append_entries(request)` | Inbound leader push. Applies term/leader rules, verifies/appends entries, advances commit/apply, and returns `AppendEntriesResponse` with any conflict hint. |
 | `handle_log_request(request)` | Serves a follower catch-up request from the leader's log or latest snapshot; rejects stale terms, steps down on a higher term, and answers non-leaders with their current term/bounds. |
 | `process_vote(request)` | Answers an inbound vote request under the transition lock, including log freshness. A candidate or leader that sees a higher term steps down to a leaderless follower before granting; a vote for its own term is denied. |
 | `snapshot()` | Forces a snapshot at `last_applied` when it advanced past the stored snapshot. |
-| `maybe_snapshot()` | Takes a snapshot only when the configured threshold is reached. |
-| `send_heartbeat()` | Sends one heartbeat if the node is still leader; `Ok(false)` means it stepped down. |
+| `maybe_snapshot()` | Synchronous convenience for the threshold check the snapshot job also performs. |
 | `load()` | Snapshot of the current `Node`; the caller keeps its own `Arc<ArcSwap<Node>>` for matching the current role. |
 
-Elections are not part of the public surface: `run_election` is crate-internal and
-only the countdown job calls it.
+Elections and catch-up loops are not part of the supervisor's public surface. Their owning jobs
+take the shared transition lock and commit their own state changes; no supervisor method runs them.
 
 ## State operations reference
 
@@ -885,8 +919,9 @@ only the countdown job calls it.
 | `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
 
 `Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
-get the typed `State` for the current role. Role changes are committed only by `NodeSupervisor`, so
-a snapshot used for matching should be refreshed after any call that may transition the node.
+get the typed `State` for the current role. Role changes are committed under the shared transition
+lock by `NodeSupervisor` handlers or by the owning job (the countdown job for elections), so a
+snapshot used for matching should be refreshed after any call that may transition the node.
 
 ### Job and trigger reference
 
@@ -894,7 +929,7 @@ a snapshot used for matching should be refreshed after any call that may transit
 | --- | --- |
 | `ElectionCountdown` | Election timeout job. |
 | `HeartbeatPooling` | Leader heartbeat job. |
-| `LogReplication` | One-shot follower catch-up job (thin trigger over `NodeSupervisor::catch_up`). |
+| `LogReplication` | One-shot follower catch-up job; it owns the bounded request/apply loop. |
 | `Join` | Boot-time join retry job. |
 | `Snapshot` | Periodic snapshot threshold check; valid in every role. |
 
@@ -926,8 +961,8 @@ waits for the task to be dropped.
 │   │   ├── cluster.rs
 │   │   ├── cluster/validation.rs
 │   │   ├── node_state.rs
-│   │   ├── supervisor.rs # role transitions, inbound RPCs, snapshots, job wiring
-│   │   ├── job/        # registry and the built-in jobs (incl. snapshot, join)
+│   │   ├── supervisor.rs # inbound RPCs, explicit transitions, snapshot entry points
+│   │   ├── job/        # registry, shared job runtime, and built-in job implementations
 │   │   ├── remote_node.rs
 │   │   ├── validation.rs
 │   │   ├── transport/  # message envelope and wire models

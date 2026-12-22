@@ -1,12 +1,9 @@
 //! Periodic snapshot threshold check.
-//!
-//! The job stays valid in every role and is not stopped by ordinary role
-//! transitions. It asks the supervisor whether the applied prefix has advanced
-//! far enough past the stored snapshot; the supervisor owns the serialization
-//! with applying committed entries.
 
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
-use crate::supervisor::NodeSupervisor;
+use crate::job::runtime::NodeRuntime;
+use crate::node_state::{Node, NodeStateError};
+use crate::transport::model::LogIndex;
 use async_trait::async_trait;
 use log::warn;
 use std::sync::Weak;
@@ -15,16 +12,25 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct SnapshotJob {
     interval: Duration,
-    supervisor: Weak<NodeSupervisor>,
+    threshold: u64,
+    runtime: Weak<NodeRuntime>,
 }
 
 impl SnapshotJob {
     /// Creates a job that checks the snapshot threshold every `interval`.
-    pub fn new(interval: Duration, supervisor: Weak<NodeSupervisor>) -> Self {
+    pub(crate) fn new(interval: Duration, threshold: u64, runtime: Weak<NodeRuntime>) -> Self {
         Self {
             interval,
-            supervisor,
+            threshold,
+            runtime,
         }
+    }
+
+    pub(crate) fn maybe_snapshot(
+        node: &Node,
+        threshold: u64,
+    ) -> Result<Option<LogIndex>, NodeStateError> {
+        node.take_snapshot(Some(threshold))
     }
 }
 
@@ -35,11 +41,11 @@ impl Job for SnapshotJob {
             return Control::Done;
         }
 
-        let Some(supervisor) = self.supervisor.upgrade() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return Control::Done;
         };
-
-        if let Err(error) = supervisor.maybe_snapshot() {
+        let node = runtime.load();
+        if let Err(error) = Self::maybe_snapshot(&node, self.threshold) {
             warn!("[snapshot] threshold check failed: {error}");
         }
         Control::Continue

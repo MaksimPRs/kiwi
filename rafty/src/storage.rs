@@ -45,10 +45,12 @@ pub trait Storage: Debug + Send + Sync {
     fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError>;
 }
 
+pub type StorageValues = HashMap<Key, Payload>;
+
 /// The reference in-memory [`Storage`] backed by a key-value map.
 #[derive(Default)]
 pub struct InMemoryStorage {
-    values: Mutex<HashMap<Key, Payload>>,
+    values: Mutex<StorageValues>,
 }
 
 impl Debug for InMemoryStorage {
@@ -61,7 +63,7 @@ impl Debug for InMemoryStorage {
 }
 
 impl InMemoryStorage {
-    fn lock_values(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Payload>> {
+    fn lock_values(&self) -> std::sync::MutexGuard<'_, StorageValues> {
         self.values
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -92,7 +94,7 @@ impl Storage for InMemoryStorage {
     }
 
     fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError> {
-        let restored: HashMap<Key, Payload> =
+        let restored: StorageValues =
             serde_json::from_slice(snapshot).map_err(StorageError::InvalidSnapshot)?;
         let mut values = self.lock_values();
         *values = restored;

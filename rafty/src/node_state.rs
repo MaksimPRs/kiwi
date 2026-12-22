@@ -179,6 +179,14 @@ impl Node {
     }
 }
 
+/// Marker payload for the mutex that serializes applying and snapshots.
+#[derive(Debug, Default)]
+struct ApplySnapshot;
+
+/// Marker payload for the mutex that serializes leader writes.
+#[derive(Debug, Default)]
+struct LeaderWrite;
+
 #[allow(private_bounds)]
 #[derive(Debug, Clone)]
 pub struct State<S: StateOption> {
@@ -187,16 +195,10 @@ pub struct State<S: StateOption> {
     log: Arc<dyn CommandLog>,
     storage: Arc<dyn Storage>,
     term: Arc<AtomicU64>,
-    /// Incremented by the supervisor whenever it commits a role transition,
-    /// so a leader that was replaced (even at the same term) cannot commit.
-    role_generation: Arc<AtomicU64>,
-    /// The generation this state was installed under. `0` for states created
-    /// directly in tests without a supervisor transition.
-    role_installed_at: u64,
     /// Serializes applying committed entries with snapshot capture/installation.
-    apply: Arc<StdMutex<()>>,
+    apply: Arc<StdMutex<ApplySnapshot>>,
     /// Serializes leader writes so appends cannot be replicated out of order.
-    writes: Arc<AsyncMutex<()>>,
+    writes: Arc<AsyncMutex<LeaderWrite>>,
     state: S,
 }
 
@@ -214,8 +216,6 @@ impl<S: StateOption> State<S> {
             log,
             storage,
             term: Arc::default(),
-            role_generation: Arc::default(),
-            role_installed_at: 0,
             apply: Default::default(),
             writes: Default::default(),
             state: Follower::default(),
@@ -235,23 +235,6 @@ impl<S: StateOption> State<S> {
         Term::new(self.term.fetch_max(term.get(), Ordering::Relaxed))
     }
 
-    /// Increments the shared role generation and returns the new value.
-    pub(crate) fn bump_role_generation(&self) -> u64 {
-        self.role_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1)
-    }
-
-    /// Associates this state with a supervisor-installed role generation.
-    pub(crate) fn with_role_generation(mut self, generation: u64) -> Self {
-        self.role_installed_at = generation;
-        self
-    }
-
-    fn is_current_leader_generation(&self) -> bool {
-        self.role_generation.load(Ordering::Acquire) == self.role_installed_at
-    }
-
     fn _into<IntoState: StateOption>(self, state: IntoState) -> State<IntoState> {
         State {
             node_id: self.node_id,
@@ -259,15 +242,13 @@ impl<S: StateOption> State<S> {
             log: self.log,
             storage: self.storage,
             term: self.term,
-            role_generation: self.role_generation,
-            role_installed_at: self.role_installed_at,
             apply: self.apply,
             writes: self.writes,
             state,
         }
     }
 
-    fn lock_apply(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_apply(&self) -> std::sync::MutexGuard<'_, ApplySnapshot> {
         self.apply
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -280,12 +261,15 @@ impl<S: StateOption> State<S> {
     /// method suspends.
     pub(crate) fn apply_committed(&self) -> Result<(), NodeStateError> {
         let _guard = self.lock_apply();
-        self.apply_committed_locked()
+        self.apply_committed_locked(&_guard)
     }
 
     /// Applies committed entries while the caller already holds the shared
     /// apply lock. Never call this without holding that lock.
-    fn apply_committed_locked(&self) -> Result<(), NodeStateError> {
+    fn apply_committed_locked(
+        &self,
+        _guard: &std::sync::MutexGuard<'_, ApplySnapshot>,
+    ) -> Result<(), NodeStateError> {
         loop {
             let applied = self.log.last_applied();
             let commit = self.log.commit_index();
@@ -351,12 +335,7 @@ impl<S: StateOption> State<S> {
             .snapshot()
             .map_or_default(|current| current.last_included_index);
         let applied = self.log.last_applied();
-        if applied <= current_snapshot {
-            return Ok(None);
-        }
-        if let Some(threshold) = threshold
-            && applied.distance_from(current_snapshot).unwrap_or_default() < threshold
-        {
+        if applied <= current_snapshot || applied.distance_from(current_snapshot) < threshold {
             return Ok(None);
         }
         let Some(term) = self.log.term_at(applied) else {
@@ -724,7 +703,8 @@ impl State<Leader> {
     /// shared apply lock, which is released before the network await. The entry
     /// is committed only after a quorum accepts it and the node is still the
     /// installed leader at the elected term; otherwise it stays in the log
-    /// uncommitted and unapplied.
+    /// uncommitted and unapplied. A leader demotion always advances the shared
+    /// term, so the term check also fences an in-flight write after a step-down.
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         match &command {
             Command::Get(_) => return Ok(()),
@@ -765,24 +745,19 @@ impl State<Leader> {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
             self.log.advance_commit(index);
-            self.apply_committed_locked()?;
+            self.apply_committed_locked(&_apply)?;
         }
         Ok(())
     }
 
-    /// Rejects a write unless this state is still the installed leader and the
-    /// shared term still equals the term it was elected in.
+    /// Rejects a write unless the shared term still equals the term this leader
+    /// was elected in. Every leader demotion advances the term.
     fn ensure_writable_leader(&self, elected_term: Term) -> Result<(), NodeStateError> {
         let current = self.term();
         if current != elected_term {
             return Err(NodeStateError::TermChanged {
                 expected: elected_term,
                 current,
-            });
-        }
-        if !self.is_current_leader_generation() {
-            return Err(NodeStateError::NotLeader {
-                node_id: self.node_id.clone(),
             });
         }
         Ok(())

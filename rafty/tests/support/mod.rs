@@ -20,7 +20,7 @@ use rafty::remote_node::{
     CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode,
 };
 use rafty::storage::{InMemoryStorage, Storage, StorageError};
-use rafty::supervisor::{NodeConfig, NodeSupervisor};
+use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
 use rafty::transport::model::log::{
@@ -267,6 +267,10 @@ impl Storage for FakeStorage {
 // Transport
 // ---------------------------------------------------------------------------
 
+type RecordedTerms = Vec<Term>;
+
+type RecordedVoteRequests = Vec<VoteRequest>;
+
 #[derive(Debug, Default)]
 pub struct Counters {
     pub heartbeats: AtomicUsize,
@@ -275,8 +279,8 @@ pub struct Counters {
     pub appends: AtomicUsize,
     pub configurations: AtomicUsize,
     pub joins: AtomicUsize,
-    terms: Mutex<Vec<Term>>,
-    vote_requests: Mutex<Vec<VoteRequest>>,
+    terms: Mutex<RecordedTerms>,
+    vote_requests: Mutex<RecordedVoteRequests>,
 }
 
 impl Counters {
@@ -577,6 +581,24 @@ pub fn harness(
     cluster_nodes: Arc<ClusterClient>,
     log: Arc<dyn CommandLog>,
 ) -> NodeHarness {
+    harness_with_transition(
+        node,
+        jobs,
+        config,
+        cluster_nodes,
+        log,
+        Arc::new(tokio::sync::Mutex::new(Transition)),
+    )
+}
+
+pub fn harness_with_transition(
+    node: Node,
+    jobs: Arc<JobRegistry>,
+    config: Arc<NodeConfig>,
+    cluster_nodes: Arc<ClusterClient>,
+    log: Arc<dyn CommandLog>,
+    transition: Arc<tokio::sync::Mutex<Transition>>,
+) -> NodeHarness {
     let handle = Arc::new(ArcSwap::from_pointee(node));
     let supervisor = NodeSupervisor::new(
         Arc::clone(&handle),
@@ -584,6 +606,7 @@ pub fn harness(
         config,
         cluster_nodes,
         log,
+        transition,
     );
     (supervisor, jobs, handle)
 }
@@ -627,19 +650,23 @@ pub fn follower_state(
 // Scripted log replication source
 // ---------------------------------------------------------------------------
 
+type RecordedRequests = Vec<LogReplicationRequest>;
+
+type QueuedResponses = VecDeque<(Option<Term>, LogReplicationResponse)>;
+
 #[derive(Debug)]
 pub struct ScriptedFollower {
     pub id: NodeId,
-    requests: Mutex<Vec<LogReplicationRequest>>,
-    responses: Mutex<VecDeque<(Option<Term>, LogReplicationResponse)>>,
+    requests: Mutex<RecordedRequests>,
+    responses: Mutex<QueuedResponses>,
 }
 
 impl ScriptedFollower {
     pub fn new(id: &str) -> Arc<Self> {
         Arc::new(Self {
             id: node_id(id),
-            requests: Mutex::new(Vec::new()),
-            responses: Mutex::new(VecDeque::new()),
+            requests: Mutex::default(),
+            responses: Mutex::default(),
         })
     }
 

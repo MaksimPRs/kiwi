@@ -336,10 +336,12 @@ async fn a_learner_can_be_promoted_and_removed() {
     assert!(!removed.contains(&node_id("node4")));
 }
 
+type BuiltNodes = Vec<(NodeId, Arc<Counters>)>;
+
 /// Builds a transport for a member discovered at runtime and records it.
 #[derive(Debug, Default)]
 struct RecordingFactory {
-    built: Mutex<Vec<(NodeId, Arc<Counters>)>>,
+    built: Mutex<BuiltNodes>,
 }
 
 #[async_trait]
