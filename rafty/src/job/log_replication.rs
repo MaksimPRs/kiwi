@@ -104,7 +104,7 @@ impl LogReplicationJob {
                 state.reset();
                 continue;
             }
-            if self.apply_response(&runtime, follower, position, response, &mut state)?
+            if self.apply_response(&runtime, &follower, position, response, &mut state)?
                 == CatchUpOutcome::Done
             {
                 return Ok(());
@@ -152,7 +152,7 @@ impl LogReplicationJob {
     fn apply_response(
         &self,
         runtime: &Arc<NodeRuntime>,
-        follower: State<Follower>,
+        follower: &State<Follower>,
         position: LogPosition,
         response: ClusterMessage<LogReplicationResponse>,
         state: &mut CatchUpState,
