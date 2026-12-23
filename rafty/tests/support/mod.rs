@@ -34,7 +34,7 @@ use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use rafty::validation::Valid;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 pub const PERIOD: Duration = Duration::from_millis(150);
@@ -60,6 +60,17 @@ pub fn node_id(value: &str) -> NodeId {
 
 pub fn key(value: &str) -> Key {
     Key::new(value)
+}
+
+pub fn vote_request(from: &str, term: Term) -> ClusterMessage<VoteRequest> {
+    ClusterMessage::new(
+        node_id(from),
+        term,
+        VoteRequest {
+            last_index: LogIndex::default(),
+            last_term: Term::default(),
+        },
+    )
 }
 
 /// Yields to the runtime so that spawned jobs get a chance to run.
@@ -103,6 +114,45 @@ pub struct FakeLog {
     fail_append: AtomicBool,
     fail_compact: AtomicBool,
     fail_install_snapshot: AtomicBool,
+    advance_commit_gate: Mutex<Option<Arc<AdvanceCommitGate>>>,
+}
+
+/// A one-shot barrier used to pause the next [`CommandLog::advance_commit`].
+#[derive(Debug, Default)]
+pub struct AdvanceCommitGate {
+    state: Mutex<AdvanceCommitState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct AdvanceCommitState {
+    entered: bool,
+    released: bool,
+}
+
+impl AdvanceCommitGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub async fn wait_until_entered(&self) {
+        wait_until(|| self.state.lock().unwrap().entered).await;
+    }
+
+    pub fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.entered = true;
+        self.changed.notify_all();
+        while !state.released {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
 }
 
 impl FakeLog {
@@ -129,6 +179,10 @@ impl FakeLog {
     pub fn fail_install_snapshot(&self) -> &Self {
         self.fail_install_snapshot.store(true, Ordering::SeqCst);
         self
+    }
+
+    pub fn block_next_advance_commit(&self, gate: Arc<AdvanceCommitGate>) {
+        *self.advance_commit_gate.lock().unwrap() = Some(gate);
     }
 
     pub fn retained_len(&self) -> usize {
@@ -182,6 +236,10 @@ impl CommandLog for FakeLog {
     }
 
     fn advance_commit(&self, index: LogIndex) {
+        let gate = self.advance_commit_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
         self.inner.advance_commit(index)
     }
 
@@ -549,6 +607,14 @@ pub fn cluster_client(
     local: &str,
     peers: &[(&str, Arc<Counters>, Behavior)],
 ) -> Arc<ClusterClient> {
+    cluster_client_with_peer_map(local, peers).0
+}
+
+/// Like [`cluster_client`], but also returns the peer map for lock/lifecycle assertions.
+pub fn cluster_client_with_peer_map(
+    local: &str,
+    peers: &[(&str, Arc<Counters>, Behavior)],
+) -> (Arc<ClusterClient>, Arc<DashMap<NodeId, RemoteNode>>) {
     let nodes = DashMap::new();
     for (id, counters, behavior) in peers {
         nodes.insert(
@@ -556,11 +622,15 @@ pub fn cluster_client(
             remote_node(id, Arc::clone(counters), *behavior),
         );
     }
-    Arc::new(ClusterClient::new(
-        node_id(local),
-        Arc::new(nodes),
-        Duration::from_millis(40),
-    ))
+    let nodes = Arc::new(nodes);
+    (
+        Arc::new(ClusterClient::new(
+            node_id(local),
+            Arc::clone(&nodes),
+            Duration::from_millis(40),
+        )),
+        nodes,
+    )
 }
 
 pub fn test_registry() -> Arc<JobRegistry> {

@@ -4,13 +4,12 @@ use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::job::runtime::NodeRuntime;
 use crate::log::{AppendOutcome, CommandLog, LogError};
 use crate::node_state::{Node, NodeId, NodeStateError, State, states::Follower};
-use crate::supervisor::{SupervisorError, Transition};
+use crate::supervisor::SupervisorError;
 use crate::transport::model::log::{LogReplicationRequest, LogReplicationResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Term};
 use async_trait::async_trait;
 use log::warn;
 use std::sync::{Arc, Weak};
-use tokio::sync::MutexGuard;
 
 type LogPosition = (LogIndex, Term);
 
@@ -172,7 +171,7 @@ impl LogReplicationJob {
         }
 
         if payload.success {
-            let outcome = apply_success(runtime, &follower, position, payload)?;
+            let outcome = apply_success(runtime, follower, position, payload)?;
             state.probe = None;
             return Ok(outcome);
         }

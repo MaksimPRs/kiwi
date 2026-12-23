@@ -209,8 +209,8 @@ impl NodeSupervisor {
         if let Node::Follower(follower) = &*node
             && self.heartbeat_is_steady(follower, &request)
             && Arc::ptr_eq(&node, &self.load())
+            && self.runtime.reset_countdown_if_running()
         {
-            self.runtime.reset_or_start_countdown();
             return Ok(());
         }
 

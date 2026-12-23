@@ -92,10 +92,21 @@ impl NodeRuntime {
     }
 
     pub(crate) fn reset_or_start_countdown(self: &Arc<Self>) {
+        if !self.reset_countdown_if_running() {
+            self.start_countdown();
+        }
+    }
+
+    /// Resets the countdown only when this role already has one.
+    ///
+    /// Returns `false` when the caller must take the transition lock to decide
+    /// whether starting a countdown is still appropriate for the installed role.
+    pub(crate) fn reset_countdown_if_running(&self) -> bool {
         if self.job_registry.is_running(JobKey::ElectionCountdown) {
             self.job_registry.reset(JobKey::ElectionCountdown);
+            true
         } else {
-            self.start_countdown();
+            false
         }
     }
 

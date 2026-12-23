@@ -159,11 +159,21 @@ Inbound heartbeats are not all equal: `process_heartbeat` validates the term onc
 (a heartbeat older than the local term is rejected for every role), then picks a path. A
 steady-state follower heartbeat — same term, sender already recorded as leader, `(last_index,
 last_term)` matching the follower's log, no new commit, and no pending apply — does not change the
-shared node at all; it is served lock-free by re-arming the countdown. Before doing so it checks
-that the node it validated is still the installed one (`Arc::ptr_eq`) and falls back to the locked
-path if a transition committed in between. The lock is taken when the heartbeat carries a new term
-or leader, has to advance commit or apply, or has to start (or keep) a catch-up round; the locked
-path re-loads the node, because the term may have advanced since validation.
+shared node at all; it is served lock-free by re-arming an already-running countdown. Before doing
+so it checks that the node it validated is still the installed one (`Arc::ptr_eq`) and falls back
+to the locked path if a transition committed in between or no countdown is running. The lock is
+taken when the heartbeat carries a new term or leader, has to advance commit or apply, or has to
+start (or keep) a catch-up round; the locked path re-loads the node, because the term may have
+advanced since validation.
+
+Lock nesting is one-directional: `transition` may take `apply`, `writes` may take `apply`, and
+`apply` may take the log/storage leaf mutexes. No path takes `transition` while holding `apply`,
+a job-registry guard, or a log/storage guard. Shared-term updates also take `apply`, so a
+demotion cannot land between a leader write's term check and its append or commit. A
+`DashMap` or `ArcSwap` guard is never held across a network await: `ClusterClient` clones the
+peer handles before broadcasting or joining. Configuration validation, journal recording, and
+installation are serialized by the membership write mutex, which only nests the journal mutex and
+is independent of the node locks.
 
 ### Indexed log, commit, apply, snapshots and compaction
 

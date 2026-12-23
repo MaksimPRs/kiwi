@@ -14,7 +14,6 @@ use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, NodeAware, Term};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use dashmap::mapref::multiple::RefMulti;
 use dashmap::mapref::one::Ref;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -107,7 +106,7 @@ pub trait RemoteNodeFactory: Debug + Send + Sync {
     async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RemoteNode {
     candidate_client: Arc<dyn CandidateClient>,
     follower_client: Arc<dyn FollowerClient>,
@@ -185,6 +184,8 @@ pub enum ClusterClientError {
     JoinTimedOut { seed: NodeId },
     #[error("another configuration change is already in progress")]
     ConfigurationChangeInProgress,
+    #[error("the cluster configuration changed while the change was in flight")]
+    ConfigurationChanged,
     #[error("cannot change the configuration of a cluster without voters")]
     NoVotersForConfigurationChange,
     #[error("cluster has no voters; the node has not joined yet")]
@@ -214,7 +215,6 @@ fn accept_all<T>(_response: &T) -> bool {
     true
 }
 
-type RemoteNodeRef<'a> = RefMulti<'a, NodeId, RemoteNode>;
 type RemoteNodeRefer<'a> = Ref<'a, NodeId, RemoteNode>;
 
 impl ClusterClient {
@@ -367,11 +367,12 @@ impl ClusterClient {
         seed: &NodeId,
         request: ClusterMessage<Arc<JoinRequest>>,
     ) -> Result<ClusterMessage<JoinResponse>, ClusterClientError> {
-        let remote = self
+        let join_client = self
             .remote_nodes
             .get(seed)
+            .map(|remote| Arc::clone(&remote.join_client))
             .ok_or_else(|| ClusterClientError::SeedUnknown { seed: seed.clone() })?;
-        timeout(self.max_timeout, remote.join_client.join(&request))
+        timeout(self.max_timeout, join_client.join(&request))
             .await
             .map_err(|_| ClusterClientError::JoinTimedOut { seed: seed.clone() })
     }
@@ -392,63 +393,70 @@ impl ClusterClient {
         message: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ConfigurationAck {
         let broadcast = &message.payload;
-        let current = self.membership.configuration();
+        let snapshot = {
+            let _write = self.membership.write_guard();
+            let current = self.membership.configuration();
 
-        if broadcast.entry.term != message.metadata.term {
-            return ConfigurationAck::rejected(
-                current.index,
-                format!(
-                    "entry term {} does not match message term {}",
-                    broadcast.entry.term, message.metadata.term
-                ),
-            );
-        }
-        if broadcast.configuration.cluster_id != current.cluster_id {
-            return ConfigurationAck::rejected(
-                current.index,
-                format!(
-                    "configuration belongs to cluster [{}], local cluster is [{}]",
-                    broadcast.configuration.cluster_id, current.cluster_id
-                ),
-            );
-        }
+            if broadcast.entry.term != message.metadata.term {
+                return ConfigurationAck::rejected(
+                    current.index,
+                    format!(
+                        "entry term {} does not match message term {}",
+                        broadcast.entry.term, message.metadata.term
+                    ),
+                );
+            }
+            if broadcast.configuration.cluster_id != current.cluster_id {
+                return ConfigurationAck::rejected(
+                    current.index,
+                    format!(
+                        "configuration belongs to cluster [{}], local cluster is [{}]",
+                        broadcast.configuration.cluster_id, current.cluster_id
+                    ),
+                );
+            }
 
-        if broadcast.entry.index <= current.index {
-            return ConfigurationAck::accepted(current.index);
-        }
-        let Some(expected) = current.index.next() else {
-            return ConfigurationAck::rejected(
-                current.index,
-                ConfigurationError::IndexOverflow.to_string(),
-            );
-        };
-        if broadcast.entry.index != expected {
-            return ConfigurationAck::rejected(
-                current.index,
-                format!(
-                    "configuration entry gap: got index {}, expected {expected}",
-                    broadcast.entry.index
-                ),
-            );
-        }
+            if broadcast.entry.index <= current.index {
+                return ConfigurationAck::accepted(current.index);
+            }
+            let Some(expected) = current.index.next() else {
+                return ConfigurationAck::rejected(
+                    current.index,
+                    ConfigurationError::IndexOverflow.to_string(),
+                );
+            };
+            if broadcast.entry.index != expected {
+                return ConfigurationAck::rejected(
+                    current.index,
+                    format!(
+                        "configuration entry gap: got index {}, expected {expected}",
+                        broadcast.entry.index
+                    ),
+                );
+            }
 
-        let plan = match current.validated_plan(&broadcast.entry.change) {
-            Ok(plan) => plan,
-            Err(error) => {
+            let plan = match current.validated_plan(&broadcast.entry.change) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return ConfigurationAck::rejected(current.index, error.to_string());
+                }
+            };
+            if plan.configuration() != &broadcast.configuration {
+                return ConfigurationAck::rejected(
+                    current.index,
+                    "broadcast configuration does not match its entry",
+                );
+            }
+
+            if let Err(error) = self
+                .membership
+                .record_committed_locked(broadcast.entry.clone(), &_write)
+            {
                 return ConfigurationAck::rejected(current.index, error.to_string());
             }
+            self.membership
+                .install_validated_locked(plan.into_validated(), &_write)
         };
-        if plan.configuration() != &broadcast.configuration {
-            return ConfigurationAck::rejected(
-                current.index,
-                "broadcast configuration does not match its entry",
-            );
-        }
-
-        if let Err(error) = self.membership.record_committed(broadcast.entry.clone()) {
-            return ConfigurationAck::rejected(current.index, error.to_string());
-        }
-        let snapshot = self.membership.install_validated(plan.into_validated());
         self.reconcile_remotes(&snapshot).await;
         ConfigurationAck::accepted(broadcast.configuration.index)
     }
@@ -501,9 +509,16 @@ impl ClusterClient {
 
         self.deliver_to_new_members(&message, &current).await;
 
-        self.membership
-            .record_committed(configuration_broadcast.entry)?;
-        let installed_configuration = self.membership.install_validated(plan.into_validated());
+        let installed_configuration = {
+            let _write = self.membership.write_guard();
+            if *self.membership.configuration() != *current {
+                return Err(ClusterClientError::ConfigurationChanged);
+            }
+            self.membership
+                .record_committed_locked(configuration_broadcast.entry, &_write)?;
+            self.membership
+                .install_validated_locked(plan.into_validated(), &_write)
+        };
         self.reconcile_remotes(&installed_configuration).await;
         drop(guard);
         Ok(installed_configuration)
@@ -585,7 +600,7 @@ impl ClusterClient {
         success_predicate: SuccessPred,
     ) -> Result<HashMap<NodeId, Resp>, ClusterClientError>
     where
-        RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
+        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
     {
         let configuration = self.membership.configuration();
@@ -621,14 +636,20 @@ impl ClusterClient {
         tolerate_errors: bool,
     ) -> Result<HashMap<NodeId, Resp>, ClusterClientError>
     where
-        RemCall: AsyncFn(RemoteNodeRef, &Req) -> Resp,
+        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
         SuccessPred: Fn(&Resp) -> bool,
         QuorumPred: Fn(Keys<NodeId, Resp>) -> bool,
     {
-        let mut remote_calls = self
+        // Snapshot the clients before awaiting: a DashMap shard guard must not
+        // straddle a network call, or membership reconciliation blocks on it.
+        let remotes: Vec<_> = self
             .remote_nodes
             .iter()
             .filter(|entry| entry.key() != &self.node_id)
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut remote_calls = remotes
+            .iter()
             .map(|remote_node| timeout(self.max_timeout, remote_call_fn(remote_node, request)))
             .collect::<FuturesUnordered<_>>();
 

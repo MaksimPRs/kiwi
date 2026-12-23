@@ -15,7 +15,6 @@ use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{
     AppendEntriesRequest, LogReplicationRequest, LogReplicationResponse,
 };
-use rafty::transport::model::vote::VoteRequest;
 use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use rstest::rstest;
 use std::sync::Arc;
@@ -35,17 +34,6 @@ fn long_config() -> Arc<NodeConfig> {
 
 fn set(key: &str, value: i64) -> Command {
     Command::Set(Key::new(key), Payload::Integer(value), Utc::now())
-}
-
-fn vote_request(from: &str, term: Term) -> ClusterMessage<VoteRequest> {
-    ClusterMessage::new(
-        node_id(from),
-        term,
-        VoteRequest {
-            last_index: LogIndex::new(0),
-            last_term: Term::new(0),
-        },
-    )
 }
 
 fn heartbeat(
@@ -209,64 +197,53 @@ async fn a_write_without_a_quorum_stays_uncommitted_and_unapplied(#[case] behavi
     fixture.jobs.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_term_change_during_replication_prevents_commit() {
-    let fixture = leader_with(Behavior::delayed(Duration::from_millis(20)), long_config()).await;
-    let leader = expect_leader(&fixture.handle.load());
-    let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
-
-    wait_until(|| fixture.peer.appends.load(Ordering::SeqCst) == 1).await;
-    fixture
-        .supervisor
-        .process_vote(vote_request("node2", Term::new(5)))
-        .await
-        .unwrap();
-
-    let error = push
-        .await
-        .expect("push task panicked")
-        .expect_err("a term change must fail the write");
-    assert!(matches!(
-        error,
-        NodeStateError::TermChanged { expected, current }
-            if expected == Term::new(1) && current == Term::new(5)
-    ));
-    assert_eq!(fixture.log.last_index(), LogIndex::new(1));
-    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
-    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
-    assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
-
-    fixture.jobs.shutdown().await;
+#[derive(Clone, Copy)]
+enum ReplicationInterruption {
+    HigherTermVote,
+    LeaderStepDown,
 }
 
+#[rstest]
+#[case::higher_term_vote(ReplicationInterruption::HigherTermVote, Term::new(5))]
+#[case::leader_step_down(ReplicationInterruption::LeaderStepDown, Term::new(2))]
 #[tokio::test]
-async fn a_step_down_during_replication_advances_the_term_and_prevents_commit() {
+async fn a_term_change_during_replication_prevents_commit(
+    #[case] interruption: ReplicationInterruption,
+    #[case] expected_term: Term,
+) {
     let fixture = leader_with(Behavior::delayed(Duration::from_millis(20)), long_config()).await;
     let leader = expect_leader(&fixture.handle.load());
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
 
     wait_until(|| fixture.peer.appends.load(Ordering::SeqCst) == 1).await;
-    fixture
-        .supervisor
-        .step_down(node_id("node2"))
-        .await
-        .unwrap();
+    match interruption {
+        ReplicationInterruption::HigherTermVote => {
+            fixture
+                .supervisor
+                .process_vote(vote_request("node2", expected_term))
+                .await
+                .unwrap();
+        }
+        ReplicationInterruption::LeaderStepDown => {
+            fixture
+                .supervisor
+                .step_down(node_id("node2"))
+                .await
+                .unwrap();
+        }
+    }
 
     let error = push
         .await
         .expect("push task panicked")
-        .expect_err("a demoted leader must not commit an in-flight write");
+        .expect_err("a term change must fail the in-flight write");
     assert!(matches!(
         error,
         NodeStateError::TermChanged { expected, current }
-            if expected == Term::new(1) && current == Term::new(2)
+            if expected == Term::new(1) && current == expected_term
     ));
     let follower = expect_follower(&fixture.handle.load());
-    assert_eq!(
-        follower.term(),
-        Term::new(2),
-        "a leader step-down must advance the shared term"
-    );
+    assert_eq!(follower.term(), expected_term);
     assert_eq!(fixture.log.last_index(), LogIndex::new(1));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
     assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
@@ -862,8 +839,11 @@ async fn a_follower_does_not_accept_client_writes() {
     fixture.jobs.shutdown().await;
 }
 
+#[rstest]
+#[case::single_entry(&[("alpha", 1)])]
+#[case::later_entries_untouched(&[("first", 1), ("second", 2)])]
 #[tokio::test]
-async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
+async fn a_failed_apply_stops_at_the_failing_entry_and_retries(#[case] commands: &[(&str, i64)]) {
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(FakeStorage::default());
     let client = cluster_client("node1", &[]);
@@ -881,6 +861,17 @@ async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
         log.clone(),
     );
 
+    let entries: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .map(|(position, (name, value))| LogEntry {
+            index: LogIndex::new(position as u64 + 1),
+            term: Term::new(1),
+            command: set(name, *value),
+        })
+        .collect();
+    let last_index = LogIndex::new(commands.len() as u64);
+
     storage.fail_apply();
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
@@ -889,12 +880,8 @@ async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
             AppendEntriesRequest {
                 prev_index: LogIndex::new(0),
                 prev_term: Term::new(0),
-                entries: vec![LogEntry {
-                    index: LogIndex::new(1),
-                    term: Term::new(1),
-                    command: set("alpha", 1),
-                }],
-                leader_commit: LogIndex::new(1),
+                entries,
+                leader_commit: last_index,
             },
         ))
         .await;
@@ -902,36 +889,44 @@ async fn a_failed_apply_stops_at_the_entry_and_can_be_retried() {
         !response.payload.success,
         "the apply failure must fail the request"
     );
-    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(log.last_index(), last_index);
     assert_eq!(
         log.commit_index(),
-        LogIndex::new(1),
-        "the entry stays committed so a later attempt can retry"
+        last_index,
+        "the entries stay committed so a later attempt can retry"
     );
     assert_eq!(
         log.last_applied(),
         LogIndex::new(0),
         "the applied cursor must not pass the failing entry"
     );
-    assert_eq!(storage.get(key("alpha")).unwrap(), None);
+    for &(name, _) in commands {
+        assert_eq!(
+            storage.get(key(name)).unwrap(),
+            None,
+            "[{name}] must not be applied past the failure"
+        );
+    }
 
     storage.allow_apply();
     supervisor
         .process_heartbeat(heartbeat(
             "leader",
             Term::new(1),
-            LogIndex::new(1),
+            last_index,
             Term::new(1),
-            LogIndex::new(1),
+            last_index,
         ))
         .await
         .unwrap();
 
-    assert_eq!(log.last_applied(), LogIndex::new(1));
-    assert_eq!(
-        storage.get(key("alpha")).unwrap(),
-        Some(Payload::Integer(1))
-    );
+    assert_eq!(log.last_applied(), last_index);
+    for &(name, value) in commands {
+        assert_eq!(
+            storage.get(key(name)).unwrap(),
+            Some(Payload::Integer(value))
+        );
+    }
 
     jobs.shutdown().await;
 }
@@ -1676,93 +1671,6 @@ async fn a_catch_up_refuses_a_stale_snapshot_without_touching_storage() {
     fixture.jobs.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_failed_apply_does_not_apply_later_entries_and_retries() {
-    let log = Arc::new(InMemoryCommandLog::default());
-    let storage = Arc::new(FakeStorage::default());
-    let client = cluster_client("node1", &[]);
-    let state = follower_state(
-        "node1",
-        log.clone(),
-        Arc::clone(&storage) as Arc<dyn Storage>,
-        Arc::clone(&client),
-    );
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
-
-    storage.fail_apply();
-    let response = supervisor
-        .process_append_entries(ClusterMessage::new(
-            node_id("leader"),
-            Term::new(1),
-            AppendEntriesRequest {
-                prev_index: LogIndex::new(0),
-                prev_term: Term::new(0),
-                entries: vec![
-                    LogEntry {
-                        index: LogIndex::new(1),
-                        term: Term::new(1),
-                        command: set("first", 1),
-                    },
-                    LogEntry {
-                        index: LogIndex::new(2),
-                        term: Term::new(1),
-                        command: set("second", 2),
-                    },
-                ],
-                leader_commit: LogIndex::new(2),
-            },
-        ))
-        .await;
-    assert!(!response.payload.success);
-    assert_eq!(log.last_index(), LogIndex::new(2));
-    assert_eq!(
-        log.commit_index(),
-        LogIndex::new(2),
-        "both entries stay committed so a retry can apply them"
-    );
-    assert_eq!(
-        log.last_applied(),
-        LogIndex::new(0),
-        "the applied cursor must not pass the failing entry"
-    );
-    assert_eq!(storage.get(key("first")).unwrap(), None);
-    assert_eq!(
-        storage.get(key("second")).unwrap(),
-        None,
-        "later entries are not applied past the failure"
-    );
-
-    storage.allow_apply();
-    supervisor
-        .process_heartbeat(heartbeat(
-            "leader",
-            Term::new(1),
-            LogIndex::new(2),
-            Term::new(1),
-            LogIndex::new(2),
-        ))
-        .await
-        .unwrap();
-
-    assert_eq!(log.last_applied(), LogIndex::new(2));
-    assert_eq!(
-        storage.get(key("first")).unwrap(),
-        Some(Payload::Integer(1))
-    );
-    assert_eq!(
-        storage.get(key("second")).unwrap(),
-        Some(Payload::Integer(2))
-    );
-
-    jobs.shutdown().await;
-}
-
 #[rstest]
 #[case::same_term(Term::new(1))]
 #[case::lower_term(Term::new(0))]
@@ -2132,46 +2040,43 @@ async fn a_same_term_winner_replaces_an_old_lower_term_leader() {
     fixture.jobs.shutdown().await;
 }
 
-#[tokio::test]
-async fn a_leader_rejects_a_write_after_the_shared_term_advanced_without_a_role_transition() {
-    let fixture = leader_fixture().await;
-    let leader = expect_leader(&fixture.handle.load());
-    let detached = leader.clone().into_follower(node_id("node2"));
-
-    detached
-        .process_vote(vote_request("node2", Term::new(2)))
-        .unwrap();
-    assert_eq!(detached.term(), Term::new(2));
-    assert!(
-        is_leader(&fixture.handle.load()),
-        "the supervisor has not transitioned the role yet"
-    );
-
-    let error = leader.push(set("alpha", 1)).await.unwrap_err();
-    assert!(matches!(
-        error,
-        NodeStateError::TermChanged { expected, current }
-            if expected == Term::new(1) && current == Term::new(2)
-    ));
-    assert_eq!(fixture.peer.appends.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.log.last_index(), LogIndex::new(0));
-    assert_eq!(fixture.log.commit_index(), LogIndex::new(0));
-    assert_eq!(fixture.log.last_applied(), LogIndex::new(0));
-    assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
-
-    fixture.jobs.shutdown().await;
+#[derive(Clone, Copy)]
+enum LeaderTermAdvance {
+    DetachedVote,
+    SupervisorStepDown,
 }
 
+#[rstest]
+#[case::detached_higher_term_vote(LeaderTermAdvance::DetachedVote)]
+#[case::supervisor_step_down(LeaderTermAdvance::SupervisorStepDown)]
 #[tokio::test]
-async fn a_stepped_down_leader_rejects_a_write_before_appending() {
+async fn a_leader_handle_cannot_write_after_the_shared_term_advances(
+    #[case] advance: LeaderTermAdvance,
+) {
     let fixture = leader_fixture().await;
     let leader = expect_leader(&fixture.handle.load());
 
-    fixture
-        .supervisor
-        .step_down(node_id("node2"))
-        .await
-        .unwrap();
+    match advance {
+        LeaderTermAdvance::DetachedVote => {
+            let detached = leader.clone().into_follower(node_id("node2"));
+            detached
+                .process_vote(vote_request("node2", Term::new(2)))
+                .unwrap();
+            assert_eq!(detached.term(), Term::new(2));
+            assert!(
+                is_leader(&fixture.handle.load()),
+                "the supervisor has not transitioned the role yet"
+            );
+        }
+        LeaderTermAdvance::SupervisorStepDown => {
+            fixture
+                .supervisor
+                .step_down(node_id("node2"))
+                .await
+                .unwrap();
+            assert!(is_follower(&fixture.handle.load()));
+        }
+    }
 
     let error = leader.push(set("alpha", 1)).await.unwrap_err();
     assert!(matches!(
@@ -2233,4 +2138,60 @@ async fn a_leader_serves_a_consistent_log_response_while_a_write_is_in_flight() 
     );
 
     fixture.jobs.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_term_advance_waits_for_an_in_flight_commit() {
+    let peer = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::approve())],
+    );
+    let log = Arc::new(FakeLog::default());
+    let state = follower_state(
+        "node1",
+        log.clone(),
+        Arc::new(FakeStorage::default()),
+        Arc::clone(&client),
+    );
+    let leader = state.into_candidate().start_election().await.unwrap();
+    let (supervisor, jobs, handle) = harness(
+        Node::Leader(leader.clone()),
+        test_registry(),
+        long_config(),
+        client,
+        log.clone(),
+    );
+
+    let gate = AdvanceCommitGate::new();
+    log.block_next_advance_commit(Arc::clone(&gate));
+    let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
+    gate.wait_until_entered().await;
+
+    let mut step_down = tokio::spawn({
+        let supervisor = Arc::clone(&supervisor);
+        async move { supervisor.step_down(node_id("node2")).await }
+    });
+    let step_down_finished = tokio::time::timeout(Duration::from_millis(50), &mut step_down)
+        .await
+        .is_ok();
+    assert!(
+        !step_down_finished,
+        "a demotion must wait for the in-flight commit instead of changing the term under it"
+    );
+    assert_eq!(
+        expect_leader(&handle.load()).term(),
+        Term::new(1),
+        "the shared term must not advance while the write owns the apply lock"
+    );
+
+    gate.release();
+    push.await.expect("push task panicked").unwrap();
+    step_down.await.expect("step-down task panicked").unwrap();
+
+    assert!(is_follower(&handle.load()));
+    assert_eq!(expect_follower(&handle.load()).term(), Term::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(1));
+    assert_eq!(log.last_applied(), LogIndex::new(1));
+    jobs.shutdown().await;
 }

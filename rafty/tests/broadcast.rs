@@ -4,7 +4,6 @@ mod support;
 
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
-use rafty::transport::model::vote::VoteRequest;
 use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
@@ -38,17 +37,6 @@ fn append_request(from: &str) -> ClusterMessage<AppendEntriesRequest> {
     )
 }
 
-fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
-    ClusterMessage::new(
-        node_id(from),
-        Term::new(term),
-        VoteRequest {
-            last_index: LogIndex::default(),
-            last_term: Term::default(),
-        },
-    )
-}
-
 #[tokio::test]
 async fn single_node_cluster_reach_quorum_with_itself() {
     let term = AtomicU64::new(1);
@@ -57,7 +45,7 @@ async fn single_node_cluster_reach_quorum_with_itself() {
     assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
     assert!(
         client
-            .ask_for_vote(&term, vote_request("node1", 1))
+            .ask_for_vote(&term, vote_request("node1", Term::new(1)))
             .await
             .is_ok()
     );
@@ -96,6 +84,24 @@ async fn heartbeat_reaches_every_peer() {
 }
 
 #[tokio::test]
+async fn an_in_flight_broadcast_does_not_hold_the_peer_map_lock() {
+    let peer = Arc::new(Counters::default());
+    let (client, peer_map) = cluster_client_with_peer_map(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::hanging())],
+    );
+
+    let call = tokio::spawn(async move { client.heartbeat(heartbeat("node1")).await });
+    wait_until(|| peer.heartbeats.load(Ordering::SeqCst) == 1).await;
+
+    assert!(
+        peer_map.try_get_mut(&node_id("node2")).is_present(),
+        "an in-flight RPC must not keep a peer-map shard locked"
+    );
+    let _ = call.await.expect("broadcast task panicked");
+}
+
+#[tokio::test]
 async fn vote_quorum_ignores_no_votes() {
     let term = AtomicU64::new(1);
     let peer = Arc::new(Counters::default());
@@ -108,7 +114,9 @@ async fn vote_quorum_ignores_no_votes() {
         ],
     );
 
-    let result = client.ask_for_vote(&term, vote_request("node1", 1)).await;
+    let result = client
+        .ask_for_vote(&term, vote_request("node1", Term::new(1)))
+        .await;
 
     assert!(
         result.is_err(),

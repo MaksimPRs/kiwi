@@ -232,6 +232,10 @@ impl<S: StateOption> State<S> {
 
     /// Raises the shared term to at least `term`, returning the previous value.
     pub(crate) fn raise_term(&self, term: Term) -> Term {
+        // Term changes and the leader-write fence share the apply mutex. A
+        // demotion therefore cannot land between `push`'s term check and the
+        // log mutation protected by that check.
+        let _guard = self.lock_apply();
         Term::new(self.term.fetch_max(term.get(), Ordering::Relaxed))
     }
 
@@ -415,6 +419,7 @@ impl<S: StateOption> State<S> {
                 candidate_id: candidate_id.clone(),
             });
         }
+        let _guard = self.lock_apply();
         let proposed_term = request.metadata.term;
         let current_term = Term::new(self.term.fetch_max(proposed_term.get(), Ordering::Relaxed));
         let local_last_term = self.log.last_term();
@@ -459,8 +464,7 @@ impl<S: StateOption> State<S> {
                 ),
             )
         } else {
-            self.term
-                .fetch_max(request.metadata.term.get(), Ordering::Relaxed);
+            self.raise_term(request.metadata.term);
             self.cluster_nodes.install_configuration(request).await
         };
         self._construct_msg(ack)
@@ -548,7 +552,7 @@ impl State<Follower> {
         sender: NodeId,
         proposed_term: Term,
     ) -> Result<(), NodeStateError> {
-        let previous_term = Term::new(self.term.fetch_max(proposed_term.get(), Ordering::Relaxed));
+        let previous_term = self.raise_term(proposed_term);
         if previous_term > proposed_term {
             return Err(NodeStateError::HeartbeatTermTooLow {
                 local_term: previous_term,
@@ -644,7 +648,10 @@ impl State<Candidate> {
     }
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
-        let election_term = Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
+        let election_term = {
+            let _guard = self.lock_apply();
+            Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
+        };
         let request = self._construct_msg(VoteRequest {
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),

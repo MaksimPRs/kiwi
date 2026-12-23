@@ -3,24 +3,12 @@
 mod support;
 
 use rafty::node_state::{NodeStateError, State, states::Follower};
-use rafty::transport::model::vote::VoteRequest;
-use rafty::transport::model::{ClusterMessage, LogIndex, Term};
+use rafty::transport::model::Term;
 use support::*;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-fn vote_request(from: &str, term: Term) -> ClusterMessage<VoteRequest> {
-    ClusterMessage::new(
-        node_id(from),
-        term,
-        VoteRequest {
-            last_index: LogIndex::default(),
-            last_term: Term::default(),
-        },
-    )
-}
 
 fn plain_follower() -> State<Follower> {
     follower_state(

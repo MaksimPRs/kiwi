@@ -214,9 +214,13 @@ impl JobRegistry {
             return None;
         };
 
+        // Fence the previous run before the replacement can start executing.
+        if let Some((_, old)) = self.running_jobs.remove(&job_key) {
+            self.fence(job_key, old);
+        }
+
         let running = self.spawn_driver(job);
         let generation = running.context.generation;
-
         if let Some(old) = self.running_jobs.insert(job_key, running) {
             self.fence(job_key, old);
             debug!("Replaced running job {job_key:?} with generation {generation}");

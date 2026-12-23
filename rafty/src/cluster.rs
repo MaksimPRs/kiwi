@@ -546,7 +546,11 @@ pub enum MembershipError {
 pub struct ClusterMembership {
     configuration: ArcSwap<ClusterConfiguration>,
     journal: Option<Arc<dyn ConfigurationJournal>>,
+    writes: Mutex<MembershipWrite>,
 }
+
+#[derive(Debug, Default)]
+pub(crate) struct MembershipWrite;
 
 impl ClusterMembership {
     pub fn new(configuration: Valid<ClusterConfiguration>) -> Self {
@@ -555,25 +559,25 @@ impl ClusterMembership {
             // Configuration changes are rare, so keeping them in memory by default
             // makes the applied entries inspectable without any extra wiring.
             journal: Some(Arc::new(InMemoryConfigurationJournal::default())),
-        }
-    }
-
-    /// Creates a membership that does not keep a history of applied entries.
-    pub fn without_journal(configuration: Valid<ClusterConfiguration>) -> Self {
-        Self {
-            configuration: ArcSwap::from_pointee(configuration.into_inner()),
-            journal: None,
+            writes: Mutex::default(),
         }
     }
 
     pub fn with_journal(
         configuration: Valid<ClusterConfiguration>,
-        journal: Arc<dyn ConfigurationJournal>,
+        journal: Option<Arc<dyn ConfigurationJournal>>,
     ) -> Self {
         Self {
             configuration: ArcSwap::from_pointee(configuration.into_inner()),
-            journal: Some(journal),
+            journal,
+            writes: Mutex::default(),
         }
+    }
+
+    pub(crate) fn write_guard(&self) -> std::sync::MutexGuard<'_, MembershipWrite> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn configuration(&self) -> Arc<ClusterConfiguration> {
@@ -596,17 +600,17 @@ impl ClusterMembership {
         &self,
         snapshot: ClusterConfiguration,
     ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
-        // TODO Possible data race: by the time current thread reaches store
-        // another thread might override the self.configuration
+        let _write = self.write_guard();
         let current = self.configuration();
         let snapshot = Unvalidated::new(snapshot).validate_with(current.as_ref())?;
-        Ok(self.install_validated(snapshot))
+        Ok(self.install_validated_locked(snapshot, &_write))
     }
 
-    /// Installs a configuration whose validation already produced a `Valid` proof.
-    pub(crate) fn install_validated(
+    /// Installs a configuration while the caller holds [`Self::write_guard`].
+    pub(crate) fn install_validated_locked(
         &self,
         configuration: Valid<ClusterConfiguration>,
+        _guard: &std::sync::MutexGuard<'_, MembershipWrite>,
     ) -> Arc<ClusterConfiguration> {
         let configuration = Arc::new(configuration.into_inner());
         self.configuration.store(Arc::clone(&configuration));
@@ -618,6 +622,16 @@ impl ClusterMembership {
     /// [`ClusterMembership::apply`] records automatically; this is for the leader path,
     /// where the configuration is installed as a snapshot after the quorum ack.
     pub fn record_committed(&self, entry: ConfigurationEntry) -> Result<(), MembershipError> {
+        let _write = self.write_guard();
+        self.record_committed_locked(entry, &_write)
+    }
+
+    /// Records a committed entry while the caller holds [`Self::write_guard`].
+    pub(crate) fn record_committed_locked(
+        &self,
+        entry: ConfigurationEntry,
+        _guard: &std::sync::MutexGuard<'_, MembershipWrite>,
+    ) -> Result<(), MembershipError> {
         if let Some(journal) = &self.journal {
             journal.record(entry)?;
         }
@@ -633,6 +647,7 @@ impl ClusterMembership {
         &self,
         entry: ConfigurationEntry,
     ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
+        let _write = self.write_guard();
         let current = self.configuration();
         if entry.index <= current.index {
             return Ok(current);
@@ -648,8 +663,8 @@ impl ClusterMembership {
             });
         }
         let next = current.validated_plan(&entry.change)?;
-        self.record_committed(entry)?;
-        Ok(self.install_validated(next.into_validated()))
+        self.record_committed_locked(entry, &_write)?;
+        Ok(self.install_validated_locked(next.into_validated(), &_write))
     }
 }
 
@@ -823,7 +838,7 @@ mod tests {
     #[test]
     fn journal_records_applied_entries() {
         let journal = Arc::new(InMemoryConfigurationJournal::default());
-        let membership = ClusterMembership::with_journal(three_voters(), journal.clone());
+        let membership = ClusterMembership::with_journal(three_voters(), Some(journal.clone()));
         let entry = ConfigurationEntry::new(
             LogIndex::new(1),
             Term::new(2),

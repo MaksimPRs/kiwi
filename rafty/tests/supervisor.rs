@@ -106,17 +106,6 @@ fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
     )
 }
 
-fn vote_request(from: &str, term: u64) -> ClusterMessage<VoteRequest> {
-    ClusterMessage::new(
-        node_id(from),
-        Term::new(term),
-        VoteRequest {
-            last_index: LogIndex::default(),
-            last_term: Term::default(),
-        },
-    )
-}
-
 fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
     heartbeat_at(from, term, 0, 0, 0)
 }
@@ -816,7 +805,11 @@ async fn vote_during_an_election_waits_and_steps_the_winner_down() {
 
     let vote = {
         let supervisor = Arc::clone(&supervisor);
-        tokio::spawn(async move { supervisor.process_vote(vote_request("node2", 2)).await })
+        tokio::spawn(async move {
+            supervisor
+                .process_vote(vote_request("node2", Term::new(2)))
+                .await
+        })
     };
     settle().await;
 
@@ -992,7 +985,7 @@ async fn a_higher_term_vote_steps_a_candidate_down() {
     let (supervisor, jobs, handle) = candidate_supervisor();
 
     let response = supervisor
-        .process_vote(vote_request("node2", 2))
+        .process_vote(vote_request("node2", Term::new(2)))
         .await
         .unwrap();
 
