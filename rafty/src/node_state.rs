@@ -94,6 +94,7 @@ pub enum NodeStateError {
         local_term: Term,
         request_term: Term,
     },
+    // FIXME get rid of it
     #[error("command [{command}] is not supported")]
     UnsupportedCommand { command: &'static str },
     #[error("node [{node_id}] is not the leader")]
@@ -528,7 +529,6 @@ impl State<Follower> {
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         match command {
             Command::Get(_) => Ok(()),
-            // FIXME
             Command::Update(_, _) => Err(NodeStateError::UnsupportedCommand { command: "Update" }),
             Command::Set(_, _, _) | Command::Delete(_, _) => Err(NodeStateError::NotLeader {
                 node_id: self.node_id.clone(),
