@@ -554,13 +554,12 @@ pub(crate) struct MembershipWrite;
 
 impl ClusterMembership {
     pub fn new(configuration: Valid<ClusterConfiguration>) -> Self {
-        Self {
-            configuration: ArcSwap::from_pointee(configuration.into_inner()),
+        Self::with_journal(
+            configuration,
             // Configuration changes are rare, so keeping them in memory by default
             // makes the applied entries inspectable without any extra wiring.
-            journal: Some(Arc::new(InMemoryConfigurationJournal::default())),
-            writes: Mutex::default(),
-        }
+            Some(Arc::new(InMemoryConfigurationJournal::default())),
+        )
     }
 
     pub fn with_journal(
