@@ -3,6 +3,7 @@
 mod support;
 
 use rafty::node_state::{NodeStateError, State, states::Follower};
+use rafty::transport::model::Term;
 use support::*;
 
 use std::sync::Arc;
@@ -46,12 +47,12 @@ async fn transitions_preserve_node_id_and_share_the_term() {
 
     // The term lives behind a shared pointer: bumping it through one handle is visible
     // through every other handle derived from the same node.
-    let _ = follower.process_vote(node_id("peer"), 7);
-    assert_eq!(candidate.term(), 7);
+    let _ = follower.process_vote(vote_request("peer", Term::new(7)));
+    assert_eq!(candidate.term().get(), 7);
 
     let leader = candidate.into_leader();
     assert_eq!(leader.node_id(), follower.node_id());
-    assert_eq!(leader.term(), 7);
+    assert_eq!(leader.term().get(), 7);
 }
 
 #[tokio::test]
@@ -68,11 +69,13 @@ async fn candidate_and_leader_can_step_down_to_a_known_leader() {
 async fn vote_from_higher_term_is_granted_and_advances_the_term() {
     let state = follower_with_candidates(&["peer"]);
 
-    let response = state.process_vote(node_id("peer"), 5).unwrap();
+    let response = state
+        .process_vote(vote_request("peer", Term::new(5)))
+        .unwrap();
 
     assert!(response.payload.voted);
-    assert_eq!(state.term(), 5);
-    assert_eq!(response.metadata.term, 5);
+    assert_eq!(state.term().get(), 5);
+    assert_eq!(response.metadata.term.get(), 5);
     assert_eq!(response.metadata.node_id, node_id("node1"));
 }
 
@@ -81,32 +84,37 @@ async fn vote_from_higher_term_is_granted_and_advances_the_term() {
 async fn second_vote_in_the_same_term_is_denied() {
     let state = follower_with_candidates(&["peer-a", "peer-b"]);
 
-    assert!(state.process_vote(node_id("peer-a"), 5).unwrap().payload.voted);
-    assert!(!state.process_vote(node_id("peer-b"), 5).unwrap().payload.voted);
-    assert_eq!(state.term(), 5);
+    assert!(state.process_vote(vote_request("peer-a", Term::new(5))).unwrap().payload.voted);
+    assert!(!state.process_vote(vote_request("peer-b", Term::new(5))).unwrap().payload.voted);
+    assert_eq!(state.term().get(), 5);
 }
 
 #[tokio::test]
 async fn vote_from_lower_term_is_denied() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), 10);
+    let _ = state.process_vote(vote_request("peer", Term::new(10)));
 
-    let response = state.process_vote(node_id("peer"), 3).unwrap();
+    let response = state
+        .process_vote(vote_request("peer", Term::new(3)))
+        .unwrap();
 
     assert!(!response.payload.voted);
-    assert_eq!(state.term(), 10);
+    assert_eq!(state.term().get(), 10);
 }
 
 #[tokio::test]
 async fn vote_response_reports_the_responders_term() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), 10);
+    let _ = state.process_vote(vote_request("peer", Term::new(10)));
 
-    let response = state.process_vote(node_id("peer"), 3).unwrap();
+    let response = state
+        .process_vote(vote_request("peer", Term::new(3)))
+        .unwrap();
 
     assert!(!response.payload.voted);
     assert_eq!(
-        response.metadata.term, 10,
+        response.metadata.term.get(),
+        10,
         "a stale candidate must learn the current term"
     );
 }
@@ -115,7 +123,9 @@ async fn vote_response_reports_the_responders_term() {
 async fn vote_from_an_unknown_candidate_is_rejected() {
     let state = plain_follower();
 
-    let error = state.process_vote(node_id("whoever"), 1).unwrap_err();
+    let error = state
+        .process_vote(vote_request("whoever", Term::new(1)))
+        .unwrap_err();
 
     assert!(matches!(
         &error,
@@ -127,7 +137,7 @@ async fn vote_from_an_unknown_candidate_is_rejected() {
         "unexpected message: {error}"
     );
     assert_eq!(
-        state.term(),
+        state.term().get(),
         0,
         "an unknown candidate must not advance the term"
     );
@@ -139,24 +149,24 @@ async fn candidate_vote_uses_the_same_term_bookkeeping() {
 
     assert!(
         candidate
-            .process_vote(node_id("candidate2"), 2)
+            .process_vote(vote_request("candidate2", Term::new(2)))
             .unwrap()
             .payload
             .voted
     );
     assert!(
         !candidate
-            .process_vote(node_id("candidate2"), 2)
+            .process_vote(vote_request("candidate2", Term::new(2)))
             .unwrap()
             .payload
             .voted
     );
-    assert_eq!(candidate.term(), 2);
+    assert_eq!(candidate.term().get(), 2);
 }
 
 #[tokio::test]
 async fn term_starts_at_zero() {
-    assert_eq!(plain_follower().term(), 0);
+    assert_eq!(plain_follower().term().get(), 0);
 }
 
 #[tokio::test]
@@ -171,7 +181,7 @@ async fn election_is_won_when_peers_approve() {
         .expect("election should succeed");
 
     assert_eq!(
-        leader.term(),
+        leader.term().get(),
         1,
         "an election must bump the term exactly once"
     );
@@ -209,16 +219,18 @@ async fn vote_responses_from_a_superseded_term_are_ignored() {
     // The yes-vote for term 1 is on its way back when a vote request for a
     // higher term reaches this node and advances the shared term.
     wait_until(|| peer.votes.load(Ordering::SeqCst) == 1).await;
-    let higher = probe.process_vote(node_id("node2"), 2).unwrap();
+    let higher = probe
+        .process_vote(vote_request("node2", Term::new(2)))
+        .unwrap();
     assert!(higher.payload.voted);
-    assert_eq!(higher.metadata.term, 2);
+    assert_eq!(higher.metadata.term.get(), 2);
 
     tokio::time::advance(PEER_DELAY).await;
     settle().await;
 
     assert_eq!(
         peer.terms(),
-        vec![1],
+        vec![Term::new(1)],
         "the pending reply was cast for the term the candidate campaigned in"
     );
     assert!(
@@ -231,7 +243,7 @@ async fn vote_responses_from_a_superseded_term_are_ignored() {
         .expect("election task panicked")
         .expect_err("a vote for the superseded term must not elect a leader");
     assert_eq!(
-        follower.term(),
+        follower.term().get(),
         2,
         "the node keeps the higher term it observed"
     );
@@ -262,7 +274,9 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
     // The yes-vote has already been counted when the vote request for a higher
     // term reaches this node, so the win belongs to a term the node left.
     relay.wait_until_asked().await;
-    let higher = probe.process_vote(node_id("node2"), 2).unwrap();
+    let higher = probe
+        .process_vote(vote_request("node2", Term::new(2)))
+        .unwrap();
     assert!(higher.payload.voted);
 
     let follower = election
@@ -270,7 +284,7 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
         .expect("election task panicked")
         .expect_err("a quorum gathered in term 1 must not elect a leader in term 2");
     assert_eq!(
-        follower.term(),
+        follower.term().get(),
         2,
         "the node keeps the higher term it observed"
     );
@@ -281,7 +295,7 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
     );
     assert_eq!(
         relay.counters.terms(),
-        vec![1],
+        vec![Term::new(1)],
         "the counted vote was cast for the campaign's term"
     );
 }
@@ -297,7 +311,7 @@ async fn election_is_lost_when_no_peer_can_be_reached() {
         .await
         .expect_err("an unreachable peer cannot form a quorum");
 
-    assert_eq!(follower.term(), 1);
+    assert_eq!(follower.term().get(), 1);
     assert_eq!(
         follower.leader_id(),
         None,
@@ -327,14 +341,14 @@ async fn election_times_out_when_peers_do_not_answer() {
 #[ignore = "known bug: AtomicU64::fetch_add wraps, so a term at u64::MAX becomes 0"]
 async fn term_does_not_wrap_around() {
     let state = follower_with_candidates(&["peer"]);
-    let _ = state.process_vote(node_id("peer"), u64::MAX);
+    let _ = state.process_vote(vote_request("peer", Term::new(u64::MAX)));
     let observer = state.clone();
     let candidate = state.into_candidate();
 
     let _ = candidate.start_election().await;
 
     assert_eq!(
-        observer.term(),
+        observer.term().get(),
         u64::MAX,
         "terms must saturate instead of wrapping to zero"
     );

@@ -2,12 +2,9 @@
 
 mod support;
 
-use chrono::Utc;
-use rafty::transport::model::ClusterMessage;
-use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
-use rafty::transport::model::log::LogReplicationRequest;
-use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::log::{AppendEntriesRequest, LogReplicationRequest};
+use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
 use std::sync::Arc;
@@ -18,19 +15,25 @@ use tokio::time::timeout;
 fn heartbeat(from: &str) -> ClusterMessage<HeartbeatRequest> {
     ClusterMessage::new(
         node_id(from),
-        1,
+        Term::new(1),
         HeartbeatRequest {
-            timestamp: Utc::now(),
-            last_change: Default::default(),
+            last_index: LogIndex::default(),
+            last_term: Term::default(),
+            commit_index: LogIndex::default(),
         },
     )
 }
 
-fn write() -> ClusterMessage<Command> {
+fn append_request(from: &str) -> ClusterMessage<AppendEntriesRequest> {
     ClusterMessage::new(
-        node_id("node1"),
-        1,
-        Command::Set(key("k"), Payload::Integer(1), Utc::now()),
+        node_id(from),
+        Term::new(1),
+        AppendEntriesRequest {
+            prev_index: LogIndex::default(),
+            prev_term: Term::default(),
+            entries: Vec::new(),
+            leader_commit: LogIndex::default(),
+        },
     )
 }
 
@@ -42,11 +45,11 @@ async fn single_node_cluster_reach_quorum_with_itself() {
     assert!(client.heartbeat(heartbeat("node1")).await.is_ok());
     assert!(
         client
-            .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+            .ask_for_vote(&term, vote_request("node1", Term::new(1)))
             .await
             .is_ok()
     );
-    assert!(client.push(write()).await.is_ok());
+    assert!(client.append_entries(append_request("node1")).await.is_ok());
 }
 
 #[tokio::test]
@@ -81,6 +84,24 @@ async fn heartbeat_reaches_every_peer() {
 }
 
 #[tokio::test]
+async fn an_in_flight_broadcast_does_not_hold_the_peer_map_lock() {
+    let peer = Arc::new(Counters::default());
+    let (client, peer_map) = cluster_client_with_peer_map(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::hanging())],
+    );
+
+    let call = tokio::spawn(async move { client.heartbeat(heartbeat("node1")).await });
+    wait_until(|| peer.heartbeats.load(Ordering::SeqCst) == 1).await;
+
+    assert!(
+        peer_map.try_get_mut(&node_id("node2")).is_present(),
+        "an in-flight RPC must not keep a peer-map shard locked"
+    );
+    let _ = call.await.expect("broadcast task panicked");
+}
+
+#[tokio::test]
 async fn vote_quorum_ignores_no_votes() {
     let term = AtomicU64::new(1);
     let peer = Arc::new(Counters::default());
@@ -94,7 +115,7 @@ async fn vote_quorum_ignores_no_votes() {
     );
 
     let result = client
-        .ask_for_vote(&term, ClusterMessage::new(node_id("node1"), 1, VoteRequest))
+        .ask_for_vote(&term, vote_request("node1", Term::new(1)))
         .await;
 
     assert!(
@@ -134,7 +155,11 @@ async fn quorum_does_not_wait_for_a_hung_peer() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
@@ -158,14 +183,18 @@ async fn five_node_quorum_needs_two_remote_votes() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
         "two remote acknowledgements plus the leader form a majority of five"
     );
-    assert_eq!(approval_a.payloads.load(Ordering::SeqCst), 1);
-    assert_eq!(approval_b.payloads.load(Ordering::SeqCst), 1);
+    assert_eq!(approval_a.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(approval_b.appends.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -184,7 +213,11 @@ async fn broadcast_without_quorum_terminates() {
         ],
     );
 
-    let result = timeout(Duration::from_millis(100), client.push(write())).await;
+    let result = timeout(
+        Duration::from_millis(100),
+        client.append_entries(append_request("node1")),
+    )
+    .await;
 
     assert!(
         result.is_ok(),
@@ -206,9 +239,10 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),
@@ -220,7 +254,7 @@ async fn ask_for_log_routes_to_the_node_named_in_the_params() {
         "the caller must call the leader specified in the first param"
     );
     assert_eq!(leader.log_requests.load(Ordering::SeqCst), 1);
-    assert!(response.unwrap().commands.is_empty());
+    assert!(response.unwrap().payload.entries.is_empty());
 }
 
 #[tokio::test]
@@ -232,9 +266,10 @@ async fn ask_for_log_fails_for_an_unknown_node() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),
@@ -257,9 +292,10 @@ async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
             node_id("leader"),
             ClusterMessage::new(
                 node_id("follower"),
-                1,
+                Term::new(1),
                 LogReplicationRequest {
-                    cursor_from: Utc::now(),
+                    prev_index: LogIndex::default(),
+                    prev_term: Term::default(),
                     chunk_size: 10,
                 },
             ),

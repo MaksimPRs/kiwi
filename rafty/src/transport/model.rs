@@ -1,7 +1,104 @@
 use crate::node_state::NodeId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt::{Debug, Display};
+use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::Arc;
+
+/// A Raft term (leader epoch).
+///
+/// Zero is the initial term, so every `u64` is a valid term.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct Term(u64);
+
+impl Term {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Display for Term {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// A 1-based log position, or the default (zero) value for "no entry".
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogIndex(Option<NonZeroU64>);
+
+impl LogIndex {
+    pub const fn new(value: u64) -> Self {
+        match NonZeroU64::new(value) {
+            Some(index) => Self(Some(index)),
+            None => Self(None),
+        }
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        match self.0 {
+            Some(index) => index.get(),
+            None => 0,
+        }
+    }
+
+    pub const fn is_none(self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The next position, or `None` when the index would overflow.
+    pub fn next(self) -> Option<Self> {
+        self.as_u64().checked_add(1).map(Self::new)
+    }
+
+    /// `Some(default)` when subtracting exactly reaches zero.
+    pub fn checked_sub(self, amount: u64) -> Option<Self> {
+        self.as_u64().checked_sub(amount).map(Self::new)
+    }
+
+    /// The distance from an earlier position, or `None` when `earlier` is ahead.
+    pub const fn distance_from(self, earlier: Self) -> Option<u64> {
+        self.as_u64().checked_sub(earlier.as_u64())
+    }
+
+    pub const fn saturating_sub(self, amount: u64) -> Self {
+        Self::new(self.as_u64().saturating_sub(amount))
+    }
+}
+
+impl Debug for LogIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("LogIndex")
+            .field(&self.as_u64())
+            .finish()
+    }
+}
+
+impl Display for LogIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.as_u64(), formatter)
+    }
+}
+
+impl Serialize for LogIndex {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.as_u64())
+    }
+}
+
+impl<'de> Deserialize<'de> for LogIndex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::new(u64::deserialize(deserializer)?))
+    }
+}
 
 pub trait NodeAware {
     fn node_id(&self) -> &NodeId;
@@ -19,7 +116,7 @@ impl Key {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
     pub node_id: NodeId,
-    pub term: u64,
+    pub term: Term,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +140,7 @@ impl<T> Deref for ClusterMessage<T> {
 }
 
 impl<T> ClusterMessage<T> {
-    pub fn new(node_id: NodeId, term: u64, payload: T) -> Self {
+    pub fn new(node_id: NodeId, term: Term, payload: T) -> Self {
         Self {
             metadata: Metadata { node_id, term },
             payload,
@@ -52,30 +149,22 @@ impl<T> ClusterMessage<T> {
 }
 
 pub mod common {
-    use crate::transport::model::Key;
-    use chrono::{DateTime, Utc};
+    use crate::transport::model::{LogIndex, Term};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct HeartbeatRequest {
-        pub timestamp: DateTime<Utc>,
-        pub last_change: DateTime<Utc>,
+        /// The leader's last log index.
+        pub last_index: LogIndex,
+        /// The term of the leader's last log entry (or snapshot boundary).
+        pub last_term: Term,
+        /// The leader's current commit index.
+        pub commit_index: LogIndex,
     }
 
+    /// Heartbeat acknowledgement; carries no payload beyond the message metadata.
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct HeartbeatResponse {
-        pub timestamp: DateTime<Utc>,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct CommitRequest {
-        pub key: Key,
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct CommitResponse {
-        pub key: Key,
-    }
+    pub struct HeartbeatResponse {}
 }
 
 pub mod command {
@@ -95,12 +184,11 @@ pub mod command {
         Modify,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum Command {
         Set(Key, Payload, DateTime<Utc>), // TODO wrapping with Arc may have sense
-        Commit(Key, DateTime<Utc>),
         Get(Key),
-        Update(DateTime<Utc>), // reserved for future implementation
+        Update(Key, DateTime<Utc>), // reserved for future implementation
         Delete(Key, DateTime<Utc>),
     }
 
@@ -109,7 +197,7 @@ pub mod command {
             match self {
                 Command::Set(_, _, _) | Command::Delete(_, _) => CommandType::Write,
                 Command::Get(_) => CommandType::Read,
-                Command::Update(_) | Command::Commit(_, _) => CommandType::Modify,
+                Command::Update(_, _) => CommandType::Modify,
             }
         }
     }
@@ -118,16 +206,15 @@ pub mod command {
         fn timestamp(&self) -> Option<DateTime<Utc>> {
             use self::Command::*;
             match self {
-                Set(_, _, timestamp)
-                | Update(timestamp)
-                | Commit(_, timestamp)
-                | Delete(_, timestamp) => Some(*timestamp),
+                Set(_, _, timestamp) | Update(_, timestamp) | Delete(_, timestamp) => {
+                    Some(*timestamp)
+                }
                 Get(_) => None,
             }
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub enum Payload {
         Integer(i64),
         Float(f64),
@@ -138,30 +225,79 @@ pub mod command {
 }
 
 pub mod log {
-    use crate::transport::model::command::Command;
-    use chrono::{DateTime, Utc};
+    use crate::log::{LogEntry, LogSnapshot};
+    use crate::transport::model::{LogIndex, Term};
     use serde::{Deserialize, Serialize};
 
+    /// Leader push for newly appended entries.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct AppendEntriesRequest {
+        /// Index of the entry preceding `entries` (the default [`LogIndex`] means
+        /// the start of the log).
+        pub prev_index: LogIndex,
+        /// Term of the entry at `prev_index` (the default [`Term`] for the
+        /// default [`LogIndex`]).
+        pub prev_term: Term,
+        /// New entries starting at `prev_index + 1`, contiguous by index.
+        pub entries: Vec<LogEntry>,
+        /// The leader's commit index.
+        pub leader_commit: LogIndex,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct AppendEntriesResponse {
+        /// `true` when the prefix matched and the entries were stored.
+        pub success: bool,
+        /// Hint for the caller when the append was rejected.
+        pub conflict_index: Option<LogIndex>,
+        /// Term at `conflict_index` on the responder, when known.
+        pub conflict_term: Option<Term>,
+    }
+
+    /// Follower-to-leader catch-up request.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct LogReplicationRequest {
-        pub cursor_from: Cursor,
+        /// The follower's last log index; the leader serves entries after it.
+        pub prev_index: LogIndex,
+        /// The follower's term at `prev_index`.
+        pub prev_term: Term,
+        /// Maximum number of entries to return.
         pub chunk_size: usize,
     }
 
-    pub type Cursor = DateTime<Utc>;
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     pub struct LogReplicationResponse {
-        pub cursor_id: Cursor,
-        pub commands: Vec<Command>,
+        /// `true` when `entries` continues the follower's prefix.
+        pub success: bool,
+        /// Entries after `prev_index`, in order.
+        pub entries: Vec<LogEntry>,
+        /// The leader's commit index.
+        pub leader_commit: LogIndex,
+        /// Conflict hint when the prefix was rejected.
+        pub conflict_index: Option<LogIndex>,
+        /// Term at the conflict index on the leader, when known.
+        pub conflict_term: Option<Term>,
+        /// The leader's last log index.
+        pub leader_last_index: LogIndex,
+        /// The term of the leader's last log entry.
+        pub leader_last_term: Term,
+        /// The leader's latest snapshot when it cannot serve entries after
+        /// `prev_index` (below the boundary or a term mismatch at the boundary).
+        pub snapshot: Option<LogSnapshot>,
     }
 }
 
 pub mod vote {
+    use crate::transport::model::{LogIndex, Term};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct VoteRequest;
+    pub struct VoteRequest {
+        /// The candidate's last log index (including its snapshot boundary).
+        pub last_index: LogIndex,
+        /// The candidate's last log term (including its snapshot boundary).
+        pub last_term: Term,
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct VoteResponse {
@@ -178,6 +314,7 @@ pub mod vote {
 pub mod membership {
     use crate::cluster::{ClusterConfiguration, ClusterId, ConfigurationEntry, NodeAddress};
     use crate::node_state::NodeId;
+    use crate::transport::model::LogIndex;
     use serde::{Deserialize, Serialize};
 
     /// Sent by a node that wants to become a member.
@@ -231,19 +368,19 @@ pub mod membership {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ConfigurationAck {
-        pub applied_index: u64,
+        pub applied_index: LogIndex,
         pub reason: Option<String>,
     }
 
     impl ConfigurationAck {
-        pub fn accepted(applied_index: u64) -> Self {
+        pub fn accepted(applied_index: LogIndex) -> Self {
             Self {
                 applied_index,
                 reason: None,
             }
         }
 
-        pub fn rejected(applied_index: u64, reason: impl Into<String>) -> Self {
+        pub fn rejected(applied_index: LogIndex, reason: impl Into<String>) -> Self {
             Self {
                 applied_index,
                 reason: Some(reason.into()),

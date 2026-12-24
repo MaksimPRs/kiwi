@@ -14,6 +14,7 @@
 //! received from the leader.
 
 use crate::node_state::NodeId;
+use crate::transport::model::{LogIndex, Term};
 use crate::validation::{Unvalidated, Valid, ValidateWith};
 use arc_swap::ArcSwap;
 use http::uri::Authority;
@@ -262,18 +263,18 @@ pub enum ConfigurationError {
 /// The full membership of a cluster at a given configuration index.
 ///
 /// The index is the Raft log index of the entry that produced this configuration.
-/// Bootstrap configuration has index `0`.
+/// Bootstrap configuration has index `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfiguration {
     pub cluster_id: ClusterId,
-    pub index: u64,
+    pub index: LogIndex,
     pub members: HashMap<NodeId, ClusterMember>,
 }
 
 impl ClusterConfiguration {
     pub fn new(
         cluster_id: ClusterId,
-        index: u64,
+        index: LogIndex,
         members: impl IntoIterator<Item = ClusterMember>,
     ) -> Result<Valid<Self>, ConfigurationError> {
         let mut by_id = HashMap::new();
@@ -391,10 +392,7 @@ impl ConfigChange {
     ) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
         self.validate_with(current.as_ref())?;
         let mut next = current.into_inner();
-        next.index = next
-            .index
-            .checked_add(1)
-            .ok_or(ConfigurationError::IndexOverflow)?;
+        next.index = next.index.next().ok_or(ConfigurationError::IndexOverflow)?;
         match self {
             ConfigChange::AddLearner { node_id, address } => {
                 next.members.insert(
@@ -450,13 +448,13 @@ impl ConfigurationChangePlan {
 /// index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigurationEntry {
-    pub index: u64,
-    pub term: u64,
+    pub index: LogIndex,
+    pub term: Term,
     pub change: ConfigChange,
 }
 
 impl ConfigurationEntry {
-    pub fn new(index: u64, term: u64, change: ConfigChange) -> Self {
+    pub fn new(index: LogIndex, term: Term, change: ConfigChange) -> Self {
         Self {
             index,
             term,
@@ -494,8 +492,10 @@ pub trait ConfigurationJournal: Debug + Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct InMemoryConfigurationJournal {
-    entries: Mutex<Vec<ConfigurationEntry>>,
+    entries: Mutex<JournalEntries>,
 }
+
+type JournalEntries = Vec<ConfigurationEntry>;
 
 impl ConfigurationJournal for InMemoryConfigurationJournal {
     fn record(&self, entry: ConfigurationEntry) -> Result<(), JournalError> {
@@ -527,11 +527,11 @@ pub enum MembershipError {
     },
     #[error("refusing stale configuration snapshot: index {snapshot_index} < {current_index}")]
     StaleSnapshot {
-        snapshot_index: u64,
-        current_index: u64,
+        snapshot_index: LogIndex,
+        current_index: LogIndex,
     },
     #[error("configuration entry gap: got index {got}, expected {expected}")]
-    EntryGap { got: u64, expected: u64 },
+    EntryGap { got: LogIndex, expected: LogIndex },
     #[error(transparent)]
     Configuration(#[from] ConfigurationError),
     #[error(transparent)]
@@ -546,34 +546,37 @@ pub enum MembershipError {
 pub struct ClusterMembership {
     configuration: ArcSwap<ClusterConfiguration>,
     journal: Option<Arc<dyn ConfigurationJournal>>,
+    writes: Mutex<MembershipWrite>,
 }
+
+#[derive(Debug, Default)]
+pub(crate) struct MembershipWrite;
 
 impl ClusterMembership {
     pub fn new(configuration: Valid<ClusterConfiguration>) -> Self {
-        Self {
-            configuration: ArcSwap::from_pointee(configuration.into_inner()),
+        Self::with_journal(
+            configuration,
             // Configuration changes are rare, so keeping them in memory by default
             // makes the applied entries inspectable without any extra wiring.
-            journal: Some(Arc::new(InMemoryConfigurationJournal::default())),
-        }
-    }
-
-    /// Creates a membership that does not keep a history of applied entries.
-    pub fn without_journal(configuration: Valid<ClusterConfiguration>) -> Self {
-        Self {
-            configuration: ArcSwap::from_pointee(configuration.into_inner()),
-            journal: None,
-        }
+            Some(Arc::new(InMemoryConfigurationJournal::default())),
+        )
     }
 
     pub fn with_journal(
         configuration: Valid<ClusterConfiguration>,
-        journal: Arc<dyn ConfigurationJournal>,
+        journal: Option<Arc<dyn ConfigurationJournal>>,
     ) -> Self {
         Self {
             configuration: ArcSwap::from_pointee(configuration.into_inner()),
-            journal: Some(journal),
+            journal,
+            writes: Mutex::default(),
         }
+    }
+
+    pub(crate) fn write_guard(&self) -> std::sync::MutexGuard<'_, MembershipWrite> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn configuration(&self) -> Arc<ClusterConfiguration> {
@@ -596,17 +599,17 @@ impl ClusterMembership {
         &self,
         snapshot: ClusterConfiguration,
     ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
-        // TODO Possible data race: by the time current thread reaches store
-        // another thread might override the self.configuration
+        let _write = self.write_guard();
         let current = self.configuration();
         let snapshot = Unvalidated::new(snapshot).validate_with(current.as_ref())?;
-        Ok(self.install_validated(snapshot))
+        Ok(self.install_validated_locked(snapshot, &_write))
     }
 
-    /// Installs a configuration whose validation already produced a `Valid` proof.
-    pub(crate) fn install_validated(
+    /// Installs a configuration while the caller holds [`Self::write_guard`].
+    pub(crate) fn install_validated_locked(
         &self,
         configuration: Valid<ClusterConfiguration>,
+        _guard: &std::sync::MutexGuard<'_, MembershipWrite>,
     ) -> Arc<ClusterConfiguration> {
         let configuration = Arc::new(configuration.into_inner());
         self.configuration.store(Arc::clone(&configuration));
@@ -618,6 +621,16 @@ impl ClusterMembership {
     /// [`ClusterMembership::apply`] records automatically; this is for the leader path,
     /// where the configuration is installed as a snapshot after the quorum ack.
     pub fn record_committed(&self, entry: ConfigurationEntry) -> Result<(), MembershipError> {
+        let _write = self.write_guard();
+        self.record_committed_locked(entry, &_write)
+    }
+
+    /// Records a committed entry while the caller holds [`Self::write_guard`].
+    pub(crate) fn record_committed_locked(
+        &self,
+        entry: ConfigurationEntry,
+        _guard: &std::sync::MutexGuard<'_, MembershipWrite>,
+    ) -> Result<(), MembershipError> {
         if let Some(journal) = &self.journal {
             journal.record(entry)?;
         }
@@ -633,19 +646,24 @@ impl ClusterMembership {
         &self,
         entry: ConfigurationEntry,
     ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
+        let _write = self.write_guard();
         let current = self.configuration();
         if entry.index <= current.index {
             return Ok(current);
         }
-        if entry.index != current.index + 1 {
+        let expected = current
+            .index
+            .next()
+            .ok_or(ConfigurationError::IndexOverflow)?;
+        if entry.index != expected {
             return Err(MembershipError::EntryGap {
                 got: entry.index,
-                expected: current.index + 1,
+                expected,
             });
         }
         let next = current.validated_plan(&entry.change)?;
-        self.record_committed(entry)?;
-        Ok(self.install_validated(next.into_validated()))
+        self.record_committed_locked(entry, &_write)?;
+        Ok(self.install_validated_locked(next.into_validated(), &_write))
     }
 }
 
@@ -668,7 +686,7 @@ mod tests {
     fn three_voters() -> Valid<ClusterConfiguration> {
         ClusterConfiguration::new(
             cluster_id(),
-            0,
+            LogIndex::default(),
             [
                 ClusterMember::voter(id("node1"), address("node1:1001")),
                 ClusterMember::voter(id("node2"), address("node2:1002")),
@@ -687,7 +705,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(next.index, 1);
+        assert_eq!(next.index, LogIndex::new(1));
         assert_eq!(next.voter_count(), 3);
         assert!(next.is_learner(&id("node4")));
     }
@@ -714,7 +732,7 @@ mod tests {
     fn removing_the_last_voter_is_rejected() {
         let single = ClusterConfiguration::new(
             cluster_id(),
-            0,
+            LogIndex::default(),
             [ClusterMember::voter(id("node1"), address("node1:1001"))],
         )
         .unwrap();
@@ -756,7 +774,7 @@ mod tests {
         };
 
         let plan = current.validated_plan(&change).unwrap();
-        assert_eq!(plan.configuration().index, 1);
+        assert_eq!(plan.configuration().index, LogIndex::new(1));
         assert!(plan.configuration().is_learner(&id("node4")));
         assert_eq!(plan.into_configuration(), current.applied(&change).unwrap());
     }
@@ -780,8 +798,8 @@ mod tests {
     fn membership_ignores_replayed_entries_and_rejects_gaps() {
         let membership = ClusterMembership::new(three_voters());
         let entry = ConfigurationEntry::new(
-            1,
-            3,
+            LogIndex::new(1),
+            Term::new(3),
             ConfigChange::AddLearner {
                 node_id: id("node4"),
                 address: address("node4:1004"),
@@ -790,21 +808,19 @@ mod tests {
 
         membership.apply(entry.clone()).unwrap();
         membership.apply(entry).unwrap();
-        assert_eq!(membership.configuration().index, 1);
+        assert_eq!(membership.configuration().index, LogIndex::new(1));
 
         let gap = ConfigurationEntry::new(
-            3,
-            3,
+            LogIndex::new(3),
+            Term::new(3),
             ConfigChange::Promote {
                 node_id: id("node4"),
             },
         );
         assert!(matches!(
             membership.apply(gap),
-            Err(MembershipError::EntryGap {
-                got: 3,
-                expected: 2
-            })
+            Err(MembershipError::EntryGap { got, expected })
+                if got == LogIndex::new(3) && expected == LogIndex::new(2)
         ));
     }
 
@@ -821,10 +837,10 @@ mod tests {
     #[test]
     fn journal_records_applied_entries() {
         let journal = Arc::new(InMemoryConfigurationJournal::default());
-        let membership = ClusterMembership::with_journal(three_voters(), journal.clone());
+        let membership = ClusterMembership::with_journal(three_voters(), Some(journal.clone()));
         let entry = ConfigurationEntry::new(
-            1,
-            2,
+            LogIndex::new(1),
+            Term::new(2),
             ConfigChange::AddLearner {
                 node_id: id("node4"),
                 address: address("node4:1004"),

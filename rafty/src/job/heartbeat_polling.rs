@@ -1,5 +1,6 @@
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
-use crate::supervisor::NodeSupervisor;
+use crate::job::runtime::NodeRuntime;
+use crate::node_state::Node;
 use async_trait::async_trait;
 use std::sync::Weak;
 use std::time::Duration;
@@ -7,12 +8,12 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct HeartbeatPollingJob {
     period: Duration,
-    supervisor: Weak<NodeSupervisor>,
+    runtime: Weak<NodeRuntime>,
 }
 
 impl HeartbeatPollingJob {
-    pub fn new(period: Duration, supervisor: Weak<NodeSupervisor>) -> Self {
-        Self { period, supervisor }
+    pub(crate) fn new(period: Duration, runtime: Weak<NodeRuntime>) -> Self {
+        Self { period, runtime }
     }
 }
 
@@ -23,16 +24,16 @@ impl Job for HeartbeatPollingJob {
             return Control::Done;
         }
 
-        let Some(supervisor) = self.supervisor.upgrade() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return Control::Done;
         };
-
-        match supervisor.send_heartbeat().await {
-            // A failed heartbeat must not stop the polling loop; the next tick retries.
-            Ok(true) | Err(_) => Control::Continue,
-            // The node has already stepped down; this run is obsolete.
-            Ok(false) => Control::Done,
-        }
+        let node = runtime.load();
+        let Node::Leader(leader) = &*node else {
+            return Control::Done;
+        };
+        // Retry failures on the next tick.
+        let _ = leader.send_heartbeat().await;
+        Control::Continue
     }
 
     fn key(&self) -> JobKey {

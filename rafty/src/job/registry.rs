@@ -11,7 +11,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-const AVAILABLE_JOBS_COUNT: usize = 4;
+const AVAILABLE_JOBS_COUNT: usize = 5;
 // const AVAILABLE_JOBS_COUNT: usize = std::mem::variant_count::<JobKey>();
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub enum JobKey {
     ElectionCountdown,
     LogReplication,
     Join,
+    Snapshot,
 }
 
 /// Fencing token for one run of a job.
@@ -134,13 +135,15 @@ struct Running {
     handle: JoinHandle<()>,
 }
 
+type RetiredJobs = Vec<(JobKey, JoinHandle<()>)>;
+
 #[derive(Debug)]
 pub struct JobRegistry {
     registered_jobs: DashMap<JobKey, Arc<dyn Job>>,
     running_jobs: DashMap<JobKey, Running>,
     /// Handles of runs fenced by `start`, kept only so [`JobRegistry::stop`]
     /// and [`JobRegistry::shutdown`] can wait for them.
-    retired_jobs: Mutex<Vec<(JobKey, JoinHandle<()>)>>,
+    retired_jobs: Mutex<RetiredJobs>,
     next_generation: AtomicU64,
     executor: Executor,
 }
@@ -163,7 +166,7 @@ impl JobRegistry {
         Self {
             registered_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
             running_jobs: DashMap::with_capacity(AVAILABLE_JOBS_COUNT),
-            retired_jobs: Mutex::new(Vec::new()),
+            retired_jobs: Mutex::default(),
             next_generation: AtomicU64::new(0),
             executor,
         }
@@ -211,9 +214,13 @@ impl JobRegistry {
             return None;
         };
 
+        // Fence the previous run before the replacement can start executing.
+        if let Some((_, old)) = self.running_jobs.remove(&job_key) {
+            self.fence(job_key, old);
+        }
+
         let running = self.spawn_driver(job);
         let generation = running.context.generation;
-
         if let Some(old) = self.running_jobs.insert(job_key, running) {
             self.fence(job_key, old);
             debug!("Replaced running job {job_key:?} with generation {generation}");
@@ -303,7 +310,7 @@ impl JobRegistry {
             .into_iter()
             .partition(|(key, _)| job_key.is_none_or(|wanted| *key == wanted));
         *retired = rest;
-        // drop(retired);
+        drop(retired);
         matching.into_iter().map(|(_, handle)| handle).collect()
     }
 

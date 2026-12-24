@@ -1,36 +1,66 @@
 //! Election timeout watchdog.
-//!
-//! The registry drives the deadline and restarts it on every heartbeat; this job only
-//! knows what to do when the countdown fires. It asks the supervisor to run one
-//! election, so the transition and the job lifecycle stay in one place.
 
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
-use crate::supervisor::{ElectionOutcome, NodeSupervisor};
+use crate::job::runtime::NodeRuntime;
+use crate::node_state::Node;
 use async_trait::async_trait;
-use log::trace;
+use log::{trace, warn};
 use std::range::RangeInclusive;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElectionOutcome {
+    Won,
+    Lost,
+    NotFollower,
+}
 
 #[derive(Debug)]
 pub struct ElectionCountdownJob {
     range: RangeInclusive<Duration>,
-    supervisor: Weak<NodeSupervisor>,
+    runtime: Weak<NodeRuntime>,
 }
 
 impl ElectionCountdownJob {
-    /// Creates a job with a fixed election timeout.
-    pub fn new(period: Duration, supervisor: Weak<NodeSupervisor>) -> Self {
-        Self::with_timeout_range((period..=period).into(), supervisor)
+    /// Creates a job whose timeout is redrawn from `range` on every reset.
+    pub(crate) fn new(range: RangeInclusive<Duration>, runtime: Weak<NodeRuntime>) -> Self {
+        Self { range, runtime }
     }
 
-    /// Creates a job whose election timeout is re-drawn from `range`
-    /// on every reset, as Raft recommends to avoid split votes.
-    pub fn with_timeout_range(
-        range: RangeInclusive<Duration>,
-        supervisor: Weak<NodeSupervisor>,
-    ) -> Self {
-        Self { range, supervisor }
+    async fn run_election(&self, runtime: &Arc<NodeRuntime>) -> ElectionOutcome {
+        let _guard = runtime.transition.lock().await;
+        let current = runtime.load();
+        let Node::Follower(follower) = &*current else {
+            return ElectionOutcome::NotFollower;
+        };
+        let follower = follower.clone();
+
+        runtime
+            .stop_jobs(&[JobKey::HeartbeatPooling, JobKey::LogReplication])
+            .await;
+
+        let candidate = follower.into_candidate();
+        runtime
+            .node
+            .store(Arc::new(Node::Candidate(candidate.clone())));
+
+        match candidate.start_election().await {
+            Ok(leader) => {
+                if let Err(error) = leader.apply_committed() {
+                    warn!("[election] unable to apply committed prefix: {error}");
+                }
+                runtime.node.store(Arc::new(Node::Leader(leader)));
+                runtime.start_heartbeat();
+                runtime.ensure_snapshot_job();
+                ElectionOutcome::Won
+            }
+            Err(follower) => {
+                runtime.node.store(Arc::new(Node::Follower(follower)));
+                runtime.ensure_snapshot_job();
+                ElectionOutcome::Lost
+            }
+        }
     }
 }
 
@@ -41,12 +71,12 @@ impl Job for ElectionCountdownJob {
             return Control::Done;
         }
 
-        let Some(supervisor) = self.supervisor.upgrade() else {
+        let Some(runtime) = self.runtime.upgrade() else {
             return Control::Done;
         };
 
         trace!("Election initiated");
-        match supervisor.run_election().await {
+        match self.run_election(&runtime).await {
             ElectionOutcome::Won => {
                 trace!("Election won. Turn to [Leader]");
                 Control::Done
