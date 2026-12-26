@@ -807,7 +807,14 @@ async fn vote_during_an_election_waits_and_steps_the_winner_down() {
         let supervisor = Arc::clone(&supervisor);
         tokio::spawn(async move {
             supervisor
-                .process_vote(vote_request("node2", Term::new(2)))
+                .process_vote(ClusterMessage::new(
+                    node_id("node2"),
+                    Term::new(2),
+                    VoteRequest {
+                        last_index: LogIndex::new(1),
+                        last_term: Term::new(1),
+                    },
+                ))
                 .await
         })
     };

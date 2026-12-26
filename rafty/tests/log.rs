@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
-use rafty::transport::model::command::{Command, Payload};
+use rafty::transport::model::command::{Command, CommandType, Payload};
 use rafty::transport::model::{Key, LogIndex, Term};
 
 fn set(key: &str, value: i64) -> Command {
@@ -92,6 +92,50 @@ fn log_index_and_term_boundaries_use_explicit_constructors_and_the_numeric_wire_
         serde_json::from_str::<LogSnapshot>(&encoded).unwrap(),
         snapshot
     );
+}
+
+#[test]
+fn a_noop_entry_is_serializable_and_uses_the_normal_log_cursors_and_compaction() {
+    let log = InMemoryCommandLog::default();
+    let noop = Command::Noop;
+    assert!(matches!(noop.get_type(), CommandType::Internal));
+    let encoded = serde_json::to_string(&noop).unwrap();
+    assert_eq!(serde_json::from_str::<Command>(&encoded).unwrap(), noop);
+
+    let command = set("k", 7);
+    assert_eq!(log.append(term(1), noop.clone()).unwrap(), index(1));
+    assert_eq!(log.append(term(2), command.clone()).unwrap(), index(2));
+    assert_eq!(log.entry(index(1)).unwrap().command, noop);
+    assert_eq!(log.commit_index(), index(0));
+    assert_eq!(log.last_applied(), index(0));
+
+    log.advance_commit(index(2));
+    log.advance_applied(index(2));
+    assert_eq!(log.commit_index(), index(2));
+    assert_eq!(log.last_applied(), index(2));
+    log.compact(LogSnapshot {
+        last_included_index: index(1),
+        last_included_term: term(1),
+        data: vec![7].into(),
+    })
+    .unwrap();
+    assert_eq!(log.last_index(), index(2));
+    assert_eq!(log.retained_len(), 1);
+    assert!(log.entry(index(1)).is_none());
+    assert_eq!(log.term_at(index(1)), Some(term(1)));
+    assert_eq!(log.entries_after(index(1), 10).len(), 1);
+    assert_eq!(log.entry(index(2)).unwrap().command, command);
+
+    log.install_snapshot(LogSnapshot {
+        last_included_index: index(2),
+        last_included_term: term(2),
+        data: vec![8].into(),
+    })
+    .unwrap();
+    assert_eq!(log.last_index(), index(2));
+    assert_eq!(log.last_term(), term(2));
+    assert_eq!(log.commit_index(), index(2));
+    assert_eq!(log.last_applied(), index(2));
 }
 
 #[test]

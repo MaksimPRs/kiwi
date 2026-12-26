@@ -588,3 +588,187 @@ async fn a_configuration_ack_with_a_higher_term_steps_the_leader_down() {
 
     jobs.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_countdown_election_commits_its_noop_before_the_first_client_write() {
+    let peer = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::approve())],
+    );
+    let log = Arc::new(InMemoryCommandLog::default());
+    let storage = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    let (supervisor, jobs, handle) = harness(
+        Node::Follower(state),
+        test_registry(),
+        config(PERIOD, Duration::from_secs(10)),
+        client,
+        log.clone(),
+    );
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    tokio::time::advance(PERIOD + Duration::from_millis(1)).await;
+    settle().await;
+    wait_until(|| is_leader(&handle.load())).await;
+
+    assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(log.entry(LogIndex::new(1)).unwrap().command, Command::Noop);
+    assert_eq!(log.commit_index(), LogIndex::new(1));
+    assert_eq!(log.last_applied(), LogIndex::new(1));
+    assert_eq!(storage.get(key("alpha")).unwrap(), None);
+
+    expect_leader(&handle.load())
+        .push(set("alpha", 1))
+        .await
+        .unwrap();
+
+    assert_eq!(peer.appends.load(Ordering::SeqCst), 2);
+    assert_eq!(log.last_index(), LogIndex::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(2));
+    assert_eq!(log.last_applied(), LogIndex::new(2));
+    assert_eq!(
+        storage.get(key("alpha")).unwrap(),
+        Some(Payload::Integer(1)),
+        "the first client write must land after the committed election no-op"
+    );
+
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_higher_term_noop_response_steps_down_without_reentrant_lock() {
+    let peer = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[(
+            "node2",
+            Arc::clone(&peer),
+            Behavior {
+                append_response_term: Some(Term::new(7)),
+                ..Behavior::approve()
+            },
+        )],
+    );
+    let log = Arc::new(InMemoryCommandLog::default());
+    let storage = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    let (supervisor, jobs, handle) = harness(
+        Node::Follower(state),
+        test_registry(),
+        config(PERIOD, Duration::from_secs(10)),
+        client,
+        log.clone(),
+    );
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    tokio::time::advance(PERIOD + Duration::from_millis(1)).await;
+    settle().await;
+    wait_until(|| is_follower(&handle.load())).await;
+
+    assert_leaderless_follower(&handle.load(), Term::new(7));
+    assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(log.entry(LogIndex::new(1)).unwrap().command, Command::Noop);
+    assert_eq!(
+        log.commit_index(),
+        LogIndex::default(),
+        "a higher-term no-op response must prevent the commit"
+    );
+    assert_eq!(log.last_applied(), LogIndex::default());
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+
+    // The response drove exactly one transition and no duplicate no-op.
+    settle().await;
+    assert_leaderless_follower(&handle.load(), Term::new(7));
+    assert_eq!(peer.appends.load(Ordering::SeqCst), 1);
+    assert_eq!(log.last_index(), LogIndex::new(1));
+
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_higher_term_noop_response_steps_down_once_after_the_first_write() {
+    let approving = Arc::new(Counters::default());
+    let late = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[
+            ("node2", Arc::clone(&approving), Behavior::approve()),
+            (
+                "node3",
+                Arc::clone(&late),
+                Behavior {
+                    append_response_term: Some(Term::new(7)),
+                    delay: Some(Duration::from_millis(20)),
+                    ..Behavior::approve()
+                },
+            ),
+        ],
+    );
+    let log = Arc::new(InMemoryCommandLog::default());
+    let storage = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    let (supervisor, jobs, handle) = harness(
+        Node::Follower(state),
+        test_registry(),
+        config(PERIOD, Duration::from_secs(10)),
+        client,
+        log.clone(),
+    );
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    tokio::time::advance(PERIOD + Duration::from_millis(1)).await;
+    settle().await;
+    wait_until(|| is_leader(&handle.load())).await;
+
+    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(log.entry(LogIndex::new(1)).unwrap().command, Command::Noop);
+    assert_eq!(log.commit_index(), LogIndex::new(1));
+
+    expect_leader(&handle.load())
+        .push(set("alpha", 1))
+        .await
+        .unwrap();
+    assert_eq!(log.last_index(), LogIndex::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(2));
+    assert_eq!(log.last_applied(), LogIndex::new(2));
+    assert_eq!(
+        storage.get(key("alpha")).unwrap(),
+        Some(Payload::Integer(1))
+    );
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    settle().await;
+    wait_until(|| is_follower(&handle.load())).await;
+
+    assert_leaderless_follower(&handle.load(), Term::new(7));
+    assert_eq!(log.last_index(), LogIndex::new(2));
+    assert_eq!(log.commit_index(), LogIndex::new(2));
+    assert_eq!(log.last_applied(), LogIndex::new(2));
+    assert_eq!(
+        storage.get(key("alpha")).unwrap(),
+        Some(Payload::Integer(1)),
+        "the committed write must survive the late response-driven step-down"
+    );
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+
+    // Both delayed append responses (no-op and client write) report term 7;
+    // only the first may transition, and neither may append another no-op.
+    let appends_after_step_down = late.appends.load(Ordering::SeqCst);
+    settle().await;
+    assert_leaderless_follower(&handle.load(), Term::new(7));
+    assert_eq!(late.appends.load(Ordering::SeqCst), appends_after_step_down);
+    assert_eq!(approving.appends.load(Ordering::SeqCst), 2);
+    assert_eq!(log.last_index(), LogIndex::new(2));
+
+    jobs.shutdown().await;
+}

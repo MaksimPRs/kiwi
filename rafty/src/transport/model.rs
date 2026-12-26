@@ -182,6 +182,7 @@ pub mod command {
         Read,
         Write,
         Modify,
+        Internal,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,6 +191,8 @@ pub mod command {
         Get(Key),
         Update(Key, DateTime<Utc>), // reserved for future implementation
         Delete(Key, DateTime<Utc>),
+        /// Internal leader-election no-op. It is never accepted as a client write.
+        Noop,
     }
 
     impl Command {
@@ -198,6 +201,7 @@ pub mod command {
                 Command::Set(_, _, _) | Command::Delete(_, _) => CommandType::Write,
                 Command::Get(_) => CommandType::Read,
                 Command::Update(_, _) => CommandType::Modify,
+                Command::Noop => CommandType::Internal,
             }
         }
     }
@@ -209,7 +213,7 @@ pub mod command {
                 Set(_, _, timestamp) | Update(_, timestamp) | Delete(_, timestamp) => {
                     Some(*timestamp)
                 }
-                Get(_) => None,
+                Get(_) | Noop => None,
             }
         }
     }
