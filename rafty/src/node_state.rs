@@ -192,11 +192,11 @@ impl Node {
 
 /// Marker payload for the mutex that serializes applying and snapshots.
 #[derive(Debug, Default)]
-struct ApplySnapshot;
+pub struct ApplySnapshot;
 
 /// Marker payload for the mutex that serializes leader writes.
 #[derive(Debug, Default)]
-struct LeaderWrite;
+pub struct LeaderWrite;
 
 #[derive(Debug, Default)]
 struct RuntimeBinding {
@@ -206,7 +206,7 @@ struct RuntimeBinding {
 /// Connects states derived from one node to the runtime that owns its shared
 /// `Node` handle and transition lock.
 #[derive(Debug, Default)]
-struct StateControl {
+pub struct StateControl {
     runtime: StdMutex<RuntimeBinding>,
 }
 
@@ -253,16 +253,19 @@ impl<S: StateOption> State<S> {
         cluster_nodes: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
         storage: Arc<dyn Storage>,
+        apply: Arc<StdMutex<ApplySnapshot>>,
+        writes: Arc<AsyncMutex<LeaderWrite>>,
+        control: Arc<StateControl>,
     ) -> State<Follower> {
         State {
             node_id,
             cluster_nodes,
             log,
             storage,
-            term: Arc::default(),
-            apply: Default::default(),
-            writes: Default::default(),
-            control: Default::default(),
+            term: Default::default(),
+            apply,
+            writes,
+            control,
             state: Follower::default(),
         }
     }

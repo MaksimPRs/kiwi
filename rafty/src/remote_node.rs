@@ -361,10 +361,7 @@ impl ClusterClient {
         &self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<(), ClusterClientError> {
-        self.append_entries_observed(request, None)
-            .await
-            .result
-            .map(|_| ())
+        self.append_entries_observed(request, None).await.result
     }
 
     pub(crate) async fn append_entries_observed(
@@ -394,10 +391,7 @@ impl ClusterClient {
         term: &AtomicU64,
         request: ClusterMessage<VoteRequest>,
     ) -> Result<(), ClusterClientError> {
-        self.ask_for_vote_observed(term, request, None)
-            .await
-            .result
-            .map(|_| ())
+        self.ask_for_vote_observed(term, request, None).await.result
     }
 
     pub(crate) async fn ask_for_vote_observed(
@@ -729,21 +723,15 @@ impl ClusterClient {
         Resp: Send + 'static,
         Call: Fn(RemoteNode, Req) -> BoxFuture<'static, Resp>,
     {
+        let max_timeout = self.max_timeout;
         // Snapshot the clients before awaiting: a DashMap shard guard must not
         // straddle a network call, or membership reconciliation blocks on it.
-        let remotes: Vec<_> = self
-            .remote_nodes
+        self.remote_nodes
             .iter()
             .filter(|entry| entry.key() != &self.node_id)
-            .map(|entry| entry.value().clone())
-            .collect();
-        let max_timeout = self.max_timeout;
-        let request = request.clone();
-        remotes
-            .into_iter()
             .map(|remote_node| {
                 let request = request.clone();
-                let call_future = call(remote_node, request);
+                let call_future = call(remote_node.value().clone(), request);
                 Box::pin(async move { timeout(max_timeout, call_future).await })
                     as RemoteCallFuture<Resp>
             })

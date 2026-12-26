@@ -740,7 +740,15 @@ pub fn follower_state(
     storage: Arc<dyn Storage>,
     client: Arc<ClusterClient>,
 ) -> State<Follower> {
-    State::<Follower>::new(node_id(id), client, log, storage)
+    State::<Follower>::new(
+        node_id(id),
+        client,
+        log,
+        storage,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
 }
 
 // ---------------------------------------------------------------------------
