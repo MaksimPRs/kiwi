@@ -104,16 +104,16 @@ impl NodeSupervisor {
         log: Arc<dyn CommandLog>,
         transition: Arc<Mutex<Transition>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            runtime: Arc::new(NodeRuntime {
-                node,
-                job_registry: jobs,
-                config,
-                cluster_nodes,
-                log,
-                transition,
-            }),
-        })
+        let runtime = Arc::new(NodeRuntime {
+            node,
+            job_registry: jobs,
+            config,
+            cluster_nodes,
+            log,
+            transition,
+        });
+        runtime.node.load().attach_runtime(Arc::downgrade(&runtime));
+        Arc::new(Self { runtime })
     }
 
     pub fn load(&self) -> Arc<Node> {

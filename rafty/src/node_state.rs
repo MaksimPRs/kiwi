@@ -1,4 +1,5 @@
 use crate::cluster::{ClusterConfiguration, ConfigChange};
+use crate::job::runtime::NodeRuntime;
 use crate::log::{AppendOutcome, CommandLog, LogError, LogSnapshot};
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::{ClusterClient, ClusterClientError};
@@ -16,7 +17,7 @@ use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Ter
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
@@ -150,6 +151,14 @@ impl Node {
         }
     }
 
+    pub(crate) fn attach_runtime(&self, runtime: Weak<NodeRuntime>) {
+        match self {
+            Node::Follower(state) => state.attach_runtime(runtime),
+            Node::Candidate(state) => state.attach_runtime(runtime),
+            Node::Leader(state) => state.attach_runtime(runtime),
+        }
+    }
+
     pub(crate) fn node_id(&self) -> &NodeId {
         match self {
             Node::Follower(state) => state.node_id(),
@@ -188,6 +197,36 @@ struct ApplySnapshot;
 #[derive(Debug, Default)]
 struct LeaderWrite;
 
+#[derive(Debug, Default)]
+struct RuntimeBinding {
+    runtime: Option<Weak<NodeRuntime>>,
+}
+
+/// Connects states derived from one node to the runtime that owns its shared
+/// `Node` handle and transition lock.
+#[derive(Debug, Default)]
+struct StateControl {
+    runtime: StdMutex<RuntimeBinding>,
+}
+
+impl StateControl {
+    fn bind(&self, runtime: Weak<NodeRuntime>) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime = Some(runtime);
+    }
+
+    fn runtime(&self) -> Option<Arc<NodeRuntime>> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runtime
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+}
+
 #[allow(private_bounds)]
 #[derive(Debug, Clone)]
 pub struct State<S: StateOption> {
@@ -200,6 +239,9 @@ pub struct State<S: StateOption> {
     apply: Arc<StdMutex<ApplySnapshot>>,
     /// Serializes leader writes so appends cannot be replicated out of order.
     writes: Arc<AsyncMutex<LeaderWrite>>,
+    /// Shared across every state derived from this node so outbound responses
+    /// can reach the supervisor runtime once it is attached.
+    control: Arc<StateControl>,
     state: S,
 }
 
@@ -219,6 +261,7 @@ impl<S: StateOption> State<S> {
             term: Arc::default(),
             apply: Default::default(),
             writes: Default::default(),
+            control: Default::default(),
             state: Follower::default(),
         }
     }
@@ -249,7 +292,31 @@ impl<S: StateOption> State<S> {
             term: self.term,
             apply: self.apply,
             writes: self.writes,
+            control: self.control,
             state,
+        }
+    }
+
+    pub(crate) fn attach_runtime(&self, runtime: Weak<NodeRuntime>) {
+        self.control.bind(runtime);
+    }
+
+    /// Observes a higher term reported by an outbound response.
+    ///
+    /// With a supervisor/runtime attached the role transition and the term
+    /// update happen under the shared transition lock. A standalone state has
+    /// no installed node to replace, so it only raises the shared term.
+    async fn observe_response_term(&self, response_term: Option<Term>) {
+        let Some(response_term) = response_term else {
+            return;
+        };
+        if response_term <= self.term() {
+            return;
+        }
+        if let Some(runtime) = self.control.runtime() {
+            runtime.observe_higher_term(response_term).await;
+        } else {
+            self.raise_term(response_term);
         }
     }
 
@@ -625,6 +692,11 @@ impl State<Follower> {
 
 const MAX_TIMEOUT: Duration = Duration::from_millis(500);
 
+pub(crate) struct ElectionOutcome {
+    pub(crate) state: Result<State<Leader>, State<Follower>>,
+    pub(crate) highest_response_term: Option<Term>,
+}
+
 impl State<Candidate> {
     pub fn into_leader(self) -> State<Leader> {
         let elected_term = self.term();
@@ -649,6 +721,31 @@ impl State<Candidate> {
     }
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
+        let control = Arc::clone(&self.control);
+        let outcome = self.start_election_observed().await;
+        if let Some(response_term) = outcome.highest_response_term {
+            if let Some(runtime) = control.runtime() {
+                runtime.observe_higher_term(response_term).await;
+            } else {
+                match &outcome.state {
+                    Ok(leader) => {
+                        leader.raise_term(response_term);
+                    }
+                    Err(follower) => {
+                        follower.raise_term(response_term);
+                    }
+                }
+            }
+        }
+        outcome.state
+    }
+
+    /// Runs one election without committing a response-driven role change.
+    ///
+    /// The election countdown job calls this while it already holds the
+    /// transition lock, so it commits the returned follower (after raising
+    /// `highest_response_term`, when present) itself.
+    pub(crate) async fn start_election_observed(self) -> ElectionOutcome {
         let election_term = {
             let _guard = self.lock_apply();
             Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
@@ -659,11 +756,23 @@ impl State<Candidate> {
         });
         let result = timeout(
             MAX_TIMEOUT,
-            self.cluster_nodes.ask_for_vote(&self.term, request),
+            self.cluster_nodes
+                .ask_for_vote_observed(&self.term, request),
         )
         .await;
-        match result {
-            Ok(Ok(_)) => {
+        let (transport_result, highest_response_term) = match result {
+            Ok(observed) => (Some(observed.result), observed.highest_term),
+            Err(_) => (None, None),
+        };
+        let higher_response_term = highest_response_term.filter(|term| *term > election_term);
+        if higher_response_term.is_some() {
+            return ElectionOutcome {
+                state: Err(self._into(Follower { leader_id: None })),
+                highest_response_term: higher_response_term,
+            };
+        }
+        let state = match transport_result {
+            Some(Ok(())) => {
                 // The replies were counted against `election_term`. A vote
                 // request for a higher term may have been handled concurrently;
                 // let it land before committing, then refuse a win that the
@@ -675,7 +784,11 @@ impl State<Candidate> {
                     Err(self._into(Follower { leader_id: None }))
                 }
             }
-            Ok(Err(_)) | Err(_) => Err(self._into(Follower { leader_id: None })),
+            Some(Err(_)) | None => Err(self._into(Follower { leader_id: None })),
+        };
+        ElectionOutcome {
+            state,
+            highest_response_term: None,
         }
     }
 
@@ -748,7 +861,13 @@ impl State<Leader> {
             (index, request)
         };
         let message = ClusterMessage::new(self.node_id.clone(), elected_term, request);
-        self.cluster_nodes.append_entries(message).await?;
+        let observed = self.cluster_nodes.append_entries_observed(message).await;
+        self.observe_response_term(observed.highest_term).await;
+        {
+            let _apply = self.lock_apply();
+            self.ensure_writable_leader(elected_term)?;
+        }
+        observed.result?;
         {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
@@ -775,6 +894,19 @@ impl State<Leader> {
     /// log position/commit index. The log snapshot is read under the shared
     /// apply lock and the lock is released before the network await.
     pub async fn send_heartbeat(&self) -> Result<(), NodeStateError> {
+        let (result, highest_response_term) = self.send_heartbeat_observed().await;
+        self.observe_response_term(highest_response_term).await;
+        result
+    }
+
+    /// Sends one heartbeat and returns the highest term reported by a response.
+    ///
+    /// The heartbeat polling job handles that term under the transition lock
+    /// without stopping its own driver task; other callers use
+    /// [`State::<Leader>::send_heartbeat`], which routes it through the runtime.
+    pub(crate) async fn send_heartbeat_observed(
+        &self,
+    ) -> (Result<(), NodeStateError>, Option<Term>) {
         let elected_term = self.state.elected_term;
         let request = {
             let _apply = self.lock_apply();
@@ -785,13 +917,30 @@ impl State<Leader> {
             }
         };
         let message = ClusterMessage::new(self.node_id.clone(), elected_term, request);
-        timeout(
+        let result = timeout(
             Duration::from_secs(2),
-            self.cluster_nodes.heartbeat(message),
+            self.cluster_nodes.heartbeat_observed(message),
         )
-        .await
-        .map_err(NodeStateError::HeartbeatTimedOut)??;
-        Ok(())
+        .await;
+        match result {
+            Ok(observed) => (
+                observed.result.map_err(NodeStateError::from),
+                observed.highest_term,
+            ),
+            Err(error) => (Err(NodeStateError::HeartbeatTimedOut(error)), None),
+        }
+    }
+
+    async fn change_configuration(
+        &self,
+        change: ConfigChange,
+    ) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
+        let observed = self
+            .cluster_nodes
+            .change_configuration_observed(change, self.term())
+            .await;
+        self.observe_response_term(observed.highest_term).await;
+        Ok(observed.result?)
     }
 
     /// Admits a node as a learner and replicates the new configuration.
@@ -835,14 +984,10 @@ impl State<Leader> {
             })),
             None => {
                 let next = self
-                    .cluster_nodes
-                    .change_configuration(
-                        ConfigChange::AddLearner {
-                            node_id: payload.node_id.clone(),
-                            address: payload.address.clone(),
-                        },
-                        self.term(),
-                    )
+                    .change_configuration(ConfigChange::AddLearner {
+                        node_id: payload.node_id.clone(),
+                        address: payload.address.clone(),
+                    })
                     .await?;
 
                 Ok(self._join_response(JoinResponse::Accepted {
@@ -865,10 +1010,8 @@ impl State<Leader> {
         if !self.configuration().is_learner(&node_id) {
             return Err(NodeStateError::NotALearner { node_id });
         }
-        Ok(self
-            .cluster_nodes
-            .change_configuration(ConfigChange::Promote { node_id }, self.term())
-            .await?)
+        self.change_configuration(ConfigChange::Promote { node_id })
+            .await
     }
 
     /// Removes a member and replicates the new configuration.
@@ -879,9 +1022,7 @@ impl State<Leader> {
         if node_id == self.node_id {
             return Err(NodeStateError::LeaderCannotRemoveItself);
         }
-        Ok(self
-            .cluster_nodes
-            .change_configuration(ConfigChange::Remove { node_id }, self.term())
-            .await?)
+        self.change_configuration(ConfigChange::Remove { node_id })
+            .await
     }
 }

@@ -31,8 +31,24 @@ impl Job for HeartbeatPollingJob {
         let Node::Leader(leader) = &*node else {
             return Control::Done;
         };
-        // Retry failures on the next tick.
-        let _ = leader.send_heartbeat().await;
+        // Retry transport failures on the next tick. A higher response term is
+        // still observed when the transport call itself failed.
+        let (_result, highest_response_term) = leader.send_heartbeat_observed().await;
+        if !context.is_current() {
+            return Control::Done;
+        }
+        if let Some(response_term) = highest_response_term {
+            let _guard = runtime.transition.lock().await;
+            if !context.is_current() {
+                return Control::Done;
+            }
+            if runtime
+                .apply_higher_term_locked(response_term, &_guard, Some(JobKey::HeartbeatPooling))
+                .await
+            {
+                return Control::Done;
+            }
+        }
         Control::Continue
     }
 

@@ -374,6 +374,9 @@ pub struct Behavior {
     pub accepts_configuration: bool,
     pub accepts_append: bool,
     pub append_hang: bool,
+    /// Metadata term returned instead of the request term. Tests use this to
+    /// simulate a peer that has moved on to a higher term.
+    pub response_term: Option<Term>,
     pub delay: Option<Duration>,
     pub hang: bool,
 }
@@ -385,6 +388,7 @@ impl Default for Behavior {
             accepts_configuration: true,
             accepts_append: true,
             append_hang: false,
+            response_term: None,
             delay: None,
             hang: false,
         }
@@ -437,6 +441,13 @@ impl Behavior {
             ..Self::default()
         }
     }
+
+    pub fn reporting_term(term: Term) -> Self {
+        Self {
+            response_term: Some(term),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -482,7 +493,7 @@ impl CandidateClient for Recorder {
         self.pause().await;
         ClusterMessage::new(
             self.id.clone(),
-            request.metadata.term,
+            self.behavior.response_term.unwrap_or(request.metadata.term),
             VoteResponse {
                 voted: self.behavior.voted,
             },
@@ -501,7 +512,7 @@ impl FollowerClient for Recorder {
         self.pause().await;
         ClusterMessage::new(
             self.id.clone(),
-            request.metadata.term,
+            self.behavior.response_term.unwrap_or(request.metadata.term),
             empty_replication_response(request.payload.prev_index, request.payload.prev_term),
         )
     }
@@ -521,7 +532,7 @@ impl LeaderClient for Recorder {
         }
         ClusterMessage::new(
             self.id.clone(),
-            request.metadata.term,
+            self.behavior.response_term.unwrap_or(request.metadata.term),
             AppendEntriesResponse {
                 success: self.behavior.accepts_append,
                 conflict_index: None,
@@ -537,7 +548,11 @@ impl LeaderClient for Recorder {
         self.counters.heartbeats.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
-        ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {})
+        ClusterMessage::new(
+            self.id.clone(),
+            self.behavior.response_term.unwrap_or(request.metadata.term),
+            HeartbeatResponse {},
+        )
     }
 
     async fn install_configuration(
@@ -552,7 +567,11 @@ impl LeaderClient for Recorder {
         } else {
             ConfigurationAck::rejected(LogIndex::default(), "rejected by test double")
         };
-        ClusterMessage::new(self.id.clone(), request.metadata.term, payload)
+        ClusterMessage::new(
+            self.id.clone(),
+            self.behavior.response_term.unwrap_or(request.metadata.term),
+            payload,
+        )
     }
 }
 
@@ -704,6 +723,14 @@ pub fn expect_leader(node: &Node) -> State<Leader> {
     match node {
         Node::Leader(leader) => leader.clone(),
         other => panic!("expected a leader, got {other:?}"),
+    }
+}
+
+/// Clones the candidate state out of the shared node; panics in any other role.
+pub fn expect_candidate(node: &Node) -> State<rafty::node_state::states::Candidate> {
+    match node {
+        Node::Candidate(candidate) => candidate.clone(),
+        other => panic!("expected a candidate, got {other:?}"),
     }
 }
 
