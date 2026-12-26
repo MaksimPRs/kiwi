@@ -15,8 +15,10 @@
 
 use crate::cluster::ClusterConfiguration;
 use crate::job::runtime::{NodeContext, NodeRuntime};
+use crate::log::{CommandLog, LogError};
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
-use crate::remote_node::ClusterClient;
+use crate::remote_node::{ClusterClient, ClusterClientError};
+use crate::storage::{Storage, StorageError};
 use crate::transport::model::command::Command;
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{AppendEntriesRequest, AppendEntriesResponse};
@@ -27,8 +29,9 @@ use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Term};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Default, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeId(Arc<str>);
@@ -120,11 +123,11 @@ pub enum NodeStateError {
     #[error("heartbeat request timed out")]
     HeartbeatTimedOut(#[source] tokio::time::error::Elapsed),
     #[error(transparent)]
-    Log(#[from] crate::log::LogError),
+    Log(#[from] LogError),
     #[error(transparent)]
-    Storage(#[from] crate::storage::StorageError),
+    Storage(#[from] StorageError),
     #[error(transparent)]
-    Cluster(#[from] crate::remote_node::ClusterClientError),
+    Cluster(#[from] ClusterClientError),
 }
 
 #[derive(Debug)]
@@ -216,10 +219,10 @@ impl<S: StateOption> State<S> {
     pub fn new(
         node_id: NodeId,
         cluster_nodes: Arc<ClusterClient>,
-        log: Arc<dyn crate::log::CommandLog>,
-        storage: Arc<dyn crate::storage::Storage>,
-        apply: Arc<std::sync::Mutex<ApplySnapshot>>,
-        writes: Arc<tokio::sync::Mutex<LeaderWrite>>,
+        log: Arc<dyn CommandLog>,
+        storage: Arc<dyn Storage>,
+        apply: Arc<StdMutex<ApplySnapshot>>,
+        writes: Arc<AsyncMutex<LeaderWrite>>,
     ) -> State<Follower> {
         let context = Arc::new(NodeContext::new(
             node_id,
@@ -307,7 +310,7 @@ impl State<Follower> {
     /// `Get` remains a no-op in the write path; reserved `Update` and the
     /// internal election `Noop` are unsupported; write commands are rejected
     /// because only the leader may append them.
-    pub async fn push(&self, command: Command) -> Result<(), crate::node_state::NodeStateError> {
+    pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         let runtime = self.runtime();
         runtime.follower_push(command)
     }

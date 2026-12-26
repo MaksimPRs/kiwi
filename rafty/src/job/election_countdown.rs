@@ -1,15 +1,21 @@
 //! Election timeout watchdog.
 
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
-use crate::job::runtime::{ElectionResult, NodeRuntime};
+use crate::job::runtime::NodeRuntime;
+use crate::node_state::Node;
 use async_trait::async_trait;
-use log::trace;
+use log::{trace, warn};
 use std::range::RangeInclusive;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// Drives the election countdown. The owner performs the bounded election,
-/// votes, no-op append, and every resulting transition and job reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElectionOutcome {
+    Won,
+    Lost,
+    NotFollower,
+}
+
 #[derive(Debug)]
 pub struct ElectionCountdownJob {
     range: RangeInclusive<Duration>,
@@ -20,6 +26,85 @@ impl ElectionCountdownJob {
     /// Creates a job whose timeout is redrawn from `range` on every reset.
     pub(crate) fn new(range: RangeInclusive<Duration>, runtime: Weak<NodeRuntime>) -> Self {
         Self { range, runtime }
+    }
+
+    async fn run_election(
+        &self,
+        context: &JobContext,
+        runtime: &Arc<NodeRuntime>,
+    ) -> ElectionOutcome {
+        // Take the write lock before the transition lock: the no-op append
+        // needs the same write serialization as a client write, and the
+        // documented lock order is `writes -> transition -> apply`.
+        let _write = runtime.lock_leader_writes().await;
+        if !context.is_current() {
+            return ElectionOutcome::NotFollower;
+        }
+        let transition = Arc::clone(runtime.transition());
+        let _guard = transition.lock().await;
+        if !context.is_current() {
+            return ElectionOutcome::NotFollower;
+        }
+        let current = runtime.load();
+        let Node::Follower(follower) = &*current else {
+            return ElectionOutcome::NotFollower;
+        };
+        let follower = follower.clone();
+
+        let candidate = follower.into_candidate();
+        runtime
+            .commit_role_locked(
+                Node::Candidate(candidate.clone()),
+                &_guard,
+                Some(JobKey::ElectionCountdown),
+            )
+            .await;
+
+        let outcome = runtime.run_election_attempt(&candidate, &_write).await;
+        match outcome.state {
+            Ok(leader) => {
+                if let Err(error) = runtime.apply_committed() {
+                    warn!("[election] unable to apply committed prefix: {error}");
+                }
+                runtime
+                    .commit_role_locked(
+                        Node::Leader(leader),
+                        &_guard,
+                        Some(JobKey::ElectionCountdown),
+                    )
+                    .await;
+                ElectionOutcome::Won
+            }
+            Err(follower) => {
+                if let Some(response_term) = outcome.highest_response_term {
+                    let applied = runtime
+                        .apply_higher_term_locked(
+                            response_term,
+                            &_guard,
+                            Some(JobKey::ElectionCountdown),
+                        )
+                        .await;
+                    if !applied {
+                        runtime
+                            .commit_role_locked(
+                                Node::Follower(follower),
+                                &_guard,
+                                Some(JobKey::ElectionCountdown),
+                            )
+                            .await;
+                    }
+                } else {
+                    runtime
+                        .commit_role_locked(
+                            Node::Follower(follower),
+                            &_guard,
+                            Some(JobKey::ElectionCountdown),
+                        )
+                        .await;
+                }
+                ElectionOutcome::Lost
+            }
+        }
     }
 }
 
@@ -35,16 +120,16 @@ impl Job for ElectionCountdownJob {
         };
 
         trace!("Election initiated");
-        match runtime.run_election(context).await {
-            ElectionResult::Won => {
+        match self.run_election(context, &runtime).await {
+            ElectionOutcome::Won => {
                 trace!("Election won. Turn to [Leader]");
                 Control::Done
             }
-            ElectionResult::Lost => {
+            ElectionOutcome::Lost => {
                 trace!("Election lost. Turn to [Follower]");
                 Control::Continue
             }
-            ElectionResult::NotFollower => Control::Done,
+            ElectionOutcome::NotFollower => Control::Done,
         }
     }
 

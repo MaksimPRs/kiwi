@@ -1,7 +1,9 @@
-//! The crate-private consensus operation owner for one node.
+//! The crate-private shared handles and consensus operations for one node.
 //!
-//! `NodeRuntime` is the single place that holds the node-scoped consensus
-//! handles and locks, implements the Raft workflows, and commits role changes.
+//! `NodeRuntime` holds the node-scoped consensus handles and locks and owns the
+//! operation logic that used to live on `State`. It also provides the single
+//! role-commit path. The election, heartbeat, catch-up, and snapshot workflows
+//! remain in their jobs; inbound RPC orchestration remains in `NodeSupervisor`.
 //! [`State`] values hold one shared `NodeContext`
 //! pointing at the same runtime and delegate their public operations here. A
 //! state constructed before a supervisor exists runs in the explicit standalone
@@ -13,7 +15,7 @@ use crate::cluster::{ClusterConfiguration, ConfigChange};
 use crate::job::election_countdown::ElectionCountdownJob;
 use crate::job::heartbeat_polling::HeartbeatPollingJob;
 use crate::job::log_replication::LogReplicationJob;
-use crate::job::registry::{JobContext, JobKey, JobRegistry};
+use crate::job::registry::{JobKey, JobRegistry};
 use crate::job::snapshot::SnapshotJob;
 use crate::log::{AppendOutcome, CommandLog, LogError, LogSnapshot};
 use crate::node_state::{
@@ -22,7 +24,7 @@ use crate::node_state::{
 };
 use crate::remote_node::{ClusterClient, ResponseTermObserver};
 use crate::storage::Storage;
-use crate::supervisor::{NodeConfig, SupervisorError, Transition};
+use crate::supervisor::{NodeConfig, Transition};
 use crate::transport::model::command::Command;
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{
@@ -37,7 +39,7 @@ use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::MutexGuard;
@@ -111,7 +113,7 @@ impl NodeContext {
         Term::new(self.term.fetch_max(term.get(), Ordering::Relaxed))
     }
 
-    pub(crate) fn lock_apply(&self) -> std::sync::MutexGuard<'_, ApplySnapshot> {
+    pub(crate) fn lock_apply(&self) -> StdMutexGuard<'_, ApplySnapshot> {
         self.apply
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -146,13 +148,15 @@ struct InstalledRuntime {
     config: Arc<NodeConfig>,
 }
 
-/// The single consensus operation owner for one node.
+/// The node runtime: shared consensus handles and operations over one node.
 ///
 /// The same type serves an installed node (created by `NodeSupervisor::new`)
 /// and the standalone mode used by public [`State`] operations without a
 /// supervisor. Only an installed runtime has a node slot, transition lock, job
 /// registry, and runtime configuration; standalone operations use only the
-/// shared `NodeContext` handles and locks.
+/// shared `NodeContext` handles and locks. The supervisor and built-in jobs own
+/// their workflows; the runtime provides the operations and single role-commit
+/// path they use.
 #[derive(Debug)]
 pub(crate) struct NodeRuntime {
     context: Arc<NodeContext>,
@@ -161,68 +165,19 @@ pub(crate) struct NodeRuntime {
 
 /// The result of one election attempt inside the owner.
 ///
-/// Response-term handling is deliberately not part of this value: the owner
-/// that already holds the transition lock applies it directly, and the public
-/// `State` facade applies it through the same higher-term rule.
-struct ElectionAttempt {
-    state: Result<State<Leader>, State<Follower>>,
-    highest_response_term: Option<Term>,
+/// The public `State` facade observes the reported response term through the
+/// runtime's ordinary higher-term path. The election countdown already holds
+/// the write and transition locks, so it applies the term through the
+/// runtime's already-locked higher-term rule before committing the result.
+pub(crate) struct ElectionAttempt {
+    pub(crate) state: Result<State<Leader>, State<Follower>>,
+    pub(crate) highest_response_term: Option<Term>,
 }
 
 /// Result of one leader append/replication attempt inside the owner.
 struct ReplicationResult {
     result: Result<(), NodeStateError>,
     highest_response_term: Option<Term>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ElectionResult {
-    Won,
-    Lost,
-    NotFollower,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CatchUpOutcome {
-    Continue,
-    Done,
-}
-
-#[derive(Default)]
-struct CatchUpState {
-    probe: Option<LogPosition>,
-    last_request: Option<LogPosition>,
-}
-
-type LogPosition = (LogIndex, Term);
-
-impl CatchUpState {
-    fn next_request(
-        &mut self,
-        log: &dyn CommandLog,
-    ) -> Result<Option<LogPosition>, NodeStateError> {
-        let position = match self.probe {
-            Some(position) => position,
-            None => {
-                let index = log.last_index();
-                let term = log
-                    .term_at(index)
-                    .ok_or(NodeStateError::MissingLogEntry { index })?;
-                (index, term)
-            }
-        };
-        if self.last_request == Some(position) {
-            // The same request without any local progress would loop forever.
-            Ok(None)
-        } else {
-            self.last_request = Some(position);
-            Ok(Some(position))
-        }
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
 }
 
 impl NodeRuntime {
@@ -275,8 +230,24 @@ impl NodeRuntime {
         self.installed().node.load_full()
     }
 
-    pub(crate) fn snapshot_threshold(&self) -> u64 {
-        self.installed().config.snapshot_threshold
+    pub(crate) fn context(&self) -> &Arc<NodeContext> {
+        &self.context
+    }
+
+    pub(crate) fn config(&self) -> &Arc<NodeConfig> {
+        &self.installed().config
+    }
+
+    pub(crate) fn transition(&self) -> &Arc<AsyncMutex<Transition>> {
+        &self.installed().transition
+    }
+
+    pub(crate) async fn lock_leader_writes(&self) -> MutexGuard<'_, LeaderWrite> {
+        self.context.writes.lock().await
+    }
+
+    pub(crate) fn raise_term(&self, term: Term) -> Term {
+        self.context.raise_term(term)
     }
 
     /// Applies committed entries in index order, stopping at the first failure.
@@ -293,7 +264,7 @@ impl NodeRuntime {
     /// apply lock. Never call this without holding that lock.
     fn apply_committed_locked(
         &self,
-        _guard: &std::sync::MutexGuard<'_, ApplySnapshot>,
+        _guard: &StdMutexGuard<'_, ApplySnapshot>,
     ) -> Result<(), NodeStateError> {
         loop {
             let applied = self.context.log.last_applied();
@@ -317,7 +288,7 @@ impl NodeRuntime {
     /// The storage restore and log installation happen under the shared apply
     /// lock. If installation fails, the previous storage bytes are restored
     /// best-effort so the node is not left with storage ahead of its log.
-    fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), NodeStateError> {
+    pub(crate) fn install_snapshot(&self, snapshot: LogSnapshot) -> Result<(), NodeStateError> {
         let _guard = self.context.lock_apply();
         let current_snapshot = self
             .context
@@ -381,7 +352,10 @@ impl NodeRuntime {
     /// current log and stored snapshot. Holds the shared apply lock across the
     /// snapshot/log/entries reads, so a concurrent leader write cannot produce a
     /// response that mixes log states.
-    fn serve_log_request(&self, request: &LogReplicationRequest) -> LogReplicationResponse {
+    pub(crate) fn serve_log_request(
+        &self,
+        request: &LogReplicationRequest,
+    ) -> LogReplicationResponse {
         let _guard = self.context.lock_apply();
         let snapshot = self.context.log.snapshot();
         let snapshot_term = snapshot
@@ -758,10 +732,11 @@ impl NodeRuntime {
     /// Applies the single higher-term rule while the caller already holds the
     /// transition lock.
     ///
-    /// `self_job` is only used inside the owner: a job whose own transition
-    /// stops the job would await its own handle, so the owner skips that one
-    /// key. Returns whether the installed node changed term.
-    async fn apply_higher_term_locked(
+    /// `self_job` identifies the job currently executing this transition: a
+    /// job whose own transition would stop it must not await its own handle,
+    /// so the owner skips that one key. Returns whether the installed node
+    /// changed term.
+    pub(crate) async fn apply_higher_term_locked(
         self: &Arc<Self>,
         response_term: Term,
         _guard: &MutexGuard<'_, Transition>,
@@ -872,10 +847,10 @@ impl NodeRuntime {
     /// One append/replicate/commit/apply attempt.
     ///
     /// With `defer_response_terms`, a higher term reported by an append
-    /// response is returned to the owning election operation instead of being
-    /// applied here; the operation controls both callers and applies it once,
-    /// without re-locking the transition it already holds. A higher response
-    /// term still prevents the commit in both modes.
+    /// response is returned in [`ReplicationResult`] instead of being applied
+    /// here, so the election countdown can apply it through the runtime's
+    /// already-locked rule. A higher response term still prevents the commit
+    /// in both modes.
     async fn replicate_locked(
         self: &Arc<Self>,
         _write: &MutexGuard<'_, LeaderWrite>,
@@ -990,7 +965,7 @@ impl NodeRuntime {
 
     /// Sends one heartbeat and returns the result plus the highest term reported
     /// by any response. The caller applies the higher-term rule.
-    async fn send_heartbeat_observed(
+    pub(crate) async fn send_heartbeat_observed(
         self: &Arc<Self>,
         leader: &State<Leader>,
     ) -> (Result<(), NodeStateError>, Option<Term>) {
@@ -1045,10 +1020,10 @@ impl NodeRuntime {
     /// Runs one election without applying response-term transitions.
     ///
     /// The public `State` facade observes the returned response term through
-    /// the same owner rule. The countdown operation calls
-    /// [`Self::run_election`] instead; it owns the write and transition locks
-    /// and applies the response term directly without re-locking.
-    async fn run_election_attempt(
+    /// the runtime's higher-term path. The election countdown calls this while
+    /// it holds the write and transition locks, then applies a reported term
+    /// through the runtime's already-locked rule without re-locking.
+    pub(crate) async fn run_election_attempt(
         self: &Arc<Self>,
         candidate: &State<Candidate>,
         write: &MutexGuard<'_, LeaderWrite>,
@@ -1160,7 +1135,7 @@ impl NodeRuntime {
     /// live countdown once it returns `Control::Done`, so an old-role countdown
     /// is stopped before the follower commit unless the countdown itself is
     /// the job transitioning on a lost election and must continue.
-    async fn commit_role_locked(
+    pub(crate) async fn commit_role_locked(
         self: &Arc<Self>,
         next: Node,
         _guard: &MutexGuard<'_, Transition>,
@@ -1233,7 +1208,7 @@ impl NodeRuntime {
             .register_and_start(Arc::new(replication));
     }
 
-    fn start_replication_if_idle(self: &Arc<Self>, follower: &State<Follower>) {
+    pub(crate) fn start_replication_if_idle(self: &Arc<Self>, follower: &State<Follower>) {
         if self
             .installed()
             .job_registry
@@ -1244,7 +1219,7 @@ impl NodeRuntime {
         self.start_replication(follower);
     }
 
-    fn reset_or_start_countdown(self: &Arc<Self>) {
+    pub(crate) fn reset_or_start_countdown(self: &Arc<Self>) {
         if !self.reset_countdown_if_running() {
             self.start_countdown();
         }
@@ -1254,7 +1229,7 @@ impl NodeRuntime {
     ///
     /// Returns `false` when the caller must take the transition lock to decide
     /// whether starting a countdown is still appropriate for the installed role.
-    fn reset_countdown_if_running(&self) -> bool {
+    pub(crate) fn reset_countdown_if_running(&self) -> bool {
         if self
             .installed()
             .job_registry
@@ -1296,646 +1271,4 @@ impl NodeRuntime {
         ));
         self.installed().job_registry.register_and_start(job);
     }
-
-    // ------------------------------------------------------------------
-    // Supervisor operations
-    // ------------------------------------------------------------------
-
-    /// Steps down to a follower of `leader_id`.
-    pub(crate) async fn step_down(
-        self: &Arc<Self>,
-        leader_id: NodeId,
-    ) -> Result<(), SupervisorError> {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
-        let current = self.load();
-        match &*current {
-            Node::Follower(follower) => {
-                let mut follower = follower.clone();
-                follower.set_leader(leader_id);
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-            }
-            Node::Candidate(candidate) => {
-                let follower = candidate.clone().into_follower(leader_id);
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-            }
-            Node::Leader(leader) => {
-                let next_term = Self::next_term(leader.term());
-                let follower = leader.clone().into_follower(leader_id);
-                self.context.raise_term(next_term);
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-            }
-        }
-        Ok(())
-    }
-
-    /// Handles an inbound vote request under the transition lock.
-    pub(crate) async fn process_vote_inbound(
-        self: &Arc<Self>,
-        request: ClusterMessage<VoteRequest>,
-    ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
-        let node = self.load();
-        let request_term = request.metadata.term;
-
-        match &*node {
-            Node::Follower(_) => Ok(self.process_vote(&request)?),
-            Node::Candidate(candidate) if request_term > candidate.term() => {
-                let follower = candidate.clone().into_follower_without_leader();
-                let response = self.process_vote(&request)?;
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-                Ok(response)
-            }
-            Node::Candidate(_) => Ok(self.process_vote(&request)?),
-            Node::Leader(leader) if request_term > leader.term() => {
-                let follower = leader.clone().into_follower_without_leader();
-                let response = self.process_vote(&request)?;
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-                Ok(response)
-            }
-            Node::Leader(leader) => Ok(ClusterMessage::new(
-                leader.node_id().clone(),
-                leader.term(),
-                VoteResponse { voted: false },
-            )),
-        }
-    }
-
-    /// Handles an inbound heartbeat, including the lock-free steady-state path.
-    pub(crate) async fn process_heartbeat_inbound(
-        self: &Arc<Self>,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), SupervisorError> {
-        let node = self.load();
-        Self::reject_stale(&node, &request.metadata)?;
-
-        if let Node::Follower(follower) = &*node
-            && self.heartbeat_is_steady(follower, &request)
-            && Arc::ptr_eq(&node, &self.load())
-            && self.reset_countdown_if_running()
-        {
-            return Ok(());
-        }
-
-        self.process_heartbeat_locked(request).await
-    }
-
-    async fn process_heartbeat_locked(
-        self: &Arc<Self>,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), SupervisorError> {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
-        let node = self.load();
-        Self::reject_stale(&node, &request.metadata)?;
-        let Metadata {
-            node_id: sender,
-            term: request_term,
-        } = request.metadata.clone();
-
-        let mut follower = match &*node {
-            Node::Follower(follower) => {
-                let before_term = follower.term();
-                let before_leader = follower.leader_id();
-                let mut updated = follower.clone();
-                let outcome = self.apply_follower_heartbeat(&mut updated, request.clone());
-                let stale_term =
-                    matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
-                let changed = updated.term() != before_term
-                    || updated.leader_id().as_ref() != before_leader.as_ref();
-                if changed {
-                    self.commit_role_locked(Node::Follower(updated), &_guard, None)
-                        .await;
-                } else if !stale_term {
-                    self.reset_or_start_countdown();
-                    let mismatch = self.context.log.last_index() != request.last_index
-                        || self.context.log.last_term() != request.last_term;
-                    if mismatch {
-                        self.start_replication_if_idle(&updated);
-                    }
-                }
-                outcome?;
-                return Ok(());
-            }
-            Node::Candidate(candidate) => candidate.clone().into_follower(sender),
-            Node::Leader(leader) if request_term == leader.term() => {
-                let follower = leader.clone().into_follower_without_leader();
-                self.context.raise_term(Self::next_term(request_term));
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-                return Ok(());
-            }
-            Node::Leader(leader) => leader.clone().into_follower(sender),
-        };
-        let outcome = self.apply_follower_heartbeat(&mut follower, request);
-        self.commit_role_locked(Node::Follower(follower), &_guard, None)
-            .await;
-        Ok(outcome?)
-    }
-
-    /// Handles an inbound `AppendEntries` push under the transition lock.
-    pub(crate) async fn process_append_entries_inbound(
-        self: &Arc<Self>,
-        request: ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse> {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
-        let node = self.load();
-        let local_id = node.node_id().clone();
-        let local_term = node.term();
-        if request.metadata.term < local_term {
-            return ClusterMessage::new(local_id, local_term, AppendEntriesResponse::default());
-        }
-
-        let sender = request.metadata.node_id.clone();
-        let request_term = request.metadata.term;
-
-        if let Node::Leader(leader) = &*node
-            && request_term == leader.term()
-        {
-            let follower = leader.clone().into_follower_without_leader();
-            self.context.raise_term(Self::next_term(request_term));
-            let response = ClusterMessage::new(
-                follower.node_id().clone(),
-                follower.term(),
-                AppendEntriesResponse::default(),
-            );
-            self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                .await;
-            return response;
-        }
-
-        let (mut follower, before) = match &*node {
-            Node::Follower(follower) => (
-                follower.clone(),
-                Some((follower.term(), follower.leader_id().cloned())),
-            ),
-            Node::Candidate(candidate) => (candidate.clone().into_follower(sender.clone()), None),
-            Node::Leader(leader) => (leader.clone().into_follower(sender.clone()), None),
-        };
-        let outcome = self.apply_follower_append_entries(&mut follower, request);
-        let stale_term = matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
-        let response = match outcome {
-            Ok(response) => response,
-            Err(error) => {
-                if before.is_some() {
-                    warn!("[append entries] request from [{sender}] rejected: {error}");
-                } else {
-                    warn!("[append entries] request rejected while stepping down: {error}");
-                }
-                ClusterMessage::new(
-                    follower.node_id().clone(),
-                    follower.term(),
-                    AppendEntriesResponse::default(),
-                )
-            }
-        };
-
-        match before {
-            Some((before_term, before_leader)) => {
-                let changed = follower.term() != before_term
-                    || follower.leader_id() != before_leader.as_ref();
-                if changed {
-                    self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                        .await;
-                } else if !stale_term {
-                    self.reset_or_start_countdown();
-                    if !response.success && follower.leader_id() == Some(&sender) {
-                        self.start_replication_if_idle(&follower);
-                    }
-                }
-            }
-            None => {
-                self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
-            }
-        }
-        response
-    }
-
-    /// Serves a follower catch-up request under the transition lock.
-    pub(crate) async fn handle_log_request(
-        self: &Arc<Self>,
-        request: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse> {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
-        let node = self.load();
-        let local_id = node.node_id().clone();
-        let local_term = node.term();
-        let request_term = request.metadata.term;
-
-        if request_term < local_term {
-            return self.log_failure_response(local_id, local_term);
-        }
-
-        if request_term > local_term {
-            let follower = match &*node {
-                Node::Follower(follower) => {
-                    let raised = follower.clone();
-                    self.context.raise_term(request_term);
-                    self.reset_or_start_countdown();
-                    return self.log_failure_response(raised.node_id().clone(), raised.term());
-                }
-                Node::Candidate(candidate) => candidate.clone().into_follower_without_leader(),
-                Node::Leader(leader) => leader.clone().into_follower_without_leader(),
-            };
-            self.context.raise_term(request_term);
-            let response = self.log_failure_response(follower.node_id().clone(), follower.term());
-            self.commit_role_locked(Node::Follower(follower), &_guard, None)
-                .await;
-            return response;
-        }
-
-        match &*node {
-            Node::Leader(leader) => ClusterMessage::new(
-                leader.node_id().clone(),
-                leader.term(),
-                self.serve_log_request(&request.payload),
-            ),
-            _ => self.log_failure_response(local_id, local_term),
-        }
-    }
-
-    fn log_failure_response(
-        &self,
-        node_id: NodeId,
-        term: Term,
-    ) -> ClusterMessage<LogReplicationResponse> {
-        ClusterMessage::new(
-            node_id,
-            term,
-            LogReplicationResponse {
-                success: false,
-                entries: Vec::new(),
-                leader_commit: self.context.log.commit_index(),
-                conflict_index: None,
-                conflict_term: None,
-                leader_last_index: self.context.log.last_index(),
-                leader_last_term: self.context.log.last_term(),
-                snapshot: None,
-            },
-        )
-    }
-
-    fn heartbeat_is_steady(
-        &self,
-        follower: &State<Follower>,
-        request: &ClusterMessage<HeartbeatRequest>,
-    ) -> bool {
-        request.metadata.term == follower.term()
-            && follower.leader_id() == Some(&request.metadata.node_id)
-            && self.context.log.last_index() == request.last_index
-            && self.context.log.last_term() == request.last_term
-            && {
-                let commit = self.context.log.commit_index();
-                request.commit_index.min(request.last_index) <= commit
-                    && self.context.log.last_applied() >= commit
-            }
-    }
-
-    fn reject_stale(node: &Node, request_metadata: &Metadata) -> Result<(), SupervisorError> {
-        if request_metadata.term < node.term() {
-            Err(SupervisorError::StaleHeartbeat {
-                request_term: request_metadata.term,
-                local_term: node.term(),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    fn next_term(term: Term) -> Term {
-        Term::new(term.get().wrapping_add(1))
-    }
-
-    // ------------------------------------------------------------------
-    // Job operations: each job is a thin driver around one owner call
-    // ------------------------------------------------------------------
-
-    /// Runs one bounded election attempt for the countdown job.
-    ///
-    /// The owner takes the write lock before the transition lock and keeps both
-    /// through the vote and the election no-op. The countdown is the job
-    /// currently executing, so job reconciliation never stops it: the job
-    /// returns `Control::Done` on a win and `Control::Continue` on a loss.
-    pub(crate) async fn run_election(self: &Arc<Self>, context: &JobContext) -> ElectionResult {
-        let write = self.context.writes.lock().await;
-        if !context.is_current() {
-            return ElectionResult::NotFollower;
-        }
-        let transition = Arc::clone(&self.installed().transition);
-        let guard = transition.lock().await;
-        if !context.is_current() {
-            return ElectionResult::NotFollower;
-        }
-        let current = self.load();
-        let Node::Follower(follower) = &*current else {
-            return ElectionResult::NotFollower;
-        };
-        let follower = follower.clone();
-
-        let candidate = follower.into_candidate();
-        self.commit_role_locked(
-            Node::Candidate(candidate.clone()),
-            &guard,
-            Some(JobKey::ElectionCountdown),
-        )
-        .await;
-
-        let attempt = self.run_election_attempt(&candidate, &write).await;
-        match attempt.state {
-            Ok(leader) => {
-                if let Err(error) = self.apply_committed() {
-                    warn!("[election] unable to apply committed prefix: {error}");
-                }
-                self.commit_role_locked(
-                    Node::Leader(leader),
-                    &guard,
-                    Some(JobKey::ElectionCountdown),
-                )
-                .await;
-                ElectionResult::Won
-            }
-            Err(follower) => {
-                if let Some(response_term) = attempt.highest_response_term {
-                    let applied = self
-                        .apply_higher_term_locked(
-                            response_term,
-                            &guard,
-                            Some(JobKey::ElectionCountdown),
-                        )
-                        .await;
-                    if !applied {
-                        self.commit_role_locked(
-                            Node::Follower(follower),
-                            &guard,
-                            Some(JobKey::ElectionCountdown),
-                        )
-                        .await;
-                    }
-                } else {
-                    self.commit_role_locked(
-                        Node::Follower(follower),
-                        &guard,
-                        Some(JobKey::ElectionCountdown),
-                    )
-                    .await;
-                }
-                ElectionResult::Lost
-            }
-        }
-    }
-
-    /// Sends one heartbeat for the heartbeat polling job and applies any higher
-    /// response term under the transition lock.
-    ///
-    /// The polling job is the currently executing job, so its own
-    /// response-driven step-down does not stop its driver: the owner skips it
-    /// and the job returns `Control::Done`.
-    pub(crate) async fn poll_heartbeat(self: &Arc<Self>, context: &JobContext) -> bool {
-        if !context.is_current() {
-            return true;
-        }
-        let node = self.load();
-        let Node::Leader(leader) = &*node else {
-            return true;
-        };
-        let (_result, highest_response_term) = self.send_heartbeat_observed(leader).await;
-        if !context.is_current() {
-            return true;
-        }
-        if let Some(response_term) = highest_response_term {
-            let transition = Arc::clone(&self.installed().transition);
-            let guard = transition.lock().await;
-            if !context.is_current() {
-                return true;
-            }
-            if self
-                .apply_higher_term_locked(response_term, &guard, Some(JobKey::HeartbeatPooling))
-                .await
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Runs one bounded follower catch-up round against `leader_id`.
-    ///
-    /// The loop is bounded by progress; liveness is checked around every
-    /// network await, and the transition lock covers only the local response
-    /// application after the await.
-    pub(crate) async fn catch_up(
-        self: &Arc<Self>,
-        context: &JobContext,
-        leader_id: &NodeId,
-    ) -> Result<(), SupervisorError> {
-        let mut state = CatchUpState::default();
-
-        while context.is_current() {
-            let Some(follower) = self.current_follower(leader_id) else {
-                return Ok(());
-            };
-            let Some(position) = state.next_request(self.context.log.as_ref())? else {
-                return Ok(());
-            };
-            let local_version = log_version(self.context.log.as_ref());
-            let Some(response) = self.request_log(&follower, leader_id, position).await else {
-                return Ok(());
-            };
-            if !context.is_current() {
-                return Ok(());
-            }
-
-            let transition = Arc::clone(&self.installed().transition);
-            let guard = transition.lock().await;
-            if !context.is_current() {
-                return Ok(());
-            }
-            let Some(follower) = self.current_follower(leader_id) else {
-                return Ok(());
-            };
-            if response.metadata.node_id != *leader_id {
-                return Ok(());
-            }
-            if log_version(self.context.log.as_ref()) != local_version {
-                // The log changed in flight; discard the response and retry.
-                state.reset();
-                continue;
-            }
-            if self
-                .apply_replication_response(&follower, position, response, &mut state, &guard)
-                .await?
-                == CatchUpOutcome::Done
-            {
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    fn current_follower(&self, leader_id: &NodeId) -> Option<State<Follower>> {
-        let node = self.load();
-        let Node::Follower(follower) = &*node else {
-            return None;
-        };
-        (follower.leader_id() == Some(leader_id)).then(|| follower.clone())
-    }
-
-    async fn request_log(
-        &self,
-        follower: &State<Follower>,
-        leader_id: &NodeId,
-        (prev_index, prev_term): LogPosition,
-    ) -> Option<ClusterMessage<LogReplicationResponse>> {
-        let request = LogReplicationRequest {
-            prev_index,
-            prev_term,
-            chunk_size: self.installed().config.replication_chunk_size,
-        };
-        let message = ClusterMessage::new(follower.node_id().clone(), follower.term(), request);
-        match self
-            .context
-            .cluster_nodes
-            .ask_for_log(leader_id.clone(), message)
-            .await
-        {
-            Ok(response) => Some(response),
-            Err(error) => {
-                warn!("[log replication] request to [{leader_id}] failed: {error}");
-                None
-            }
-        }
-    }
-
-    async fn apply_replication_response(
-        self: &Arc<Self>,
-        follower: &State<Follower>,
-        position: LogPosition,
-        response: ClusterMessage<LogReplicationResponse>,
-        state: &mut CatchUpState,
-        guard: &MutexGuard<'_, Transition>,
-    ) -> Result<CatchUpOutcome, SupervisorError> {
-        let response_term = response.metadata.term;
-        if response_term < follower.term() {
-            return Ok(CatchUpOutcome::Done);
-        }
-        // The installed node is the follower we re-checked under the lock, so
-        // the single higher-term rule only raises its shared term here.
-        if response_term > self.context.term() {
-            self.apply_higher_term_locked(response_term, guard, None)
-                .await;
-        }
-        let mut payload = response.payload;
-
-        if let Some(snapshot) = payload.snapshot.take() {
-            self.install_snapshot(snapshot)?;
-            self.reset_or_start_countdown();
-            state.reset();
-            return Ok(CatchUpOutcome::Continue);
-        }
-
-        if payload.success {
-            let outcome = self.apply_success(follower, position, payload)?;
-            state.probe = None;
-            return Ok(outcome);
-        }
-
-        self.apply_conflict(&payload, state)
-    }
-
-    fn apply_success(
-        self: &Arc<Self>,
-        _follower: &State<Follower>,
-        (prev_index, prev_term): LogPosition,
-        payload: LogReplicationResponse,
-    ) -> Result<CatchUpOutcome, SupervisorError> {
-        let outcome = self
-            .context
-            .log
-            .append_entries(prev_index, prev_term, payload.entries);
-        let last_matched = match outcome {
-            AppendOutcome::Accepted { last_matched_index } => last_matched_index,
-            AppendOutcome::Rejected {
-                conflict_index,
-                conflict_term,
-            } => {
-                return Err(SupervisorError::UnexpectedAppendRejection {
-                    conflict_index,
-                    conflict_term,
-                });
-            }
-        };
-        self.context
-            .log
-            .advance_commit(payload.leader_commit.min(last_matched));
-        if payload.leader_last_index < self.context.log.last_index() {
-            self.context.log.truncate_after(payload.leader_last_index)?;
-        }
-        self.apply_committed()?;
-        self.reset_or_start_countdown();
-        let caught_up = self.context.log.last_index() == payload.leader_last_index
-            && self.context.log.last_term() == payload.leader_last_term;
-        Ok(if caught_up {
-            CatchUpOutcome::Done
-        } else {
-            CatchUpOutcome::Continue
-        })
-    }
-
-    fn apply_conflict(
-        &self,
-        payload: &LogReplicationResponse,
-        state: &mut CatchUpState,
-    ) -> Result<CatchUpOutcome, SupervisorError> {
-        let local_last = self.context.log.last_index();
-        let commit = self.context.log.commit_index();
-        if payload.leader_last_index < local_last {
-            if payload.leader_last_index < commit {
-                return Err(LogError::CommittedTruncation {
-                    index: payload.leader_last_index,
-                    commit_index: commit,
-                }
-                .into());
-            }
-            self.context.log.truncate_after(payload.leader_last_index)?;
-            state.reset();
-            return Ok(CatchUpOutcome::Continue);
-        }
-
-        let Some(conflict_index) = payload.conflict_index else {
-            return Ok(CatchUpOutcome::Done);
-        };
-        let next_index = conflict_index.saturating_sub(1);
-        if conflict_index <= commit {
-            return Err(LogError::CommittedTruncation {
-                index: next_index,
-                commit_index: commit,
-            }
-            .into());
-        }
-        let next_term = self
-            .context
-            .log
-            .term_at(next_index)
-            .ok_or(NodeStateError::MissingLogEntry { index: next_index })?;
-        state.probe = Some((next_index, next_term));
-        Ok(CatchUpOutcome::Continue)
-    }
-}
-
-fn log_version(log: &dyn CommandLog) -> (LogIndex, Term, LogIndex) {
-    let last_index = log.last_index();
-    let last_term = log.last_term();
-    let snapshot_index = log
-        .snapshot()
-        .map_or_default(|snapshot| snapshot.last_included_index);
-    (last_index, last_term, snapshot_index)
 }
