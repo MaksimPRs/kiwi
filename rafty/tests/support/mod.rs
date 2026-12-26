@@ -377,6 +377,10 @@ pub struct Behavior {
     /// Metadata term returned instead of the request term. Tests use this to
     /// simulate a peer that has moved on to a higher term.
     pub response_term: Option<Term>,
+    /// Metadata term returned by `append_entries` only, overriding
+    /// `response_term` for that call. Allows a vote to succeed while the
+    /// winner's election no-op reports a higher term.
+    pub append_response_term: Option<Term>,
     pub delay: Option<Duration>,
     pub hang: bool,
 }
@@ -389,6 +393,7 @@ impl Default for Behavior {
             accepts_append: true,
             append_hang: false,
             response_term: None,
+            append_response_term: None,
             delay: None,
             hang: false,
         }
@@ -532,7 +537,10 @@ impl LeaderClient for Recorder {
         }
         ClusterMessage::new(
             self.id.clone(),
-            self.behavior.response_term.unwrap_or(request.metadata.term),
+            self.behavior
+                .append_response_term
+                .or(self.behavior.response_term)
+                .unwrap_or(request.metadata.term),
             AppendEntriesResponse {
                 success: self.behavior.accepts_append,
                 conflict_index: None,

@@ -28,7 +28,8 @@ impl StorageError {
 
 /// The materialized state machine applied to by the Raft log.
 ///
-/// `apply` handles `Set` and `Delete`; `Get` is never applied and reserved or
+/// `apply` handles `Set` and `Delete`; the internal leader-election `Noop`
+/// leaves the state unchanged, `Get` is never applied, and reserved or
 /// unsupported commands return a typed error. `snapshot` captures the whole
 /// state as bytes and `restore` replaces it.
 pub trait Storage: Debug + Send + Sync {
@@ -77,6 +78,7 @@ impl Storage for InMemoryStorage {
                 self.lock_values().insert(key.clone(), payload.clone())
             }
             Command::Delete(key, _) => self.lock_values().remove(key),
+            Command::Noop => None,
             Command::Get(_) => Err(StorageError::UnsupportedCommand { command: "Get" })?,
             Command::Update(_, _) => Err(StorageError::UnsupportedCommand { command: "Update" })?,
         };

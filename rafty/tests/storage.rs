@@ -97,6 +97,26 @@ fn get_and_update_are_rejected_as_storage_commands() {
 }
 
 #[test]
+fn the_internal_noop_leaves_the_materialized_state_and_snapshot_unchanged() {
+    let storage = InMemoryStorage::default();
+    storage.apply(&set("kept", "value")).unwrap();
+    let before = storage.snapshot().unwrap();
+
+    storage.apply(&Command::Noop).unwrap();
+    storage.apply(&Command::Noop).unwrap();
+
+    assert_eq!(
+        storage.get(key("kept")).unwrap(),
+        Some(Payload::String("value".into()))
+    );
+    assert_eq!(
+        storage.snapshot().unwrap(),
+        before,
+        "applying a no-op must not perturb the opaque snapshot bytes"
+    );
+}
+
+#[test]
 fn a_corrupt_snapshot_is_reported_as_a_typed_error() {
     let storage = InMemoryStorage::default();
     let error = storage.restore(b"not a snapshot").unwrap_err();

@@ -28,8 +28,23 @@ impl ElectionCountdownJob {
         Self { range, runtime }
     }
 
-    async fn run_election(&self, runtime: &Arc<NodeRuntime>) -> ElectionOutcome {
+    async fn run_election(
+        &self,
+        context: &JobContext,
+        runtime: &Arc<NodeRuntime>,
+    ) -> ElectionOutcome {
+        // Take the write lock before the transition lock: the no-op append
+        // needs the same write serialization as a client write, and the
+        // documented lock order is `writes -> transition -> apply`.
+        let write_node = runtime.load();
+        let _write = write_node.lock_leader_writes().await;
+        if !context.is_current() {
+            return ElectionOutcome::NotFollower;
+        }
         let _guard = runtime.transition.lock().await;
+        if !context.is_current() {
+            return ElectionOutcome::NotFollower;
+        }
         let current = runtime.load();
         let Node::Follower(follower) = &*current else {
             return ElectionOutcome::NotFollower;
@@ -45,7 +60,7 @@ impl ElectionCountdownJob {
             .node
             .store(Arc::new(Node::Candidate(candidate.clone())));
 
-        let outcome = candidate.start_election_observed().await;
+        let outcome = candidate.start_election_observed(&_write).await;
         match outcome.state {
             Ok(leader) => {
                 if let Err(error) = leader.apply_committed() {
@@ -79,7 +94,7 @@ impl Job for ElectionCountdownJob {
         };
 
         trace!("Election initiated");
-        match self.run_election(&runtime).await {
+        match self.run_election(context, &runtime).await {
             ElectionOutcome::Won => {
                 trace!("Election won. Turn to [Leader]");
                 Control::Done
