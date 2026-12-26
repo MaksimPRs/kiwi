@@ -1,10 +1,14 @@
+//! Leader heartbeat polling.
+
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::job::runtime::NodeRuntime;
-use crate::node_state::Node;
 use async_trait::async_trait;
 use std::sync::Weak;
 use std::time::Duration;
 
+/// Sends one leader heartbeat per tick. Loading the leader, reading its log,
+/// applying a higher response term, and reconciling the resulting role are all
+/// owned by `NodeRuntime`.
 #[derive(Debug)]
 pub struct HeartbeatPollingJob {
     period: Duration,
@@ -27,29 +31,11 @@ impl Job for HeartbeatPollingJob {
         let Some(runtime) = self.runtime.upgrade() else {
             return Control::Done;
         };
-        let node = runtime.load();
-        let Node::Leader(leader) = &*node else {
-            return Control::Done;
-        };
-        // Retry transport failures on the next tick. A higher response term is
-        // still observed when the transport call itself failed.
-        let (_result, highest_response_term) = leader.send_heartbeat_observed().await;
-        if !context.is_current() {
-            return Control::Done;
+        if runtime.poll_heartbeat(context).await {
+            Control::Done
+        } else {
+            Control::Continue
         }
-        if let Some(response_term) = highest_response_term {
-            let _guard = runtime.transition.lock().await;
-            if !context.is_current() {
-                return Control::Done;
-            }
-            if runtime
-                .apply_higher_term_locked(response_term, &_guard, Some(JobKey::HeartbeatPooling))
-                .await
-            {
-                return Control::Done;
-            }
-        }
-        Control::Continue
     }
 
     fn key(&self) -> JobKey {

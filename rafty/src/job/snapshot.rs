@@ -2,13 +2,14 @@
 
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::job::runtime::NodeRuntime;
-use crate::node_state::{Node, NodeStateError};
-use crate::transport::model::LogIndex;
 use async_trait::async_trait;
 use log::warn;
 use std::sync::Weak;
 use std::time::Duration;
 
+/// Drives the periodic threshold check. The owner owns the snapshot/apply
+/// coordination and performs the thresholded snapshot under the shared apply
+/// lock.
 #[derive(Debug)]
 pub struct SnapshotJob {
     interval: Duration,
@@ -25,13 +26,6 @@ impl SnapshotJob {
             runtime,
         }
     }
-
-    pub(crate) fn maybe_snapshot(
-        node: &Node,
-        threshold: u64,
-    ) -> Result<Option<LogIndex>, NodeStateError> {
-        node.take_snapshot(Some(threshold))
-    }
 }
 
 #[async_trait]
@@ -44,8 +38,7 @@ impl Job for SnapshotJob {
         let Some(runtime) = self.runtime.upgrade() else {
             return Control::Done;
         };
-        let node = runtime.load();
-        if let Err(error) = Self::maybe_snapshot(&node, self.threshold) {
+        if let Err(error) = runtime.take_snapshot(Some(self.threshold)) {
             warn!("[snapshot] threshold check failed: {error}");
         }
         Control::Continue
