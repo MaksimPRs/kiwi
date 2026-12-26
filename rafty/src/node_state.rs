@@ -2,7 +2,7 @@ use crate::cluster::{ClusterConfiguration, ConfigChange};
 use crate::job::runtime::NodeRuntime;
 use crate::log::{AppendOutcome, CommandLog, LogError, LogSnapshot};
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
-use crate::remote_node::{ClusterClient, ClusterClientError};
+use crate::remote_node::{ClusterClient, ClusterClientError, ResponseTermObserver};
 use crate::storage::{Storage, StorageError};
 use crate::transport::model::command::Command;
 use crate::transport::model::common::HeartbeatRequest;
@@ -14,6 +14,7 @@ use crate::transport::model::membership::{
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Term};
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +56,7 @@ pub mod states {
     use crate::transport::model::Term;
     use std::fmt::Debug;
 
-    pub(crate) trait StateOption: Debug + Clone {}
+    pub(crate) trait StateOption: Debug + Clone + Send + Sync + 'static {}
 
     #[derive(Debug, Clone, Default)]
     pub struct Follower {
@@ -318,6 +319,18 @@ impl<S: StateOption> State<S> {
         } else {
             self.raise_term(response_term);
         }
+    }
+
+    /// Builds the callback used for peer responses that arrive after an
+    /// outbound quorum call has already returned.
+    fn response_term_observer(&self) -> ResponseTermObserver {
+        let state = self.clone();
+        Arc::new(move |response_term| {
+            let state = state.clone();
+            Box::pin(async move {
+                state.observe_response_term(Some(response_term)).await;
+            }) as BoxFuture<'static, ()>
+        })
     }
 
     fn lock_apply(&self) -> std::sync::MutexGuard<'_, ApplySnapshot> {
@@ -754,10 +767,11 @@ impl State<Candidate> {
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
         });
+        let observer = self.response_term_observer();
         let result = timeout(
             MAX_TIMEOUT,
             self.cluster_nodes
-                .ask_for_vote_observed(&self.term, request),
+                .ask_for_vote_observed(&self.term, request, Some(observer)),
         )
         .await;
         let (transport_result, highest_response_term) = match result {
@@ -861,7 +875,11 @@ impl State<Leader> {
             (index, request)
         };
         let message = ClusterMessage::new(self.node_id.clone(), elected_term, request);
-        let observed = self.cluster_nodes.append_entries_observed(message).await;
+        let observer = self.response_term_observer();
+        let observed = self
+            .cluster_nodes
+            .append_entries_observed(message, Some(observer))
+            .await;
         self.observe_response_term(observed.highest_term).await;
         {
             let _apply = self.lock_apply();
@@ -917,9 +935,11 @@ impl State<Leader> {
             }
         };
         let message = ClusterMessage::new(self.node_id.clone(), elected_term, request);
+        let observer = self.response_term_observer();
         let result = timeout(
             Duration::from_secs(2),
-            self.cluster_nodes.heartbeat_observed(message),
+            self.cluster_nodes
+                .heartbeat_observed(message, Some(observer)),
         )
         .await;
         match result {

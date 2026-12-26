@@ -130,7 +130,6 @@ async fn leader_push_observes_a_higher_term_after_a_quorum_success() {
                 Behavior {
                     accepts_append: false,
                     response_term: Some(Term::new(7)),
-                    delay: Some(Duration::from_millis(20)),
                     ..Behavior::default()
                 },
             ),
@@ -187,6 +186,48 @@ async fn leader_push_observes_a_higher_term_when_another_response_times_out() {
     assert_eq!(fixture.log.commit_index(), LogIndex::default());
     assert_eq!(fixture.storage.get(key("alpha")).unwrap(), None);
 
+    fixture.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_push_returns_promptly_then_observes_a_late_higher_term() {
+    let approving = Arc::new(Counters::default());
+    let higher = Arc::new(Counters::default());
+    let fixture = leader_fixture(
+        &[
+            ("node2", Arc::clone(&approving), Behavior::approve()),
+            (
+                "node3",
+                Arc::clone(&higher),
+                Behavior {
+                    response_term: Some(Term::new(7)),
+                    delay: Some(Duration::from_millis(20)),
+                    ..Behavior::default()
+                },
+            ),
+        ],
+        Term::new(1),
+    );
+    let leader = expect_leader(&fixture.handle.load());
+
+    let push = tokio::time::timeout(Duration::from_millis(1), leader.push(set("alpha", 1)))
+        .await
+        .expect("a formed quorum must return without waiting for the delayed peer");
+    push.expect("the quorum write succeeds before the late response arrives");
+    settle().await;
+
+    assert!(is_leader(&fixture.handle.load()));
+    assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
+    assert_eq!(
+        fixture.storage.get(key("alpha")).unwrap(),
+        Some(Payload::Integer(1))
+    );
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    settle().await;
+    wait_until(|| is_follower(&fixture.handle.load())).await;
+
+    assert_leaderless_follower(&fixture.handle.load(), Term::new(7));
     fixture.jobs.shutdown().await;
 }
 
@@ -297,7 +338,6 @@ async fn candidate_start_election_steps_down_on_a_higher_term_response() {
                 Arc::clone(&higher),
                 Behavior {
                     response_term: Some(Term::new(9)),
-                    delay: Some(Duration::from_millis(20)),
                     ..Behavior::default()
                 },
             ),
@@ -361,6 +401,54 @@ async fn election_countdown_job_steps_down_on_a_higher_term_response() {
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
     assert!(jobs.is_running(JobKey::ElectionCountdown));
     assert_eq!(peer.votes.load(Ordering::SeqCst), 1);
+
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn election_countdown_job_observes_a_late_higher_vote_response() {
+    let approving = Arc::new(Counters::default());
+    let higher = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[
+            ("node2", Arc::clone(&approving), Behavior::approve()),
+            (
+                "node3",
+                Arc::clone(&higher),
+                Behavior {
+                    response_term: Some(Term::new(9)),
+                    delay: Some(Duration::from_millis(20)),
+                    ..Behavior::default()
+                },
+            ),
+        ],
+    );
+    let log = Arc::new(InMemoryCommandLog::default());
+    let storage = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    let (supervisor, jobs, handle) = harness(
+        Node::Follower(state),
+        test_registry(),
+        config(PERIOD, Duration::from_secs(10)),
+        client,
+        log,
+    );
+    supervisor.start().await.unwrap();
+    settle().await;
+
+    tokio::time::advance(PERIOD + Duration::from_millis(1)).await;
+    settle().await;
+    assert!(is_leader(&handle.load()));
+    jobs.stop(JobKey::HeartbeatPooling).await;
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    settle().await;
+    wait_until(|| is_follower(&handle.load())).await;
+
+    assert_leaderless_follower(&handle.load(), Term::new(9));
+    assert!(!jobs.is_running(JobKey::HeartbeatPooling));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
 
     jobs.shutdown().await;
 }

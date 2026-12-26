@@ -15,7 +15,9 @@ use crate::transport::model::{ClusterMessage, LogIndex, NodeAware, Term};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use dashmap::mapref::one::Ref;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use log::warn;
 use std::collections::HashMap;
@@ -233,6 +235,12 @@ pub(crate) struct Observed<T> {
     pub(crate) highest_term: Option<Term>,
 }
 
+/// Receives a higher response term that arrives after a quorum call already
+/// returned. The observer runs in a bounded background task.
+pub(crate) type ResponseTermObserver = Arc<dyn Fn(Term) -> BoxFuture<'static, ()> + Send + Sync>;
+
+type RemoteCallFuture<Resp> = BoxFuture<'static, Result<Resp, tokio::time::error::Elapsed>>;
+
 struct BroadcastOutcome<T> {
     result: Result<T, ClusterClientError>,
     highest_term: Option<Term>,
@@ -313,24 +321,32 @@ impl ClusterClient {
         &self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), ClusterClientError> {
-        self.heartbeat_observed(request).await.result.map(|_| ())
+        self.heartbeat_observed(request, None)
+            .await
+            .result
+            .map(|_| ())
     }
 
     pub(crate) async fn heartbeat_observed(
         &self,
         request: ClusterMessage<HeartbeatRequest>,
+        observer: Option<ResponseTermObserver>,
     ) -> Observed<()> {
         let expected = self
             .remote_nodes
             .iter()
             .filter(|entry| entry.key() != &self.node_id)
             .count();
+        let remote_calls = self.remote_calls(&request, |node, request| {
+            Box::pin(async move { node.leader_client.heartbeat(&request).await })
+        });
         let outcome = self
-            .broadcast_call(
+            .drive_broadcast(
                 &request,
-                async |node, req| node.leader_client.heartbeat(req).await,
+                remote_calls,
                 accept_all,
                 move |succeeded| succeeded.len() >= expected,
+                observer,
                 false,
             )
             .await;
@@ -345,7 +361,7 @@ impl ClusterClient {
         &self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<(), ClusterClientError> {
-        self.append_entries_observed(request)
+        self.append_entries_observed(request, None)
             .await
             .result
             .map(|_| ())
@@ -354,12 +370,17 @@ impl ClusterClient {
     pub(crate) async fn append_entries_observed(
         &self,
         request: ClusterMessage<AppendEntriesRequest>,
+        observer: Option<ResponseTermObserver>,
     ) -> Observed<()> {
+        let remote_calls = self.remote_calls(&request, |node, request| {
+            Box::pin(async move { node.leader_client.append_entries(&request).await })
+        });
         let outcome = self
             .broadcast_call_quorum(
                 &request,
-                async |node, req| node.leader_client.append_entries(req).await,
+                remote_calls,
                 |response| response.payload.success,
+                observer,
             )
             .await;
         Observed {
@@ -373,7 +394,7 @@ impl ClusterClient {
         term: &AtomicU64,
         request: ClusterMessage<VoteRequest>,
     ) -> Result<(), ClusterClientError> {
-        self.ask_for_vote_observed(term, request)
+        self.ask_for_vote_observed(term, request, None)
             .await
             .result
             .map(|_| ())
@@ -383,12 +404,17 @@ impl ClusterClient {
         &self,
         term: &AtomicU64,
         request: ClusterMessage<VoteRequest>,
+        observer: Option<ResponseTermObserver>,
     ) -> Observed<()> {
+        let remote_calls = self.remote_calls(&request, |node, request| {
+            Box::pin(async move { node.candidate_client.ask_for_vote(&request).await })
+        });
         let outcome = self
             .broadcast_call_quorum(
                 &request,
-                async |node, req| node.candidate_client.ask_for_vote(req).await,
+                remote_calls,
                 |resp| resp.voted && Term::new(term.load(Ordering::Relaxed)) == resp.metadata.term,
+                observer,
             )
             .await;
         Observed {
@@ -693,15 +719,46 @@ impl ClusterClient {
         }
     }
 
-    async fn broadcast_call_quorum<Req: Debug, Resp: NodeAware, RemCall, SuccessPred>(
+    fn remote_calls<Req, Resp, Call>(
         &self,
         request: &Req,
-        remote_call_fn: RemCall,
+        call: Call,
+    ) -> FuturesUnordered<RemoteCallFuture<Resp>>
+    where
+        Req: Clone + Send + 'static,
+        Resp: Send + 'static,
+        Call: Fn(RemoteNode, Req) -> BoxFuture<'static, Resp>,
+    {
+        // Snapshot the clients before awaiting: a DashMap shard guard must not
+        // straddle a network call, or membership reconciliation blocks on it.
+        let remotes: Vec<_> = self
+            .remote_nodes
+            .iter()
+            .filter(|entry| entry.key() != &self.node_id)
+            .map(|entry| entry.value().clone())
+            .collect();
+        let max_timeout = self.max_timeout;
+        let request = request.clone();
+        remotes
+            .into_iter()
+            .map(|remote_node| {
+                let request = request.clone();
+                let call_future = call(remote_node, request);
+                Box::pin(async move { timeout(max_timeout, call_future).await })
+                    as RemoteCallFuture<Resp>
+            })
+            .collect()
+    }
+
+    async fn broadcast_call_quorum<Resp, SuccessPred>(
+        &self,
+        request: &(dyn Debug + Sync),
+        remote_calls: FuturesUnordered<RemoteCallFuture<Resp>>,
         success_predicate: SuccessPred,
+        observer: Option<ResponseTermObserver>,
     ) -> BroadcastOutcome<HashMap<NodeId, Resp>>
     where
-        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
-        Resp: ResponseTerm,
+        Resp: NodeAware + ResponseTerm + Send + 'static,
         SuccessPred: Fn(&Resp) -> bool,
     {
         let configuration = self.membership.configuration();
@@ -718,17 +775,98 @@ impl ClusterClient {
         } else {
             quorum
         };
-        self.broadcast_call(
+        self.drive_broadcast(
             request,
-            remote_call_fn,
+            remote_calls,
             success_predicate,
             move |succeeded| {
                 let acknowledgements = succeeded.filter(|id| configuration.is_voter(id)).count();
                 acknowledgements >= needed
             },
+            observer,
             false,
         )
         .await
+    }
+
+    async fn drive_broadcast<Resp, SuccessPred, QuorumPred>(
+        &self,
+        request: &(dyn Debug + Sync),
+        mut remote_calls: FuturesUnordered<RemoteCallFuture<Resp>>,
+        success_criteria: SuccessPred,
+        quorum_predicate: QuorumPred,
+        observer: Option<ResponseTermObserver>,
+        tolerate_errors: bool,
+    ) -> BroadcastOutcome<HashMap<NodeId, Resp>>
+    where
+        Resp: NodeAware + ResponseTerm + Send + 'static,
+        SuccessPred: Fn(&Resp) -> bool,
+        QuorumPred: Fn(Keys<NodeId, Resp>) -> bool,
+    {
+        let mut succeeded_requests = HashMap::with_capacity(remote_calls.len());
+        let mut highest_term = None;
+        let mut first_timeout = None;
+        while let Some(result) = remote_calls.next().await {
+            record_broadcast_result(
+                result,
+                &success_criteria,
+                &mut succeeded_requests,
+                &mut highest_term,
+                &mut first_timeout,
+                tolerate_errors,
+            );
+            if !tolerate_errors && quorum_predicate(succeeded_requests.keys()) {
+                // Include responses that are already ready before deciding. Anything
+                // still pending is observed by a bounded background task so quorum
+                // success stays prompt even when a peer is slow or hung.
+                loop {
+                    match remote_calls.next().now_or_never() {
+                        Some(Some(result)) => record_broadcast_result(
+                            result,
+                            &success_criteria,
+                            &mut succeeded_requests,
+                            &mut highest_term,
+                            &mut first_timeout,
+                            tolerate_errors,
+                        ),
+                        Some(None) | None => break,
+                    }
+                }
+                if let Some(observer) = observer
+                    && !remote_calls.is_empty()
+                {
+                    let baseline = highest_term;
+                    tokio::spawn(async move {
+                        while let Some(result) = remote_calls.next().await {
+                            if let Ok(response) = result {
+                                let term = response.response_term();
+                                if baseline.is_none_or(|baseline| term > baseline) {
+                                    observer(term).await;
+                                }
+                            }
+                        }
+                    });
+                }
+                return BroadcastOutcome {
+                    result: Ok(succeeded_requests),
+                    highest_term,
+                };
+            }
+        }
+
+        let result = if quorum_predicate(succeeded_requests.keys()) {
+            Ok(succeeded_requests)
+        } else if let Some(error) = first_timeout {
+            Err(ClusterClientError::RemoteCallFailed(error))
+        } else {
+            Err(ClusterClientError::QuorumNotReached {
+                request: format!("{request:?}"),
+            })
+        };
+        BroadcastOutcome {
+            result,
+            highest_term,
+        }
     }
 
     async fn broadcast_call<Req: Debug, Resp: NodeAware, RemCall, SuccessPred, QuorumPred>(
@@ -762,22 +900,14 @@ impl ClusterClient {
         let mut highest_term = None;
         let mut first_timeout = None;
         while let Some(result) = remote_calls.next().await {
-            match result {
-                Ok(response) => {
-                    record_highest_term(&mut highest_term, Some(response.response_term()));
-                    if success_criteria(&response) {
-                        succeeded_requests.insert(response.node_id().clone(), response);
-                    }
-                }
-                Err(error) if tolerate_errors => {
-                    warn!("[broadcast] remote call did not finish in time: {error}")
-                }
-                Err(error) => {
-                    // Keep draining the other replies so a higher-term response
-                    // can still be observed when a peer times out.
-                    first_timeout.get_or_insert(error);
-                }
-            }
+            record_broadcast_result(
+                result,
+                &success_criteria,
+                &mut succeeded_requests,
+                &mut highest_term,
+                &mut first_timeout,
+                tolerate_errors,
+            );
         }
 
         let result = if quorum_predicate(succeeded_requests.keys()) {
@@ -792,6 +922,35 @@ impl ClusterClient {
         BroadcastOutcome {
             result,
             highest_term,
+        }
+    }
+}
+
+fn record_broadcast_result<Resp, SuccessPred>(
+    result: Result<Resp, tokio::time::error::Elapsed>,
+    success_criteria: &SuccessPred,
+    succeeded_requests: &mut HashMap<NodeId, Resp>,
+    highest_term: &mut Option<Term>,
+    first_timeout: &mut Option<tokio::time::error::Elapsed>,
+    tolerate_errors: bool,
+) where
+    Resp: NodeAware + ResponseTerm,
+    SuccessPred: Fn(&Resp) -> bool,
+{
+    match result {
+        Ok(response) => {
+            record_highest_term(highest_term, Some(response.response_term()));
+            if success_criteria(&response) {
+                succeeded_requests.insert(response.node_id().clone(), response);
+            }
+        }
+        Err(error) if tolerate_errors => {
+            warn!("[broadcast] remote call did not finish in time: {error}")
+        }
+        Err(error) => {
+            // Keep draining the other replies so a higher-term response
+            // can still be observed when a peer times out.
+            first_timeout.get_or_insert(error);
         }
     }
 }

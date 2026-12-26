@@ -341,11 +341,14 @@ A leader write is a single append/replicate/commit/apply operation, not a separa
 6. If a quorum is not reached, or the term advanced while the RPC was in flight, the entry stays in
    the log uncommitted and unapplied and the call returns an error. A later leader may truncate it.
 
-Every `AppendEntries` response is inspected for its metadata term even when another peer supplies
-the quorum success or the operation fails. A response with a higher term steps the leader down
-through the runtime, raises the shared term to that value, and makes `push` return
-`NodeStateError::TermChanged` without advancing commit. Stale responses and lower or equal terms
-do nothing.
+Every `AppendEntries` response received before the quorum decision — including responses already
+ready that are drained just before returning — is inspected for its metadata term, even when
+another peer supplies the quorum success or the operation fails. A response with a higher term
+steps the leader down through the runtime, raises the shared term to that value, and makes `push`
+return `NodeStateError::TermChanged` without advancing commit. The quorum still returns promptly;
+responses still in flight after that return are drained by the bounded background observer task,
+which reports any higher term to the runtime so the leader steps down even if `push` already
+returned success. Stale responses and lower or equal terms do nothing.
 
 A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
 not-leader error for write commands.
@@ -522,13 +525,19 @@ excluded from every role-transition stop list.
 
 The old `LeaderClient::send_payload` / `commit` and the commit RPC are gone.
 
-`ClusterClient` fans a broadcast request out to the peer map and applies a per-call timeout. It
-awaits every in-flight response instead of discarding the rest as soon as a quorum is reached, so
-the highest response metadata term is observed even when another peer votes no, rejects the append,
-times out, or the quorum already succeeded. The operation result still follows the existing
-quorum rules: append pushes and votes count successful voter responses (the map is expected to
-contain the peers but **not** the local node; an empty or self-only map short-circuits to success
-for a single-node cluster), and a reached quorum succeeds even if another peer later times out.
+`ClusterClient` fans a broadcast request out to the peer map and applies a per-call timeout. A
+successful quorum returns promptly: before deciding, the client drains any responses that are
+already ready, then returns without waiting for slower peers. Failed calls drain all responses
+before returning an error. The operation result still follows the existing quorum rules: append
+pushes and votes count successful voter responses (the map is expected to contain the peers but
+**not** the local node; an empty or self-only map short-circuits to success for a single-node
+cluster), and a reached quorum succeeds even if another peer later times out.
+
+For state and job callers, a successful quorum return hands the still-pending peer calls to one
+bounded background observer task (the existing per-call timeouts still bound it). The task reports
+any response term above the returned highest term to the runtime, so a late higher-term response is
+still observed even though the quorum did not wait for it. Public `ClusterClient` broadcasts
+without an observer keep the prompt short-circuit behavior and drop the pending calls.
 `ask_for_log` routes the catch-up request to the named leader and returns the full
 `ClusterMessage<LogReplicationResponse>` so the caller can inspect the responder and its term.
 
@@ -862,10 +871,12 @@ appending. A failed or timed-out quorum leaves the entry in the log uncommitted 
 returns an error; a later leader may truncate it. There is no separate `commit(key)` call and no
 `Command::Commit`. Reserved `Update` is rejected and `Get` remains a no-op in the write path.
 
-If any `AppendEntries` response reports a higher term, the leader steps down and raises its term to
-the reported value even when another response supplied the quorum; `push` then fails with
-`NodeStateError::TermChanged` and does not commit. Heartbeat and configuration responses follow the
-same rule.
+If an `AppendEntries` response reports a higher term before the quorum decision, the leader steps
+down and raises its term to the reported value even when another response supplied the quorum;
+`push` then fails with `NodeStateError::TermChanged` and does not commit. A higher-term response
+that arrives after the prompt quorum return is still observed by the bounded background task and
+steps the leader down, but the already-returned successful write is not revisited. Heartbeat and
+configuration responses follow the same rule.
 
 ### 7. Route inbound RPCs to the supervisor
 
