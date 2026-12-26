@@ -37,7 +37,7 @@ use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::MutexGuard;
@@ -50,9 +50,10 @@ const MAX_TIMEOUT: Duration = Duration::from_millis(500);
 ///
 /// The handles are caller-owned `Arc`s. `NodeRuntime` owns this core while it is
 /// installed; a standalone state shares the same core without an installed
-/// node slot. The attachment is established when a supervisor is constructed
-/// and shared by every state of the node. Once that supervisor's runtime is
-/// gone, a new supervisor may attach to the same shared context.
+/// node slot. The attachment is established once, when the supervisor is
+/// constructed, and is shared by every state of the node. There is one
+/// supervisor attachment for the node's lifetime: constructing a second
+/// supervisor for the same node panics.
 #[derive(Debug)]
 pub(crate) struct NodeContext {
     pub(crate) node_id: NodeId,
@@ -64,11 +65,11 @@ pub(crate) struct NodeContext {
     pub(crate) apply: Arc<StdMutex<ApplySnapshot>>,
     /// Serializes leader writes so appends cannot be replicated out of order.
     pub(crate) writes: Arc<AsyncMutex<LeaderWrite>>,
-    /// The one shared attachment to the installed owner. It is established by
-    /// `NodeSupervisor::new` and may be replaced after that supervisor (and its
-    /// runtime) has been dropped, while every state keeps sharing this same
-    /// context.
-    runtime: StdMutex<Option<Weak<NodeRuntime>>>,
+    /// The one shared, one-shot attachment to the installed owner. It is
+    /// established by `NodeSupervisor::new` and shared by every state of the
+    /// node; a second supervisor for the same node panics even after the first
+    /// supervisor is dropped.
+    runtime: OnceLock<Weak<NodeRuntime>>,
 }
 
 impl NodeContext {
@@ -88,7 +89,7 @@ impl NodeContext {
             term: Default::default(),
             apply,
             writes,
-            runtime: StdMutex::new(None),
+            runtime: OnceLock::new(),
         }
     }
 
@@ -117,23 +118,13 @@ impl NodeContext {
     }
 
     fn attach(&self, runtime: Weak<NodeRuntime>) {
-        let mut slot = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().and_then(Weak::upgrade).is_some() {
-            panic!("a NodeSupervisor is already attached to this node");
-        }
-        *slot = Some(runtime);
+        self.runtime
+            .set(runtime)
+            .expect("a NodeSupervisor is already attached to this node");
     }
 
     pub(crate) fn runtime(&self) -> Option<Arc<NodeRuntime>> {
-        let runtime = self
-            .runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        runtime.and_then(|runtime| runtime.upgrade())
+        self.runtime.get().and_then(Weak::upgrade)
     }
 }
 

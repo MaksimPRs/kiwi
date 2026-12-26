@@ -869,12 +869,12 @@ runtime attachment). The supervisor creates the crate-private `NodeRuntime` owne
 context, attaches it once, and stores it; the jobs hold a `Weak` reference to the runtime, so the
 job registry does not form a cycle and the registry does not outlive the supervisor. The
 cluster client and log passed to the supervisor must be the exact handles the state was built
-with (the constructor checks this). The context has one shared attachment point: constructing a
-second supervisor while the previous runtime is still alive is rejected. After the previous
-supervisor is dropped, its derived states run in the explicit standalone owner mode, and a later
-supervisor may attach to the same shared context again. Response-term handling resolves the
-currently attached owner at response time, so an operation that started standalone just before
-attachment still reaches the installed runtime. The methods take `&self`.
+with (the constructor checks this). The context has one one-shot attachment point for the node's
+lifetime: constructing a second supervisor for the same node panics, even after the first
+supervisor is dropped. After the supervisor is dropped, derived states run in the explicit
+standalone owner mode and cannot attach another supervisor. Response-term handling resolves the
+attached owner at response time, so an operation that started standalone just before attachment
+still reaches the installed runtime. The methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
