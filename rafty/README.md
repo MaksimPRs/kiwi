@@ -116,15 +116,17 @@ stateDiagram-v2
     [*] --> Follower: State\:\:new (Follower)
     Follower --> Candidate: election timeout / into_candidate()
     Candidate --> Leader: start_election() wins a quorum
-    Candidate --> Follower: election rejected or timed out
-    Leader --> Follower: higher- or equal-term message / explicit step_down(leader_id)
+    Candidate --> Follower: election rejected, timed out, or higher-term response
+    Leader --> Follower: higher/equal-term message, higher-term response, or explicit step_down(leader_id)
     Follower --> Follower: heartbeat / append entries / catch-up replication
     note right of Leader
         NodeSupervisor steps a leader down on a
         newer-term heartbeat or append. An equal-term
         leader message advances the term and installs
         a leaderless follower. Explicit step_down on a
-        leader also advances the term.
+        leader also advances the term. An outbound
+        response with a higher term steps a candidate
+        or leader down at the reported term.
     end note
     note right of Follower
         A steady-state heartbeat (same term and
@@ -145,6 +147,15 @@ and starts the new role's jobs after it. Stale states (clones taken before the c
 converted, but they cannot rewrite the job set. Every leader demotion advances the shared term:
 `step_down`, an equal-term leader message, and a higher-term message each raise it. An in-flight
 leader write therefore fails its term check and cannot commit after the demotion.
+
+Outbound RPC responses with a higher term also drive a transition. The states derived from one node
+share a control binding that `NodeSupervisor::new` attaches to the runtime. `State<Leader>::push`,
+`send_heartbeat`, the configuration operations, and `State<Candidate>::start_election` observe the
+highest response term; when it is above the installed node's term, the runtime takes the shared
+transition lock, re-checks the installed role and term, and installs a leaderless follower at the
+reported term (a follower only raises its term). A stale response, or a response whose term is
+lower or equal to the local term, has no effect. A standalone state without a bound supervisor has
+no installed node to replace and only raises the shared term.
 
 Role changes and writes to the shared node are serialized by one transition mutex.
 `NodeSupervisor` and the built-in jobs share it through the crate-private `NodeRuntime`.
@@ -167,13 +178,14 @@ start (or keep) a catch-up round; the locked path re-loads the node, because the
 advanced since validation.
 
 Lock nesting is one-directional: `transition` may take `apply`, `writes` may take `apply`, and
-`apply` may take the log/storage leaf mutexes. No path takes `transition` while holding `apply`,
-a job-registry guard, or a log/storage guard. Shared-term updates also take `apply`, so a
-demotion cannot land between a leader write's term check and its append or commit. A
-`DashMap` or `ArcSwap` guard is never held across a network await: `ClusterClient` clones the
-peer handles before broadcasting or joining. Configuration validation, journal recording, and
-installation are serialized by the membership write mutex, which only nests the journal mutex and
-is independent of the node locks.
+`apply` may take the log/storage leaf mutexes. A leader write keeps its write guard while observing
+a higher response term, so that path nests `writes -> transition -> apply`. No path takes
+`transition` while holding `apply`, a job-registry guard, or a log/storage guard. Shared-term
+updates also take `apply`, so a demotion cannot land between a leader write's term check and its
+append or commit. A `DashMap` or `ArcSwap` guard is never held across a network await:
+`ClusterClient` clones the peer handles before broadcasting or joining. Configuration validation,
+journal recording, and installation are serialized by the membership write mutex, which only
+nests the journal mutex and is independent of the node locks.
 
 ### Indexed log, commit, apply, snapshots and compaction
 
@@ -242,6 +254,10 @@ An election works as follows:
 - A vote reply only counts while its term still equals the node's current term. If a vote request for
   a higher term arrives while the replies are in flight, that term is adopted and the pending
   replies for the old term are dropped, so a candidate cannot win an election it no longer holds.
+- A vote reply whose metadata term is higher than the campaign term also feeds the response path: the
+  candidate raises its shared term and does not install a leader, and the election job commits the
+  returned leaderless follower under the transition lock. A lower or equal reply term changes
+  nothing beyond the existing vote predicate.
 - A won quorum is re-checked against the term the election started in before the leader state is
   installed. If the node adopted a higher term in the meantime, the win is discarded and the
   candidate steps back to a follower instead of leading a term it never won.
@@ -302,6 +318,10 @@ rules, then decides what to do:
   sender and resets its countdown. A leader receiving a newer-term heartbeat steps down to a
   follower following the sender. A leader receiving an equal-term heartbeat steps down to a
   leaderless follower at the next term and ignores the heartbeat.
+- A leader whose heartbeat response carries a higher term stops the heartbeat polling job (or, when
+  the polling job itself observed it, excludes its own key and returns `Control::Done`), raises
+  the shared term to the reported value, and installs a leaderless follower through the runtime.
+  A lower or equal heartbeat response term leaves the leader untouched.
 - `State<Follower>::process_heartbeat` merges the term upwards and records the sender as leader.
   For a follower or candidate, any non-stale leader message (request term at least the local term)
   records the sender as the leader for the current term, replacing an older or same-term recorded
@@ -320,6 +340,15 @@ A leader write is a single append/replicate/commit/apply operation, not a separa
    `commit_index` to the entry's index and applies the committed prefix.
 6. If a quorum is not reached, or the term advanced while the RPC was in flight, the entry stays in
    the log uncommitted and unapplied and the call returns an error. A later leader may truncate it.
+
+Every `AppendEntries` response received before the quorum decision — including responses already
+ready that are drained just before returning — is inspected for its metadata term, even when
+another peer supplies the quorum success or the operation fails. A response with a higher term
+steps the leader down through the runtime, raises the shared term to that value, and makes `push`
+return `NodeStateError::TermChanged` without advancing commit. The quorum still returns promptly;
+responses still in flight after that return are drained by the bounded background observer task,
+which reports any higher term to the runtime so the leader steps down even if `push` already
+returned success. Stale responses and lower or equal terms do nothing.
 
 A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
 not-leader error for write commands.
@@ -467,16 +496,19 @@ aborts it, and waits for it, and the registry remains the owner of timers and ca
 checks `JobContext::is_current` at the start of `execute` and again after any suspension point that
 precedes a side effect, so a stale run cannot act after replacement. The snapshot job checks the
 threshold in one bounded synchronous step; the catch-up job checks liveness around every network
-await.
+await; the heartbeat job re-checks liveness after its heartbeat await and again after taking the
+transition lock before committing a response-driven step-down.
 
 Each `JobRegistry::start` creates a new `JobContext` generation. Starting a job that is already
 running does not warn and return: the previous context is fenced, its driver is cancelled, and the
 new run replaces it.
 
 `stop` stays async. It must not be called from inside the job being stopped, because it awaits that
-job's own `JoinHandle`. The election countdown is the one job that triggers a transition; the
-supervisor excludes it from the stop list so it can return `Control::Done` itself. The snapshot job
-is excluded from every role-transition stop list.
+job's own `JoinHandle`. The election countdown triggers election transitions and is excluded from
+the stop list so it can return `Control::Done` itself. The heartbeat polling job is excluded only
+from the stop list of its own response-driven step-down; it returns `Control::Done` after
+committing the follower, while transitions from other paths still stop it. The snapshot job is
+excluded from every role-transition stop list.
 
 ### Peer RPC and quorum
 
@@ -493,14 +525,30 @@ is excluded from every role-transition stop list.
 
 The old `LeaderClient::send_payload` / `commit` and the commit RPC are gone.
 
-`ClusterClient` fans a broadcast request out to the peer map, applies a per-call timeout, and stops
-as soon as enough responses satisfy the operation's predicate. For append pushes and votes, the
-quorum predicate counts successful voter responses; the map is expected to contain the peers but
-**not** the local node. An empty or self-only map short-circuits to success, which makes a
-single-node cluster usable. `ClusterClient::append_entries` broadcasts the push and counts
-successful responses for quorum; `ask_for_log` routes the catch-up request to the named leader and
-returns the full `ClusterMessage<LogReplicationResponse>` so the caller can inspect the responder
-and its term.
+`ClusterClient` fans a broadcast request out to the peer map and applies a per-call timeout. A
+successful quorum returns promptly: before deciding, the client drains any responses that are
+already ready, then returns without waiting for slower peers. Failed calls drain all responses
+before returning an error. The operation result still follows the existing quorum rules: append
+pushes and votes count successful voter responses (the map is expected to contain the peers but
+**not** the local node; an empty or self-only map short-circuits to success for a single-node
+cluster), and a reached quorum succeeds even if another peer later times out.
+
+For state and job callers, a successful quorum return hands the still-pending peer calls to one
+bounded background observer task (the existing per-call timeouts still bound it). The task reports
+any response term above the returned highest term to the runtime, so a late higher-term response is
+still observed even though the quorum did not wait for it. Public `ClusterClient` broadcasts
+without an observer keep the prompt short-circuit behavior and drop the pending calls.
+`ask_for_log` routes the catch-up request to the named leader and returns the full
+`ClusterMessage<LogReplicationResponse>` so the caller can inspect the responder and its term.
+
+The higher response term is used by the state and job callers, not only by the quorum predicate:
+vote responses drive `start_election`, append responses drive `push`, heartbeat responses drive
+`send_heartbeat` and the heartbeat polling job, catch-up responses are merged by the replication
+job under the transition lock, and configuration acknowledgements drive the leader configuration
+operations. `State` methods hand the observed term to the runtime, which steps a candidate or
+leader down to a leaderless follower at the reported term under the transition lock. Stale
+responses (at or below the installed term) have no effect. Configuration broadcasts also inspect
+the best-effort acks sent to newly added members.
 
 ## Components at a glance
 
@@ -779,8 +827,12 @@ From a candidate or a leader this stops heartbeat polling, stops any replication
 follower that follows `leader_id`, and starts a fresh countdown; called on a follower it only
 records the new leader. In both cases the commit re-registers the catch-up round for `leader_id`,
 because the round is bound to the leader it dials. The explicit `State::into_candidate` /
-`start_election` / `into_follower` methods still exist, but they are pure state conversions: they
-do not start or stop jobs.
+`start_election` / `into_follower` methods still exist. `into_*` conversions are pure values;
+`start_election` sends vote requests and, when a response reports a higher term, routes the
+step-down and term update through the runtime bound by the supervisor. Without a bound runtime it
+only raises the shared term. Calling `push`, `send_heartbeat`, or a configuration operation on a
+state whose runtime is bound similarly steps an installed candidate or leader down, stopping the
+old role jobs and starting the follower set.
 
 ### 6. Write through a leader
 
@@ -818,6 +870,13 @@ even while the supervisor has not yet finished installing the follower — `push
 appending. A failed or timed-out quorum leaves the entry in the log uncommitted and unapplied and
 returns an error; a later leader may truncate it. There is no separate `commit(key)` call and no
 `Command::Commit`. Reserved `Update` is rejected and `Get` remains a no-op in the write path.
+
+If an `AppendEntries` response reports a higher term before the quorum decision, the leader steps
+down and raises its term to the reported value even when another response supplied the quorum;
+`push` then fails with `NodeStateError::TermChanged` and does not commit. A higher-term response
+that arrives after the prompt quorum return is still observed by the bounded background task and
+steps the leader down, but the already-returned successful write is not revisited. Heartbeat and
+configuration responses follow the same rule.
 
 ### 7. Route inbound RPCs to the supervisor
 
@@ -919,13 +978,16 @@ jobs.register_and_start(Arc::new(MyJob));
 
 Elections and catch-up loops are not part of the supervisor's public surface. Their owning jobs
 take the shared transition lock and commit their own state changes; no supervisor method runs them.
+Outbound state operations also use that shared runtime: a higher response term is applied under the
+transition lock without adding a supervisor method, and a heartbeat polling run that triggers its
+own step-down excludes its key from the stop list before returning `Control::Done`.
 
 ## State operations reference
 
 | State | Construction / transitions | Role operations |
 | --- | --- | --- |
 | `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower` / `into_follower_without_leader`<br/>- `State<Leader>::into_follower` / `into_follower_without_leader` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `process_append_entries`<br/>- `push` (returns a not-leader error for writes)<br/>- `process_vote`<br/>- `into_candidate` |
-| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election`<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
+| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election` (observes higher vote-response terms; with a bound runtime steps down the installed candidate)<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
 | `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
 
 `Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
@@ -1000,8 +1062,6 @@ This is the honest baseline, not a roadmap promise:
   `ConfigurationJournal` path and does not use log entries/snapshots.
 - **No no-op entry on election.** A new leader may leave entries from earlier terms uncommitted
   until the next entry from its own term is committed.
-- **Response-driven step-down is not implemented.** Inbound RPCs handle higher terms correctly,
-  but an outbound RPC response carrying a higher term does not step the node down yet.
 - **No optimized conflict backtracking.** Catch-up retries from a lower previous index one step
   at a time; it is correct but not optimized.
 - **No term wrap protection.** A term at `u64::MAX` can wrap (there is an ignored test for it).

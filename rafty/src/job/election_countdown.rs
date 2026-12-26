@@ -45,7 +45,8 @@ impl ElectionCountdownJob {
             .node
             .store(Arc::new(Node::Candidate(candidate.clone())));
 
-        match candidate.start_election().await {
+        let outcome = candidate.start_election_observed().await;
+        match outcome.state {
             Ok(leader) => {
                 if let Err(error) = leader.apply_committed() {
                     warn!("[election] unable to apply committed prefix: {error}");
@@ -56,8 +57,10 @@ impl ElectionCountdownJob {
                 ElectionOutcome::Won
             }
             Err(follower) => {
-                runtime.node.store(Arc::new(Node::Follower(follower)));
-                runtime.ensure_snapshot_job();
+                if let Some(response_term) = outcome.highest_response_term {
+                    follower.raise_term(response_term);
+                }
+                runtime.commit_follower(follower, &_guard);
                 ElectionOutcome::Lost
             }
         }

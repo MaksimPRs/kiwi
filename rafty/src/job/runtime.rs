@@ -9,6 +9,7 @@ use crate::log::CommandLog;
 use crate::node_state::{Node, State, states::Follower};
 use crate::remote_node::ClusterClient;
 use crate::supervisor::{NodeConfig, Transition};
+use crate::transport::model::Term;
 use arc_swap::ArcSwap;
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
@@ -56,13 +57,74 @@ impl NodeRuntime {
         follower: State<Follower>,
         _guard: &MutexGuard<'_, Transition>,
     ) {
-        self.stop_jobs(&[
+        self.install_follower_excluding(follower, _guard, None)
+            .await;
+    }
+
+    async fn install_follower_excluding(
+        self: &Arc<Self>,
+        follower: State<Follower>,
+        _guard: &MutexGuard<'_, Transition>,
+        excluded_job: Option<JobKey>,
+    ) {
+        for key in [
             JobKey::HeartbeatPooling,
             JobKey::LogReplication,
             JobKey::ElectionCountdown,
-        ])
-        .await;
+        ] {
+            if Some(key) != excluded_job {
+                self.job_registry.stop(key).await;
+            }
+        }
         self.commit_follower(follower, _guard);
+    }
+
+    /// Steps down after an outbound RPC response reported a higher term.
+    ///
+    /// The transition lock is taken here for callers that do not already hold
+    /// it. A stale response (its term is no longer higher than the installed
+    /// node's term) has no effect.
+    pub(crate) async fn observe_higher_term(self: &Arc<Self>, response_term: Term) {
+        let _guard = self.transition.lock().await;
+        self.apply_higher_term_locked(response_term, &_guard, None)
+            .await;
+    }
+
+    /// Applies a higher response term while the caller already holds the
+    /// transition lock and has re-checked that its run is still current.
+    ///
+    /// `excluded_job` is the job that observed the response itself. That job is
+    /// not stopped here because it returns `Control::Done` after the transition
+    /// and stopping its own driver task would deadlock.
+    pub(crate) async fn apply_higher_term_locked(
+        self: &Arc<Self>,
+        response_term: Term,
+        _guard: &MutexGuard<'_, Transition>,
+        excluded_job: Option<JobKey>,
+    ) -> bool {
+        let current = self.load();
+        if response_term <= current.term() {
+            return false;
+        }
+        match &*current {
+            Node::Follower(follower) => {
+                let raised = follower.clone();
+                raised.raise_term(response_term);
+            }
+            Node::Candidate(candidate) => {
+                let follower = candidate.clone().into_follower_without_leader();
+                follower.raise_term(response_term);
+                self.install_follower_excluding(follower, _guard, excluded_job)
+                    .await;
+            }
+            Node::Leader(leader) => {
+                let follower = leader.clone().into_follower_without_leader();
+                follower.raise_term(response_term);
+                self.install_follower_excluding(follower, _guard, excluded_job)
+                    .await;
+            }
+        }
+        true
     }
 
     pub(crate) fn commit_follower(
