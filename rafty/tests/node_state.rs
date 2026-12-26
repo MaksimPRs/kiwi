@@ -2,8 +2,12 @@
 
 mod support;
 
+use rafty::log::{CommandLog, InMemoryCommandLog};
 use rafty::node_state::{NodeStateError, State, states::Follower};
-use rafty::transport::model::Term;
+use rafty::storage::InMemoryStorage;
+use rafty::transport::model::command::Command;
+use rafty::transport::model::vote::VoteRequest;
+use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
 use std::sync::Arc;
@@ -298,6 +302,65 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
         vec![Term::new(1)],
         "the counted vote was cast for the campaign's term"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_higher_term_during_the_election_noop_discards_the_win() {
+    const PEER_DELAY: Duration = Duration::from_millis(10);
+
+    let peer = Arc::new(Counters::default());
+    let log = Arc::new(InMemoryCommandLog::default());
+    let client = cluster_client(
+        "node1",
+        &[("node2", Arc::clone(&peer), Behavior::delayed(PEER_DELAY))],
+    );
+    let state = follower_state(
+        "node1",
+        log.clone(),
+        Arc::new(InMemoryStorage::default()),
+        client,
+    );
+    let candidate = state.into_candidate();
+    let probe = candidate.clone();
+    let election = tokio::spawn(async move { candidate.start_election().await });
+
+    wait_until(|| peer.votes.load(Ordering::SeqCst) == 1).await;
+    tokio::time::advance(PEER_DELAY).await;
+    settle().await;
+    wait_until(|| peer.appends.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(
+        log.entry(LogIndex::new(1)).unwrap().command,
+        Command::Noop,
+        "the no-op is appended before its replication response arrives"
+    );
+    assert_eq!(log.commit_index(), LogIndex::default());
+
+    let higher = probe
+        .process_vote(ClusterMessage::new(
+            node_id("node2"),
+            Term::new(2),
+            VoteRequest {
+                last_index: LogIndex::new(1),
+                last_term: Term::new(1),
+            },
+        ))
+        .unwrap();
+    assert!(higher.payload.voted);
+    assert_eq!(probe.term(), Term::new(2));
+
+    tokio::time::advance(PEER_DELAY).await;
+    settle().await;
+
+    let follower = election
+        .await
+        .expect("election task panicked")
+        .expect_err("a term change must fence the no-op commit and discard the win");
+    assert_eq!(follower.term(), Term::new(2));
+    assert_eq!(follower.leader_id(), None);
+    assert_eq!(log.last_index(), LogIndex::new(1));
+    assert_eq!(log.commit_index(), LogIndex::default());
+    assert_eq!(log.last_applied(), LogIndex::default());
 }
 
 #[tokio::test]

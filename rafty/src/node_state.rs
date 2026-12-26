@@ -15,6 +15,7 @@ use crate::transport::model::membership::{
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Term};
 use futures::future::BoxFuture;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,6 +158,19 @@ impl Node {
             Node::Follower(state) => state.attach_runtime(runtime),
             Node::Candidate(state) => state.attach_runtime(runtime),
             Node::Leader(state) => state.attach_runtime(runtime),
+        }
+    }
+
+    /// Locks the leader-write mutex shared by every state of this node.
+    ///
+    /// The election countdown takes this lock before the transition lock so
+    /// its no-op uses the same write path without inverting the documented
+    /// `writes -> transition` lock order.
+    pub(crate) async fn lock_leader_writes(&self) -> tokio::sync::MutexGuard<'_, LeaderWrite> {
+        match self {
+            Node::Follower(state) => state.lock_leader_writes().await,
+            Node::Candidate(state) => state.lock_leader_writes().await,
+            Node::Leader(state) => state.lock_leader_writes().await,
         }
     }
 
@@ -340,6 +354,11 @@ impl<S: StateOption> State<S> {
         self.apply
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Locks the leader-write mutex shared by every state of this node.
+    pub(crate) async fn lock_leader_writes(&self) -> tokio::sync::MutexGuard<'_, LeaderWrite> {
+        self.writes.lock().await
     }
 
     /// Applies committed entries in index order, stopping at the first failure.
@@ -607,12 +626,14 @@ impl State<Follower> {
 
     /// A follower does not accept client writes.
     ///
-    /// `Get` remains a no-op in the write path; reserved `Update` is unsupported;
-    /// write commands are rejected because only the leader may append them.
+    /// `Get` remains a no-op in the write path; reserved `Update` and the
+    /// internal election `Noop` are unsupported; write commands are rejected
+    /// because only the leader may append them.
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         match command {
             Command::Get(_) => Ok(()),
             Command::Update(_, _) => Err(NodeStateError::UnsupportedCommand { command: "Update" }),
+            Command::Noop => Err(NodeStateError::UnsupportedCommand { command: "Noop" }),
             Command::Set(_, _, _) | Command::Delete(_, _) => Err(NodeStateError::NotLeader {
                 node_id: self.node_id.clone(),
             }),
@@ -713,6 +734,13 @@ pub(crate) struct ElectionOutcome {
     pub(crate) highest_response_term: Option<Term>,
 }
 
+/// Result of one leader append/replication attempt, including any higher
+/// response term that the caller still has to observe.
+pub(crate) struct ReplicationResult {
+    pub(crate) result: Result<(), NodeStateError>,
+    pub(crate) highest_response_term: Option<Term>,
+}
+
 impl State<Candidate> {
     pub fn into_leader(self) -> State<Leader> {
         let elected_term = self.term();
@@ -738,7 +766,9 @@ impl State<Candidate> {
 
     pub async fn start_election(self) -> Result<State<Leader>, State<Follower>> {
         let control = Arc::clone(&self.control);
-        let outcome = self.start_election_observed().await;
+        let writes = Arc::clone(&self.writes);
+        let _write = writes.lock().await;
+        let outcome = self.start_election_observed(&_write).await;
         if let Some(response_term) = outcome.highest_response_term {
             if let Some(runtime) = control.runtime() {
                 runtime.observe_higher_term(response_term).await;
@@ -759,9 +789,15 @@ impl State<Candidate> {
     /// Runs one election without committing a response-driven role change.
     ///
     /// The election countdown job calls this while it already holds the
-    /// transition lock, so it commits the returned follower (after raising
-    /// `highest_response_term`, when present) itself.
-    pub(crate) async fn start_election_observed(self) -> ElectionOutcome {
+    /// transition lock and the shared leader-write lock, so it commits the
+    /// returned follower (after raising `highest_response_term`, when present)
+    /// itself. A higher response term from the no-op append is returned to the
+    /// caller instead of being observed here: the caller owns the transition
+    /// lock and must not try to take it again.
+    pub(crate) async fn start_election_observed(
+        self,
+        _write: &tokio::sync::MutexGuard<'_, LeaderWrite>,
+    ) -> ElectionOutcome {
         let election_term = {
             let _guard = self.lock_apply();
             Term::new(self.term.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
@@ -796,7 +832,32 @@ impl State<Candidate> {
                 // node no longer holds.
                 tokio::task::yield_now().await;
                 if self.term() == election_term {
-                    Ok(self.into_leader())
+                    let leader = self.into_leader();
+                    let noop = leader.append_noop(_write).await;
+                    if let Some(response_term) = noop
+                        .highest_response_term
+                        .filter(|term| *term > election_term)
+                    {
+                        return ElectionOutcome {
+                            state: Err(leader.into_follower_without_leader()),
+                            highest_response_term: Some(response_term),
+                        };
+                    }
+                    if let Err(error) = noop.result {
+                        if leader.term() != election_term {
+                            return ElectionOutcome {
+                                state: Err(leader.into_follower_without_leader()),
+                                highest_response_term: None,
+                            };
+                        }
+                        warn!("[election] unable to append the leader no-op: {error}");
+                    } else if leader.term() != election_term {
+                        return ElectionOutcome {
+                            state: Err(leader.into_follower_without_leader()),
+                            highest_response_term: None,
+                        };
+                    }
+                    Ok(leader)
                 } else {
                     Err(self._into(Follower { leader_id: None }))
                 }
@@ -833,28 +894,84 @@ impl State<Leader> {
 
     /// Appends, replicates, commits, and applies one client write.
     ///
-    /// `Get` is a no-op; reserved `Update` is rejected with a typed error. Writes
-    /// are serialized so appends cannot be replicated out of order. The entry is
-    /// appended with the term this leader was elected in; if the shared term has
-    /// already moved on, the call fails before appending. Log mutations are
-    /// serialized with `serve_log_request` and snapshot capture through the
-    /// shared apply lock, which is released before the network await. The entry
-    /// is committed only after a quorum accepts it and the node is still the
-    /// installed leader at the elected term; otherwise it stays in the log
-    /// uncommitted and unapplied. A leader demotion always advances the shared
-    /// term, so the term check also fences an in-flight write after a step-down.
+    /// `Get` is a no-op; reserved `Update` and the internal `Noop` are rejected
+    /// with a typed error. Writes are serialized so appends cannot be replicated
+    /// out of order. The entry is appended with the term this leader was elected
+    /// in; if the shared term has already moved on, the call fails before
+    /// appending. Log mutations are serialized with `serve_log_request` and
+    /// snapshot capture through the shared apply lock, which is released before
+    /// the network await. The entry is committed only after a quorum accepts it
+    /// and the node is still the installed leader at the elected term; otherwise
+    /// it stays in the log uncommitted and unapplied. A leader demotion always
+    /// advances the shared term, so the term check also fences an in-flight
+    /// write after a step-down.
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         match &command {
             Command::Get(_) => return Ok(()),
             Command::Update(_, _) => {
                 return Err(NodeStateError::UnsupportedCommand { command: "Update" });
             }
+            Command::Noop => {
+                return Err(NodeStateError::UnsupportedCommand { command: "Noop" });
+            }
             Command::Set(_, _, _) | Command::Delete(_, _) => {}
         }
 
         let _write = self.writes.lock().await;
         let elected_term = self.state.elected_term;
-        let (index, request) = {
+        self.replicate_locked(&_write, elected_term, command, false)
+            .await
+            .result
+    }
+
+    /// Appends, replicates, commits, and applies the one internal no-op entry
+    /// that starts this leader's term.
+    ///
+    /// The no-op goes through the same write path and term/quorum fence as a
+    /// client write. Serialization with client writes through the write mutex
+    /// also makes the append idempotent: if the log already ends in the elected
+    /// term, the no-op has already been appended (or a later entry from that
+    /// term superseded it), so a retry appends nothing.
+    pub(crate) async fn append_noop(
+        &self,
+        _write: &tokio::sync::MutexGuard<'_, LeaderWrite>,
+    ) -> ReplicationResult {
+        let elected_term = self.state.elected_term;
+        let has_current_term_entry = {
+            let _apply = self.lock_apply();
+            if let Err(error) = self.ensure_writable_leader(elected_term) {
+                return ReplicationResult {
+                    result: Err(error),
+                    highest_response_term: None,
+                };
+            }
+            self.log.last_term() >= elected_term
+        };
+        if has_current_term_entry {
+            return ReplicationResult {
+                result: Ok(()),
+                highest_response_term: None,
+            };
+        }
+        self.replicate_locked(_write, elected_term, Command::Noop, true)
+            .await
+    }
+
+    /// One append/replicate/commit/apply attempt.
+    ///
+    /// With `defer_response_terms`, a higher term reported by an append
+    /// response is returned to the caller instead of being sent to the runtime
+    /// here. The election path uses this because it already holds the
+    /// transition lock; it must handle the returned term without re-locking.
+    /// A higher response term must still prevent the commit in both modes.
+    async fn replicate_locked(
+        &self,
+        _write: &tokio::sync::MutexGuard<'_, LeaderWrite>,
+        elected_term: Term,
+        command: Command,
+        defer_response_terms: bool,
+    ) -> ReplicationResult {
+        let prepared = (|| -> Result<(LogIndex, AppendEntriesRequest), NodeStateError> {
             let _apply = self.lock_apply();
             self.ensure_writable_leader(elected_term)?;
             let index = self.log.append(elected_term, command)?;
@@ -875,7 +992,16 @@ impl State<Leader> {
                 entries: vec![entry],
                 leader_commit: self.log.commit_index(),
             };
-            (index, request)
+            Ok((index, request))
+        })();
+        let (index, request) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return ReplicationResult {
+                    result: Err(error),
+                    highest_response_term: None,
+                };
+            }
         };
         let message = ClusterMessage::new(self.node_id.clone(), elected_term, request);
         let observer = self.response_term_observer();
@@ -883,19 +1009,55 @@ impl State<Leader> {
             .cluster_nodes
             .append_entries_observed(message, Some(observer))
             .await;
-        self.observe_response_term(observed.highest_term).await;
-        {
-            let _apply = self.lock_apply();
-            self.ensure_writable_leader(elected_term)?;
+        let highest_response_term = observed.highest_term;
+        if defer_response_terms {
+            if let Some(response_term) = highest_response_term.filter(|term| *term > elected_term) {
+                return ReplicationResult {
+                    result: Err(NodeStateError::TermChanged {
+                        expected: elected_term,
+                        current: response_term,
+                    }),
+                    highest_response_term: Some(response_term),
+                };
+            }
+        } else {
+            self.observe_response_term(highest_response_term).await;
         }
-        observed.result?;
         {
             let _apply = self.lock_apply();
-            self.ensure_writable_leader(elected_term)?;
+            if let Err(error) = self.ensure_writable_leader(elected_term) {
+                return ReplicationResult {
+                    result: Err(error),
+                    highest_response_term,
+                };
+            }
+        }
+        if let Err(error) = observed.result {
+            return ReplicationResult {
+                result: Err(error.into()),
+                highest_response_term,
+            };
+        }
+        {
+            let _apply = self.lock_apply();
+            if let Err(error) = self.ensure_writable_leader(elected_term) {
+                return ReplicationResult {
+                    result: Err(error),
+                    highest_response_term,
+                };
+            }
             self.log.advance_commit(index);
-            self.apply_committed_locked(&_apply)?;
+            if let Err(error) = self.apply_committed_locked(&_apply) {
+                return ReplicationResult {
+                    result: Err(error),
+                    highest_response_term,
+                };
+            }
         }
-        Ok(())
+        ReplicationResult {
+            result: Ok(()),
+            highest_response_term,
+        }
     }
 
     /// Rejects a write unless the shared term still equals the term this leader

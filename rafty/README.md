@@ -154,8 +154,11 @@ share a control binding that `NodeSupervisor::new` attaches to the runtime. `Sta
 highest response term; when it is above the installed node's term, the runtime takes the shared
 transition lock, re-checks the installed role and term, and installs a leaderless follower at the
 reported term (a follower only raises its term). A stale response, or a response whose term is
-lower or equal to the local term, has no effect. A standalone state without a bound supervisor has
-no installed node to replace and only raises the shared term.
+lower or equal to the local term, has no effect. A response that arrives after a prompt quorum
+return is retained by a bounded background observer task and reaches the same runtime transition;
+that transition re-checks the installed term under the lock, so a stale late response does not
+create a second transition. A standalone state without a bound supervisor has no installed node to
+replace and only raises the shared term.
 
 Role changes and writes to the shared node are serialized by one transition mutex.
 `NodeSupervisor` and the built-in jobs share it through the crate-private `NodeRuntime`.
@@ -179,7 +182,12 @@ advanced since validation.
 
 Lock nesting is one-directional: `transition` may take `apply`, `writes` may take `apply`, and
 `apply` may take the log/storage leaf mutexes. A leader write keeps its write guard while observing
-a higher response term, so that path nests `writes -> transition -> apply`. No path takes
+a higher response term, so that path nests `writes -> transition -> apply`. The election countdown
+takes the leader-write mutex before the transition lock and holds both across its election and
+no-op append, so that path has the same `writes -> transition -> apply` order; no path acquires the
+write mutex while holding the transition lock. A higher term returned by the no-op append while
+that job holds the transition lock is carried in `ElectionOutcome` and applied to the returned
+follower by the job, not observed by re-locking the runtime. No path takes
 `transition` while holding `apply`, a job-registry guard, or a log/storage guard. Shared-term
 updates also take `apply`, so a demotion cannot land between a leader write's term check and its
 append or commit. A `DashMap` or `ArcSwap` guard is never held across a network await:
@@ -230,8 +238,12 @@ context, so a snapshot is captured at exactly one applied index, no entry is dro
 snapshot bytes exist, and a leader serves one consistent log/snapshot view while a write is in
 flight. The lock is never held across an `await`.
 
-`Command::Get` is never logged; `Command::Update` is reserved and unsupported, and applying it is a
-typed error. `Command::Commit` and the commit RPC are gone: a commit is now a log index.
+`Command::Noop` is the internal leader-election no-op. It is an ordinary serializable `LogEntry`
+command for indices, terms, replication, snapshots, compaction, and the apply cursor, but `push`
+rejects it with `UnsupportedCommand` and `Storage::apply` leaves the materialized state unchanged,
+so it is not a KV write. `Command::Get` is never logged; `Command::Update` is reserved and
+unsupported, and applying it is a typed error. `Command::Commit` and the commit RPC are gone: a
+commit is now a log index.
 
 ### Terms and elections
 
@@ -248,9 +260,15 @@ An election works as follows:
   index. A vote in the same or an older term is denied; unknown candidates are rejected without
   touching the term. A higher-term request still advances the local term even when the candidate's
   log is stale and the vote is denied.
-- If enough peers voted for the same candidate, the node transitions to a `State<Leader>`. Otherwise
-  it returns to a `State<Follower>` with no known leader, and the election may be retried by the
-  countdown job. A leader is assigned later by subsequent `heartbeat`/`append_entries` messages.
+- If enough peers voted for the same candidate and its term is still current, the candidate appends
+  exactly one `Command::Noop` with the elected term and replicates it through the normal leader
+  write/quorum path before `start_election` returns `State<Leader>`. Once a quorum accepts it, the
+  no-op is committed and applied without changing KV state. If it cannot reach a quorum, the
+  elected leader keeps it uncommitted and unapplied; a later successful write can commit it.
+  If the vote quorum is not reached, the node returns to a `State<Follower>` with no known leader,
+  and the election may be retried by the countdown job. A failed election appends nothing, and
+  heartbeats never append a no-op. A leader is assigned later by subsequent
+  `heartbeat`/`append_entries` messages.
 - A vote reply only counts while its term still equals the node's current term. If a vote request for
   a higher term arrives while the replies are in flight, that term is adopted and the pending
   replies for the old term are dropped, so a candidate cannot win an election it no longer holds.
@@ -259,14 +277,23 @@ An election works as follows:
   returned leaderless follower under the transition lock. A lower or equal reply term changes
   nothing beyond the existing vote predicate.
 - A won quorum is re-checked against the term the election started in before the leader state is
-  installed. If the node adopted a higher term in the meantime, the win is discarded and the
-  candidate steps back to a follower instead of leading a term it never won.
+  installed. The no-op replication repeats the same term check after the quorum reply. If the node
+  adopted a higher term in the meantime, the win is discarded and the candidate steps back to a
+  follower instead of leading a term it never won; the already-appended no-op stays in the log
+  uncommitted and may later be truncated or committed.
 - Inbound vote requests are handled by `NodeSupervisor::process_vote`, which takes the transition
   lock shared with `ElectionCountdownJob`. A vote that arrives while an election is in flight waits
   for that election to be committed, then is answered against the role it installed: a winning
   candidate becomes leader and steps down to a follower for the higher term in the same transition
   sequence. This is what makes the term check above deterministic rather than a race that the
   caller has to win.
+
+The election no-op is the current-term entry a new leader uses to establish its commit index.
+Committing it commits every preceding entry in the leader's log, including entries from earlier
+terms. A future read-index protocol must wait for an entry from the current term to be committed
+(the election no-op, or a later write if the no-op is not yet committed) before serving a
+linearizable read; an inherited commit index is not enough. This checkout has no read protocol or
+read API yet.
 
 ```mermaid
 sequenceDiagram
@@ -286,6 +313,12 @@ sequenceDiagram
     Cluster->>Peers: broadcast with per-call timeout
     Peers-->>Cluster: VoteResponse
     Cluster-->>Candidate: quorum reached or error
+    opt won in the current term
+        Candidate->>Cluster: append_entries(Command::Noop, elected term)
+        Cluster->>Peers: normal append quorum
+        Peers-->>Cluster: AppendEntriesResponse
+        Cluster-->>Candidate: commit no-op or leave it uncommitted
+    end
     Candidate-->>Timer: leader or recovered follower
     alt quorum reached
         Timer->>Handle: commit Leader
@@ -329,7 +362,7 @@ rules, then decides what to do:
 
 A leader write is a single append/replicate/commit/apply operation, not a separate `commit` call:
 
-1. `Get` is a no-op; reserved `Update` is rejected with a typed error.
+1. `Get` is a no-op; reserved `Update` and internal `Noop` are rejected with a typed error.
 2. Writes are serialized so two appends cannot be replicated out of order.
 3. The leader checks that the shared term still equals the term it was elected in; if not, it fails
    without appending. Otherwise it appends the command with its elected term (never a term learned
@@ -349,6 +382,21 @@ return `NodeStateError::TermChanged` without advancing commit. The quorum still 
 responses still in flight after that return are drained by the bounded background observer task,
 which reports any higher term to the runtime so the leader steps down even if `push` already
 returned success. Stale responses and lower or equal terms do nothing.
+
+A newly elected leader uses this same append/replicate/commit/apply path for its internal
+`Command::Noop` before `start_election` returns the leader. With a quorum, the no-op is committed
+at its index (which also commits every earlier entry) and applied without changing KV state. If no
+quorum accepts it, the leader still exists and the no-op stays in the log uncommitted and
+unapplied; there is no automatic retry in this checkout. A later successful write can commit it,
+and a later leader may truncate it. The first client write on such a leader normally starts after
+the no-op, not at index 1. The countdown job takes the leader-write mutex before the transition
+lock and holds both across its no-op, so the append uses the normal write order. A higher term
+reported by that append before it returns is not observed by re-locking the held transition: the
+election outcome carries it, and the job raises the returned follower and commits it instead of
+installing a leader. If the shared term moved on while the no-op was in flight, its term fence
+discards the win. A response that arrives after a prompt quorum return is still reported by the
+background observer, so an election that returned success can still step down before or after the
+leader is installed.
 
 A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
 not-leader error for write commands.
@@ -542,13 +590,14 @@ without an observer keep the prompt short-circuit behavior and drop the pending 
 `ClusterMessage<LogReplicationResponse>` so the caller can inspect the responder and its term.
 
 The higher response term is used by the state and job callers, not only by the quorum predicate:
-vote responses drive `start_election`, append responses drive `push`, heartbeat responses drive
-`send_heartbeat` and the heartbeat polling job, catch-up responses are merged by the replication
-job under the transition lock, and configuration acknowledgements drive the leader configuration
-operations. `State` methods hand the observed term to the runtime, which steps a candidate or
-leader down to a leaderless follower at the reported term under the transition lock. Stale
-responses (at or below the installed term) have no effect. Configuration broadcasts also inspect
-the best-effort acks sent to newly added members.
+vote responses drive `start_election`, append responses drive `push` and the election no-op,
+heartbeat responses drive `send_heartbeat` and the heartbeat polling job, catch-up responses are
+merged by the replication job under the transition lock, and configuration acknowledgements drive
+the leader configuration operations. `State` methods hand the observed term to the runtime, which
+steps a candidate or leader down to a leaderless follower at the reported term under the transition
+lock. Late responses reach the same transition through the bounded observer task. Stale responses
+(at or below the installed term) have no effect. Configuration broadcasts also inspect the
+best-effort acks sent to newly added members.
 
 ## Components at a glance
 
@@ -574,6 +623,7 @@ Wire types:
   - `Write`: `Set`, `Delete`
   - `Modify`: `Update` (reserved; not implemented and rejected by `Storage::apply`)
   - `Read`: `Get` (never logged)
+  - `Internal`: `Noop` (the election no-op; rejected by `push` and ignored by `Storage::apply`)
 - `LogEntry { index, term, command }`; `LogSnapshot { last_included_index, last_included_term, data }`.
 - `Payload` is `Integer`, `Float`, `String`, `DateTime`, or `Object` (WIP).
 - `Key` and `NodeId` are cheap `Arc<str>` wrappers.
@@ -769,11 +819,16 @@ let config = Arc::new(NodeConfig::default());
 
 // All nodes start as followers. The type argument is required because the
 // state parameter cannot be inferred from the constructor arguments.
+// The apply/snapshot lock, leader-write lock, and runtime-control handle are
+// caller-owned handles shared by every state derived from this one.
 let follower = State::<Follower>::new(
     NodeId::new("node1"),
     Arc::clone(&cluster),
     Arc::clone(&log),
     Arc::clone(&storage),
+    Default::default(),
+    Default::default(),
+    Default::default(),
 );
 
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
@@ -812,10 +867,12 @@ role runs. The countdown's range, the heartbeat period, and the replication chun
 ### 5. Let the countdown run an election
 
 Elections are triggered by the countdown that `start` installed jobs. When its deadline passes,
-`ElectionCountdownJob` takes the transition lock, stops the follower jobs, installs the
-candidate state, runs one election, and then installs either the leader state (starting heartbeats)
-or the follower state. A won election ends the countdown; a lost one leaves the same run timing the
-next attempt.
+`ElectionCountdownJob` takes the leader-write mutex and then the transition lock, stops the
+follower jobs, installs the candidate state, runs one election, and then installs either the
+leader state (starting heartbeats) or the follower state. Its no-op append uses the held write
+guard; a higher no-op response term is returned in the election outcome and committed as a
+follower without re-locking the transition. A won election ends the countdown; a lost one leaves
+the same run timing the next attempt.
 
 When a leader must step down, use:
 
@@ -827,12 +884,15 @@ From a candidate or a leader this stops heartbeat polling, stops any replication
 follower that follows `leader_id`, and starts a fresh countdown; called on a follower it only
 records the new leader. In both cases the commit re-registers the catch-up round for `leader_id`,
 because the round is bound to the leader it dials. The explicit `State::into_candidate` /
-`start_election` / `into_follower` methods still exist. `into_*` conversions are pure values;
-`start_election` sends vote requests and, when a response reports a higher term, routes the
-step-down and term update through the runtime bound by the supervisor. Without a bound runtime it
-only raises the shared term. Calling `push`, `send_heartbeat`, or a configuration operation on a
-state whose runtime is bound similarly steps an installed candidate or leader down, stopping the
-old role jobs and starting the follower set.
+`start_election` / `into_leader` / `into_follower` methods still exist.
+`into_candidate`, `into_leader`, and `into_follower` are pure state conversions: they do not append
+entries and do not start or stop jobs. `start_election` performs the vote; on winning it takes the
+shared leader-write mutex, appends and replicates the election no-op, and returns `State<Leader>`.
+It observes higher vote and no-op append response terms through the runtime bound by the supervisor;
+without a bound runtime it only raises the shared term. It still does not start or stop jobs.
+Calling `push`, `send_heartbeat`, or a configuration operation on a state whose runtime is bound
+similarly steps an installed candidate or leader down, stopping the old role jobs and starting the
+follower set.
 
 ### 6. Write through a leader
 
@@ -868,8 +928,10 @@ term. Every leader demotion advances the shared term, so if the supervisor demot
 the write was in flight, `push` fails before committing. If the shared term has already advanced —
 even while the supervisor has not yet finished installing the follower — `push` fails before
 appending. A failed or timed-out quorum leaves the entry in the log uncommitted and unapplied and
-returns an error; a later leader may truncate it. There is no separate `commit(key)` call and no
-`Command::Commit`. Reserved `Update` is rejected and `Get` remains a no-op in the write path.
+returns an error; a later leader may truncate it. A newly elected leader normally has its committed
+no-op at index 1, so its first client write lands at index 2. There is no separate `commit(key)`
+call and no `Command::Commit`. Reserved `Update` and internal `Noop` are rejected, and `Get`
+remains a no-op in the write path.
 
 If an `AppendEntries` response reports a higher term before the quorum decision, the leader steps
 down and raises its term to the reported value even when another response supplied the quorum;
@@ -987,8 +1049,11 @@ own step-down excludes its key from the stop list before returning `Control::Don
 | State | Construction / transitions | Role operations |
 | --- | --- | --- |
 | `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower` / `into_follower_without_leader`<br/>- `State<Leader>::into_follower` / `into_follower_without_leader` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `process_append_entries`<br/>- `push` (returns a not-leader error for writes)<br/>- `process_vote`<br/>- `into_candidate` |
-| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election` (observes higher vote-response terms; with a bound runtime steps down the installed candidate)<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
+| `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election` (observes higher vote and no-op response terms; appends the term no-op; with a bound runtime steps down the installed candidate)<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
 | `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
+
+`into_leader` is a pure conversion and appends nothing. Only the successful `start_election` path
+appends the leader's single term no-op; failed elections and heartbeats never append one.
 
 `Node` has no narrowing helpers: match on `Node::Follower` / `Node::Candidate` / `Node::Leader` to
 get the typed `State` for the current role. Role changes are committed under the shared transition
@@ -1056,12 +1121,12 @@ This is the honest baseline, not a roadmap promise:
   the in-memory log and snapshot survive only as long as the objects the caller holds.
 - **No network layer.** The transport is traits only. There is no HTTP server/client, no wire
   serialization pipeline, and no binary to run.
-- **No read protocol.** There is no linearizable read or read-index protocol; `State` has no get
-  method and callers query `Storage::get` directly. `Get` is not logged.
+- **No read protocol.** There is no linearizable read or read-index API; `State` has no get method
+  and callers query `Storage::get` directly. `Get` is not logged. The election no-op establishes
+  the current-term commit a future read-index protocol must wait for; it must not serve reads from
+  an inherited commit index alone.
 - **Membership is not in the replicated log.** Membership keeps its own
   `ConfigurationJournal` path and does not use log entries/snapshots.
-- **No no-op entry on election.** A new leader may leave entries from earlier terms uncommitted
-  until the next entry from its own term is committed.
 - **No optimized conflict backtracking.** Catch-up retries from a lower previous index one step
   at a time; it is correct but not optimized.
 - **No term wrap protection.** A term at `u64::MAX` can wrap (there is an ignored test for it).
