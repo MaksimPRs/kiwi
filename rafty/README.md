@@ -570,6 +570,13 @@ returns `Control::Done` after its own response-driven step-down. Transitions fro
 stop those jobs normally. The snapshot job is valid in every role and is never in a role-transition
 stop list.
 
+A won election commits the leader while the countdown driver is still unwinding before it returns
+`Control::Done`. A Candidate/Leader-to-Follower transition therefore cannot reuse that exiting run as
+the follower's countdown: the owner stops an old-role countdown before committing the follower
+(unless the countdown itself is the job transitioning on a lost election and must continue), then
+starts a fresh countdown after the commit. This preserves the invariant that a committed follower
+always has a live countdown, even when the previous driver has not been observed to finish.
+
 ### Peer RPC and quorum
 
 `RemoteNode` bundles one transport client per role:
@@ -862,10 +869,12 @@ runtime attachment). The supervisor creates the crate-private `NodeRuntime` owne
 context, attaches it once, and stores it; the jobs hold a `Weak` reference to the runtime, so the
 job registry does not form a cycle and the registry does not outlive the supervisor. The
 cluster client and log passed to the supervisor must be the exact handles the state was built
-with (the constructor checks this). The context has one attachment point: constructing a second
-supervisor for the same node is rejected, and dropping the supervisor leaves derived states in the
-explicit standalone owner mode (their operations may only raise the shared term). The methods take
-`&self`.
+with (the constructor checks this). The context has one shared attachment point: constructing a
+second supervisor while the previous runtime is still alive is rejected. After the previous
+supervisor is dropped, its derived states run in the explicit standalone owner mode, and a later
+supervisor may attach to the same shared context again. Response-term handling resolves the
+currently attached owner at response time, so an operation that started standalone just before
+attachment still reaches the installed runtime. The methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.

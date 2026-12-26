@@ -94,12 +94,14 @@ impl NodeSupervisor {
     /// `cluster_nodes` and `log` handles passed here (the supervisor verifies
     /// this). The supervisor binds the one shared runtime context to the
     /// states already stored in the handle; every state derived from this node
-    /// then reaches the same owner.
+    /// then reaches the same owner. Once the previous supervisor is dropped,
+    /// its runtime is gone and a new supervisor may attach to the same shared
+    /// context.
     ///
     /// # Panics
     ///
-    /// Panics when the node already has a supervisor attached, or when the
-    /// supplied cluster client/log are not the handles the state was built
+    /// Panics when a live supervisor is already attached to the node, or when
+    /// the supplied cluster client/log are not the handles the state was built
     /// with.
     pub fn new(
         node: Arc<ArcSwap<Node>>,

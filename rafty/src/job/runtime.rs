@@ -37,7 +37,7 @@ use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::MutexGuard;
@@ -50,8 +50,9 @@ const MAX_TIMEOUT: Duration = Duration::from_millis(500);
 ///
 /// The handles are caller-owned `Arc`s. `NodeRuntime` owns this core while it is
 /// installed; a standalone state shares the same core without an installed
-/// node slot. The attachment is established once, when the supervisor is
-/// constructed, and is shared by every state of the node.
+/// node slot. The attachment is established when a supervisor is constructed
+/// and shared by every state of the node. Once that supervisor's runtime is
+/// gone, a new supervisor may attach to the same shared context.
 #[derive(Debug)]
 pub(crate) struct NodeContext {
     pub(crate) node_id: NodeId,
@@ -63,7 +64,11 @@ pub(crate) struct NodeContext {
     pub(crate) apply: Arc<StdMutex<ApplySnapshot>>,
     /// Serializes leader writes so appends cannot be replicated out of order.
     pub(crate) writes: Arc<AsyncMutex<LeaderWrite>>,
-    runtime: OnceLock<Weak<NodeRuntime>>,
+    /// The one shared attachment to the installed owner. It is established by
+    /// `NodeSupervisor::new` and may be replaced after that supervisor (and its
+    /// runtime) has been dropped, while every state keeps sharing this same
+    /// context.
+    runtime: StdMutex<Option<Weak<NodeRuntime>>>,
 }
 
 impl NodeContext {
@@ -83,7 +88,7 @@ impl NodeContext {
             term: Default::default(),
             apply,
             writes,
-            runtime: OnceLock::new(),
+            runtime: StdMutex::new(None),
         }
     }
 
@@ -112,13 +117,23 @@ impl NodeContext {
     }
 
     fn attach(&self, runtime: Weak<NodeRuntime>) {
-        self.runtime
-            .set(runtime)
-            .expect("a NodeSupervisor is already attached to this node");
+        let mut slot = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().and_then(Weak::upgrade).is_some() {
+            panic!("a NodeSupervisor is already attached to this node");
+        }
+        *slot = Some(runtime);
     }
 
     pub(crate) fn runtime(&self) -> Option<Arc<NodeRuntime>> {
-        self.runtime.get().and_then(Weak::upgrade)
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        runtime.and_then(|runtime| runtime.upgrade())
     }
 }
 
@@ -718,9 +733,9 @@ impl NodeRuntime {
             let runtime = runtime.clone();
             let context = context.clone();
             Box::pin(async move {
-                if let Some(runtime) = runtime.upgrade() {
+                if let Some(runtime) = context.runtime() {
                     runtime.observe_higher_term(response_term).await;
-                } else if let Some(runtime) = context.runtime() {
+                } else if let Some(runtime) = runtime.upgrade() {
                     runtime.observe_higher_term(response_term).await;
                 } else {
                     // A standalone state has no installed node to replace; a
@@ -797,7 +812,15 @@ impl NodeRuntime {
         if response_term <= self.context.term() {
             return;
         }
-        self.observe_higher_term(response_term).await;
+        // Resolve the owner at response time rather than trusting the runtime
+        // captured when the operation started. A standalone operation that was
+        // in flight when a supervisor attached must still reach that installed
+        // owner for the higher-term transition.
+        if let Some(runtime) = self.context.runtime() {
+            runtime.observe_higher_term(response_term).await;
+        } else {
+            self.context.raise_term(response_term);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1139,12 +1162,29 @@ impl NodeRuntime {
     /// job currently executing this transition (if any): stopping it would
     /// await its own handle, so the owner skips that key. The caller returns
     /// `Control::Done` where required.
+    ///
+    /// A follower normally owns a countdown, but a countdown left over from a
+    /// candidate/leader role may already be unwinding after a won election.
+    /// Reusing that exiting driver would leave the committed follower with no
+    /// live countdown once it returns `Control::Done`, so an old-role countdown
+    /// is stopped before the follower commit unless the countdown itself is
+    /// the job transitioning on a lost election and must continue.
     async fn commit_role_locked(
         self: &Arc<Self>,
         next: Node,
         _guard: &MutexGuard<'_, Transition>,
         self_job: Option<JobKey>,
     ) {
+        let previous = self.load();
+        if matches!(&*previous, Node::Candidate(_) | Node::Leader(_))
+            && matches!(&next, Node::Follower(_))
+            && self_job != Some(JobKey::ElectionCountdown)
+        {
+            self.installed()
+                .job_registry
+                .stop(JobKey::ElectionCountdown)
+                .await;
+        }
         let next_jobs = Self::role_jobs(&next);
         for key in ROLE_JOB_KEYS {
             if !next_jobs.contains(&key) && Some(key) != self_job {

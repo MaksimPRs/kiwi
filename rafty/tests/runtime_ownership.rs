@@ -6,12 +6,13 @@
 
 mod support;
 
+use arc_swap::ArcSwap;
 use chrono::Utc;
 use rafty::job::registry::JobKey;
 use rafty::log::{CommandLog, InMemoryCommandLog};
 use rafty::node_state::{Node, NodeStateError};
 use rafty::storage::{InMemoryStorage, Storage};
-use rafty::supervisor::NodeConfig;
+use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 use rafty::transport::model::command::{Command, Payload};
 use rafty::transport::model::common::HeartbeatRequest;
 use rafty::transport::model::log::LogReplicationResponse;
@@ -310,5 +311,118 @@ async fn election_outcomes_reconcile_role_jobs_and_keep_the_snapshot_job() {
         2,
         "the lost election must keep the same countdown run timing the next attempt"
     );
+    jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn operation_started_standalone_observes_a_supervisor_attached_before_the_response() {
+    let peer = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[(
+            "node2",
+            Arc::clone(&peer),
+            Behavior {
+                response_term: Some(Term::new(4)),
+                delay: Some(Duration::from_millis(200)),
+                ..Behavior::approve()
+            },
+        )],
+    );
+    let log = Arc::new(InMemoryCommandLog::default());
+    let storage = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
+    state
+        .process_vote(vote_request("node2", Term::new(1)))
+        .unwrap();
+    let leader = state.into_candidate().into_leader();
+    let handle = Arc::new(ArcSwap::from_pointee(Node::Leader(leader.clone())));
+
+    // The operation starts in standalone mode and captures that mode before
+    // the supervisor exists. It must still resolve the attached owner when its
+    // delayed higher-term response arrives.
+    let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
+    wait_until(|| peer.appends.load(Ordering::SeqCst) == 1).await;
+
+    let jobs = test_registry();
+    let _supervisor = NodeSupervisor::new(
+        Arc::clone(&handle),
+        Arc::clone(&jobs),
+        long_config(),
+        client,
+        log,
+        Arc::new(tokio::sync::Mutex::new(Transition)),
+    );
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    settle().await;
+    let error = push
+        .await
+        .expect("push task panicked")
+        .expect_err("the higher response term must fence the write");
+    assert!(matches!(
+        error,
+        NodeStateError::TermChanged { expected, current }
+            if expected == Term::new(1) && current == Term::new(4)
+    ));
+
+    let follower = expect_follower(&handle.load());
+    assert_eq!(follower.term(), Term::new(4));
+    assert_eq!(follower.leader_id(), None);
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+    jobs.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_supervisor_can_attach_after_the_previous_one_is_dropped() {
+    let peer = Arc::new(Counters::default());
+    let client = cluster_client(
+        "node1",
+        &[(
+            "node2",
+            Arc::clone(&peer),
+            Behavior::reporting_term(Term::new(5)),
+        )],
+    );
+    let log: Arc<dyn CommandLog> = Arc::new(InMemoryCommandLog::default());
+    let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+    let state = follower_state("node1", Arc::clone(&log), storage, Arc::clone(&client));
+    state
+        .process_vote(vote_request("node2", Term::new(1)))
+        .unwrap();
+    let leader = state.into_candidate().into_leader();
+    let handle = Arc::new(ArcSwap::from_pointee(Node::Leader(leader)));
+
+    let first_jobs = test_registry();
+    let first = NodeSupervisor::new(
+        Arc::clone(&handle),
+        Arc::clone(&first_jobs),
+        long_config(),
+        Arc::clone(&client),
+        Arc::clone(&log),
+        Arc::new(tokio::sync::Mutex::new(Transition)),
+    );
+    drop(first);
+    first_jobs.shutdown().await;
+
+    let jobs = test_registry();
+    let _second = NodeSupervisor::new(
+        Arc::clone(&handle),
+        Arc::clone(&jobs),
+        long_config(),
+        client,
+        log,
+        Arc::new(tokio::sync::Mutex::new(Transition)),
+    );
+
+    expect_leader(&handle.load())
+        .send_heartbeat()
+        .await
+        .expect("the re-attached owner must observe the higher response term");
+
+    let follower = expect_follower(&handle.load());
+    assert_eq!(follower.term(), Term::new(5));
+    assert_eq!(follower.leader_id(), None);
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
     jobs.shutdown().await;
 }
