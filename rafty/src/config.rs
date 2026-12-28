@@ -448,7 +448,6 @@ config:
     node1: node1:1001
 "#;
 
-    #[rustfmt::skip]
     #[rstest]
     #[case::duplicate_address(DUPLICATE_ADDRESS_CONFIG, "duplicate node address")]
     #[case::bootstrap_node_absent(MISSING_BOOTSTRAP_NODE_CONFIG, "bootstrap node [node9] must be present")]
@@ -573,7 +572,6 @@ config:
         );
     }
 
-    #[rustfmt::skip]
     #[rstest]
     #[case::milliseconds("150ms", Duration::from_millis(150))]
     #[case::seconds("2s", Duration::from_secs(2))]

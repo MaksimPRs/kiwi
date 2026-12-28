@@ -83,7 +83,6 @@ async fn vote_from_higher_term_is_granted_and_advances_the_term() {
     assert_eq!(response.metadata.node_id, node_id("node1"));
 }
 
-#[rustfmt::skip]
 #[tokio::test]
 async fn second_vote_in_the_same_term_is_denied() {
     let state = follower_with_candidates(&["peer-a", "peer-b"]);
