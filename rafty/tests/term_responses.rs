@@ -87,11 +87,7 @@ fn assert_leaderless_follower(node: &Node, term: Term) {
 async fn leader_push_steps_down_on_a_higher_term_response() {
     let peer = Arc::new(Counters::default());
     let fixture = leader_fixture(
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(5)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(5)))],
         Term::new(1),
     );
     let leader = expect_leader(&fixture.handle.load());
@@ -162,11 +158,7 @@ async fn leader_push_observes_a_higher_term_when_another_response_times_out() {
     let fixture = leader_fixture(
         &[
             ("node2", Arc::clone(&hung), Behavior::hanging()),
-            (
-                "node3",
-                Arc::clone(&higher),
-                Behavior::reporting_term(Term::new(7)),
-            ),
+            ("node3", Arc::clone(&higher), Behavior::reporting_term(Term::new(7))),
         ],
         Term::new(1),
     );
@@ -218,10 +210,7 @@ async fn leader_push_returns_promptly_then_observes_a_late_higher_term() {
 
     assert!(is_leader(&fixture.handle.load()));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
-    assert_eq!(
-        fixture.storage.get(key("alpha")).unwrap(),
-        Some(Payload::Integer(1))
-    );
+    assert_eq!(fixture.storage.get(key("alpha")).unwrap(), Some(Payload::Integer(1)));
 
     tokio::time::advance(Duration::from_millis(20)).await;
     settle().await;
@@ -235,11 +224,7 @@ async fn leader_push_returns_promptly_then_observes_a_late_higher_term() {
 async fn leader_heartbeat_steps_down_on_a_higher_term_response() {
     let peer = Arc::new(Counters::default());
     let fixture = leader_fixture(
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(6)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(6)))],
         Term::new(1),
     );
     let leader = expect_leader(&fixture.handle.load());
@@ -293,11 +278,7 @@ async fn heartbeat_polling_job_steps_down_without_stopping_itself() {
     let peer = Arc::new(Counters::default());
     let client = cluster_client(
         "node1",
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(5)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(5)))],
     );
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
@@ -350,13 +331,7 @@ async fn candidate_start_election_steps_down_on_a_higher_term_response() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let candidate = state.into_candidate();
-    let (_supervisor, jobs, handle) = harness(
-        Node::Candidate(candidate),
-        test_registry(),
-        long_config(),
-        client,
-        log,
-    );
+    let (_supervisor, jobs, handle) = harness(Node::Candidate(candidate), test_registry(), long_config(), client, log);
 
     let result = expect_candidate(&handle.load()).start_election().await;
     assert!(
@@ -375,11 +350,7 @@ async fn election_countdown_job_steps_down_on_a_higher_term_response() {
     let peer = Arc::new(Counters::default());
     let client = cluster_client(
         "node1",
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(5)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(5)))],
     );
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
@@ -523,10 +494,7 @@ async fn a_lower_or_equal_response_term_does_not_transition_a_leader(#[case] res
     let leader = expect_leader(&node);
     assert_eq!(leader.term(), Term::new(1));
     assert_eq!(fixture.log.commit_index(), LogIndex::new(1));
-    assert_eq!(
-        fixture.storage.get(key("alpha")).unwrap(),
-        Some(Payload::Integer(1))
-    );
+    assert_eq!(fixture.storage.get(key("alpha")).unwrap(), Some(Payload::Integer(1)));
 
     fixture.jobs.shutdown().await;
 }
@@ -567,21 +535,12 @@ async fn a_configuration_ack_with_a_higher_term_steps_the_leader_down() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let leader = state.into_candidate().into_leader();
-    let (_supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        long_config(),
-        client,
-        log,
-    );
+    let (_supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config(), client, log);
 
     let promoted = expect_leader(&handle.load())
         .promote_member(node_id("node4"))
         .await;
-    assert!(
-        promoted.is_ok(),
-        "the configuration change itself completed"
-    );
+    assert!(promoted.is_ok(), "the configuration change itself completed");
 
     assert_leaderless_follower(&handle.load(), Term::new(8));
     assert!(!jobs.is_running(JobKey::HeartbeatPooling));
@@ -592,10 +551,7 @@ async fn a_configuration_ack_with_a_higher_term_steps_the_leader_down() {
 #[tokio::test(start_paused = true)]
 async fn a_countdown_election_commits_its_noop_before_the_first_client_write() {
     let peer = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::approve())]);
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
@@ -740,10 +696,7 @@ async fn a_late_higher_term_noop_response_steps_down_once_after_the_first_write(
     assert_eq!(log.last_index(), LogIndex::new(2));
     assert_eq!(log.commit_index(), LogIndex::new(2));
     assert_eq!(log.last_applied(), LogIndex::new(2));
-    assert_eq!(
-        storage.get(key("alpha")).unwrap(),
-        Some(Payload::Integer(1))
-    );
+    assert_eq!(storage.get(key("alpha")).unwrap(), Some(Payload::Integer(1)));
 
     tokio::time::advance(Duration::from_millis(20)).await;
     settle().await;

@@ -63,24 +63,12 @@ fn log_index_and_term_boundaries_use_explicit_constructors_and_the_numeric_wire_
     assert_eq!(serde_json::to_string(&LogIndex::default()).unwrap(), "0");
     assert_eq!(serde_json::to_string(&position).unwrap(), "7");
     assert_eq!(serde_json::to_string(&Term::new(4)).unwrap(), "4");
-    assert_eq!(
-        serde_json::to_string(&Some(LogIndex::default())).unwrap(),
-        "0"
-    );
-    assert_eq!(
-        serde_json::to_string(&Option::<LogIndex>::None).unwrap(),
-        "null"
-    );
-    assert_eq!(
-        serde_json::from_str::<LogIndex>("0").unwrap(),
-        LogIndex::default()
-    );
+    assert_eq!(serde_json::to_string(&Some(LogIndex::default())).unwrap(), "0");
+    assert_eq!(serde_json::to_string(&Option::<LogIndex>::None).unwrap(), "null");
+    assert_eq!(serde_json::from_str::<LogIndex>("0").unwrap(), LogIndex::default());
     assert_eq!(serde_json::from_str::<LogIndex>("7").unwrap(), position);
     assert_eq!(serde_json::from_str::<Term>("4").unwrap(), term(4));
-    assert_eq!(
-        serde_json::from_str::<Option<LogIndex>>("null").unwrap(),
-        None
-    );
+    assert_eq!(serde_json::from_str::<Option<LogIndex>>("null").unwrap(), None);
 
     let snapshot = LogSnapshot {
         last_included_index: position,
@@ -88,10 +76,7 @@ fn log_index_and_term_boundaries_use_explicit_constructors_and_the_numeric_wire_
         data: vec![1, 2, 3].into(),
     };
     let encoded = serde_json::to_string(&snapshot).unwrap();
-    assert_eq!(
-        serde_json::from_str::<LogSnapshot>(&encoded).unwrap(),
-        snapshot
-    );
+    assert_eq!(serde_json::from_str::<LogSnapshot>(&encoded).unwrap(), snapshot);
 }
 
 #[test]
@@ -218,11 +203,7 @@ fn term_at_handles_the_snapshot_boundary_and_compacted_indices() {
     .unwrap();
 
     assert_eq!(log.term_at(index(0)), Some(Term::default()));
-    assert_eq!(
-        log.term_at(index(1)),
-        None,
-        "an index below the snapshot is compacted"
-    );
+    assert_eq!(log.term_at(index(1)), None, "an index below the snapshot is compacted");
     assert_eq!(log.term_at(index(2)), None);
     assert_eq!(log.term_at(index(3)), Some(term(2)));
     assert_eq!(log.term_at(index(4)), Some(term(2)));
@@ -340,11 +321,7 @@ fn truncation_and_append_entries_refuse_to_remove_committed_entries() {
             commit_index,
         } if truncated.as_u64() == 1 && commit_index.as_u64() == 2
     ));
-    assert_eq!(
-        log.last_index(),
-        index(3),
-        "a refused truncation changes nothing"
-    );
+    assert_eq!(log.last_index(), index(3), "a refused truncation changes nothing");
 
     log.truncate_after(index(2)).unwrap();
     assert_eq!(log.last_index(), index(2));
@@ -362,8 +339,7 @@ fn truncation_and_append_entries_refuse_to_remove_committed_entries() {
     assert_eq!(log.entry(index(2)).unwrap().term, term(1));
     assert_eq!(log.last_index(), index(2));
 
-    let below_commit =
-        log.append_entries(LogIndex::default(), Term::default(), vec![entry(1, 9, 99)]);
+    let below_commit = log.append_entries(LogIndex::default(), Term::default(), vec![entry(1, 9, 99)]);
     assert_eq!(
         below_commit,
         AppendOutcome::Rejected {
@@ -387,11 +363,7 @@ fn advance_commit_and_advance_applied_ignore_invalid_requests() {
     assert_eq!(log.commit_index(), index(2));
 
     log.advance_applied(index(3));
-    assert_eq!(
-        log.last_applied(),
-        LogIndex::default(),
-        "applied cannot exceed commit"
-    );
+    assert_eq!(log.last_applied(), LogIndex::default(), "applied cannot exceed commit");
     log.advance_applied(index(2));
     log.advance_applied(index(1));
     assert_eq!(log.last_applied(), index(2), "applied must not decrease");
@@ -417,11 +389,7 @@ fn compact_drops_only_covered_entries_and_stores_the_snapshot() {
     log.compact(snapshot.clone()).unwrap();
 
     assert_eq!(log.snapshot(), Some(snapshot));
-    assert_eq!(
-        log.retained_len(),
-        2,
-        "entries at or below the snapshot are freed"
-    );
+    assert_eq!(log.retained_len(), 2, "entries at or below the snapshot are freed");
     assert_eq!(log.last_index(), index(5));
     assert_eq!(log.term_at(index(3)), Some(term(2)));
     let retained = log.entries_after(index(3), 10);
@@ -443,11 +411,7 @@ fn compact_drops_only_covered_entries_and_stores_the_snapshot() {
             log_term,
         }) if index.as_u64() == 4 && snapshot_term.get() == 3 && log_term.get() == 2
     ));
-    assert_eq!(
-        log.retained_len(),
-        2,
-        "a failed compaction leaves the log intact"
-    );
+    assert_eq!(log.retained_len(), 2, "a failed compaction leaves the log intact");
 }
 
 #[test]
@@ -538,11 +502,7 @@ fn append_entries_reports_the_snapshot_boundary_as_conflict_hint() {
         },
         "a follower behind the snapshot boundary is told where to retry"
     );
-    assert_eq!(
-        log.last_index(),
-        index(5),
-        "a rejection does not modify the log"
-    );
+    assert_eq!(log.last_index(), index(5), "a rejection does not modify the log");
     assert_eq!(log.retained_len(), 2);
 
     let wrong_boundary_term = log.append_entries(index(3), term(9), Vec::new());
@@ -576,11 +536,7 @@ fn compact_refuses_snapshots_ahead_of_applied_or_behind_the_stored_one() {
         }) if snapshot_index.as_u64() == 4 && last_applied.as_u64() == 3
     ));
     assert_eq!(log.snapshot(), None);
-    assert_eq!(
-        log.retained_len(),
-        5,
-        "a refused compaction leaves the log intact"
-    );
+    assert_eq!(log.retained_len(), 5, "a refused compaction leaves the log intact");
 
     let snapshot = LogSnapshot {
         last_included_index: index(3),

@@ -419,11 +419,7 @@ async fn launch(
 
 /// Runs one unit of work unless the run became stale or was cancelled before or
 /// during the call.
-async fn execute_once(
-    job: &dyn Job,
-    context: &JobContext,
-    cancel: &mut watch::Receiver<()>,
-) -> Control {
+async fn execute_once(job: &dyn Job, context: &JobContext, cancel: &mut watch::Receiver<()>) -> Control {
     if !context.is_current() {
         return Control::Done;
     }

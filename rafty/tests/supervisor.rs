@@ -65,10 +65,7 @@ fn heartbeat_at(
 ///
 /// The cluster client, log and supervisor come from the same wiring the server
 /// would use: the state and the supervisor share one client and one log.
-fn follower_supervisor(
-    log: Arc<dyn CommandLog>,
-    peers: &[(&str, Arc<Counters>, Behavior)],
-) -> NodeHarness {
+fn follower_supervisor(log: Arc<dyn CommandLog>, peers: &[(&str, Arc<Counters>, Behavior)]) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", peers);
     let state = follower_state(
@@ -133,12 +130,9 @@ async fn the_transition_lock_serializes_supervisor_writes() {
 
     let guard = transition.lock().await;
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(20),
-            supervisor.step_down(node_id("leader"))
-        )
-        .await
-        .is_err(),
+        tokio::time::timeout(Duration::from_millis(20), supervisor.step_down(node_id("leader")))
+            .await
+            .is_err(),
         "a supervisor write must wait for the transition lock"
     );
     assert_eq!(expect_follower(&supervisor.load()).leader_id(), None);
@@ -616,10 +610,7 @@ async fn a_matching_heartbeat_advances_commit_and_applies() {
     );
     let storage = Arc::new(FakeStorage::default());
     let leader = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("leader", Arc::clone(&leader), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("leader", Arc::clone(&leader), Behavior::approve())]);
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
     let (supervisor, jobs, _handle) = harness(
         Node::Follower(state),
@@ -657,8 +648,7 @@ async fn a_follower_heartbeat_re_registers_the_replication_round() {
     let log = FakeLog::empty();
     log.append_entry(Term::new(1), Command::Delete(key("k"), Utc::now()));
     let peer = Arc::new(Counters::default());
-    let (supervisor, jobs, _handle) =
-        follower_supervisor(log, &[("leader", Arc::clone(&peer), Behavior::hanging())]);
+    let (supervisor, jobs, _handle) = follower_supervisor(log, &[("leader", Arc::clone(&peer), Behavior::hanging())]);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -776,10 +766,7 @@ async fn step_down_retargets_the_catch_up_round() {
     supervisor.step_down(node_id("leader-b")).await.unwrap();
     wait_until(|| current.log_requests.load(Ordering::SeqCst) == 1).await;
 
-    assert_eq!(
-        expect_follower(&handle.load()).leader_id(),
-        Some(&node_id("leader-b"))
-    );
+    assert_eq!(expect_follower(&handle.load()).leader_id(), Some(&node_id("leader-b")));
     assert!(jobs.is_running(JobKey::LogReplication));
 
     jobs.shutdown().await;
@@ -925,11 +912,7 @@ async fn an_append_entries_push_steps_a_candidate_down(#[case] request_term: u64
                 entries: vec![LogEntry {
                     index: LogIndex::new(1),
                     term: Term::new(request_term),
-                    command: Command::Set(
-                        key("greeting"),
-                        Payload::String("hello".into()),
-                        Utc::now(),
-                    ),
+                    command: Command::Set(key("greeting"), Payload::String("hello".into()), Utc::now()),
                 }],
                 leader_commit: LogIndex::new(1),
             },

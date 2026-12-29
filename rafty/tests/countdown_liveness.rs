@@ -35,6 +35,12 @@ impl TraceGate {
         }
     }
 
+    /// Returns a guard that releases the gate when dropped, including while a
+    /// failed assertion unwinds the test.
+    fn release_on_drop(&'static self) -> TraceRelease {
+        TraceRelease { gate: self }
+    }
+
     fn enter(&self) {
         if self.block_once.swap(false, Ordering::SeqCst) {
             self.entered.store(true, Ordering::SeqCst);
@@ -51,13 +57,31 @@ impl TraceGate {
         }
     }
 
-    fn release(&self) {
+    fn release_gate(&self) {
         let mut released = self
             .released
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *released = true;
         self.wake.notify_all();
+    }
+}
+
+/// Releases the trace gate on drop so a failing assertion cannot leave a
+/// multi-threaded runtime waiting for a worker parked in the logger.
+struct TraceRelease {
+    gate: &'static TraceGate,
+}
+
+impl TraceRelease {
+    fn release(self) {
+        self.gate.release_gate();
+    }
+}
+
+impl Drop for TraceRelease {
+    fn drop(&mut self) {
+        self.gate.release_gate();
     }
 }
 
@@ -93,12 +117,10 @@ static LOGGER: GateLogger = GateLogger;
 async fn election_win_then_immediate_step_down_leaves_a_live_countdown() {
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(LevelFilter::Trace);
+    let gate_release = gate().release_on_drop();
 
     let peer = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::approve())]);
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
@@ -130,7 +152,7 @@ async fn election_win_then_immediate_step_down_leaves_a_live_countdown() {
     })
     .await;
 
-    gate().release();
+    gate_release.release();
     let step_down = tokio::time::timeout(Duration::from_secs(2), step_down)
         .await
         .expect("step_down must not deadlock waiting for the exiting countdown")

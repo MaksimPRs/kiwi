@@ -33,11 +33,7 @@ fn voting_state(log: Arc<InMemoryCommandLog>) -> State<Follower> {
         Arc::new(InMemoryStorage::default()),
         cluster_client(
             "node1",
-            &[(
-                "candidate",
-                Arc::new(Counters::default()),
-                Behavior::approve(),
-            )],
+            &[("candidate", Arc::new(Counters::default()), Behavior::approve())],
         ),
     )
 }
@@ -54,12 +50,7 @@ fn vote(terms: &[u64], request_term: u64, last_index: u64, last_term: u64) -> bo
     vote_with_log(log_with_terms(terms), request_term, last_index, last_term)
 }
 
-fn vote_with_log(
-    log: Arc<InMemoryCommandLog>,
-    request_term: u64,
-    last_index: u64,
-    last_term: u64,
-) -> bool {
+fn vote_with_log(log: Arc<InMemoryCommandLog>, request_term: u64, last_index: u64, last_term: u64) -> bool {
     voting_state(log)
         .process_vote(ClusterMessage::new(
             node_id("candidate"),
@@ -76,25 +67,10 @@ fn vote_with_log(
 
 #[rstest]
 #[case::older_last_term(1, 1, false, "a candidate whose last term is older must be denied")]
-#[case::shorter_same_term(
-    1,
-    2,
-    false,
-    "a candidate with an equal last term but a shorter log must be denied"
-)]
-#[case::empty_log(
-    0,
-    0,
-    false,
-    "a new or restarted candidate with an empty log must be denied"
-)]
+#[case::shorter_same_term(1, 2, false, "a candidate with an equal last term but a shorter log must be denied")]
+#[case::empty_log(0, 0, false, "a new or restarted candidate with an empty log must be denied")]
 #[case::same_log(2, 2, true, "a candidate with the same log must be granted a vote")]
-#[case::longer_same_term(
-    3,
-    2,
-    true,
-    "a candidate with a longer log at the same term must be granted a vote"
-)]
+#[case::longer_same_term(3, 2, true, "a candidate with a longer log at the same term must be granted a vote")]
 #[case::newer_last_term(
     1,
     3,
@@ -108,11 +84,7 @@ fn candidate_log_freshness_decides_the_vote(
     #[case] reason: &str,
 ) {
     // The voter's log is (index 2, term 2).
-    assert_eq!(
-        vote(&[1, 2], 1, last_index, last_term),
-        expected,
-        "{reason}"
-    );
+    assert_eq!(vote(&[1, 2], 1, last_index, last_term), expected, "{reason}");
 }
 
 #[derive(Clone, Copy)]
@@ -134,11 +106,7 @@ fn compacted_log() -> Arc<InMemoryCommandLog> {
         data: vec![1, 2, 3].into(),
     })
     .unwrap();
-    assert_eq!(
-        log.retained_len(),
-        0,
-        "the voter keeps only its snapshot boundary"
-    );
+    assert_eq!(log.retained_len(), 0, "the voter keeps only its snapshot boundary");
     log
 }
 
@@ -161,10 +129,7 @@ async fn a_candidate_builds_its_vote_request_from_its_log(
         VoteRequestSource::SnapshotBoundary => compacted_log(),
     };
     let peer = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::approve())]);
     let state = follower_state("node1", log, Arc::new(InMemoryStorage::default()), client);
 
     state.into_candidate().start_election().await.unwrap();

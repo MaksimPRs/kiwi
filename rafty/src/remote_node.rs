@@ -1,15 +1,13 @@
 use crate::cluster::{
-    ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigChange,
-    ConfigurationEntry, ConfigurationError, MembershipError, NodeAddress,
+    ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigChange, ConfigurationEntry,
+    ConfigurationError, MembershipError, NodeAddress,
 };
 use crate::node_state::NodeId;
 use crate::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
 use crate::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
-use crate::transport::model::membership::{
-    ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
-};
+use crate::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, NodeAware, Term};
 use async_trait::async_trait;
@@ -31,30 +29,21 @@ use tokio::time::timeout;
 
 #[async_trait]
 pub trait CandidateClient: Debug + Send + Sync {
-    async fn ask_for_vote(&self, req: &ClusterMessage<VoteRequest>)
-    -> ClusterMessage<VoteResponse>;
+    async fn ask_for_vote(&self, req: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse>;
 }
 
 #[async_trait]
 pub trait FollowerClient: Debug + Send + Sync {
-    async fn request_log(
-        &self,
-        req: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse>;
+    async fn request_log(&self, req: ClusterMessage<LogReplicationRequest>) -> ClusterMessage<LogReplicationResponse>;
 }
 
 #[async_trait]
 pub trait LeaderClient: Debug + Send + Sync {
     /// Pushes newly appended entries to a follower.
-    async fn append_entries(
-        &self,
-        req: &ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse>;
+    async fn append_entries(&self, req: &ClusterMessage<AppendEntriesRequest>)
+    -> ClusterMessage<AppendEntriesResponse>;
 
-    async fn heartbeat(
-        &self,
-        req: &ClusterMessage<HeartbeatRequest>,
-    ) -> ClusterMessage<HeartbeatResponse>;
+    async fn heartbeat(&self, req: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse>;
 
     /// Replicates a committed configuration entry.
     ///
@@ -253,11 +242,7 @@ impl ClusterClient {
         HashMap::<K, V>::with_capacity(0)
     }
 
-    pub fn new(
-        node_id: NodeId,
-        remote_nodes: Arc<DashMap<NodeId, RemoteNode>>,
-        max_timeout: Duration,
-    ) -> Self {
+    pub fn new(node_id: NodeId, remote_nodes: Arc<DashMap<NodeId, RemoteNode>>, max_timeout: Duration) -> Self {
         let members = remote_nodes
             .iter()
             .map(|entry| entry.key().clone())
@@ -317,10 +302,7 @@ impl ClusterClient {
         Ok(self.membership.entries()?)
     }
 
-    pub async fn heartbeat(
-        &self,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), ClusterClientError> {
+    pub async fn heartbeat(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<(), ClusterClientError> {
         self.heartbeat_observed(request, None)
             .await
             .result
@@ -373,12 +355,7 @@ impl ClusterClient {
             Box::pin(async move { node.leader_client.append_entries(&request).await })
         });
         let outcome = self
-            .broadcast_call_quorum(
-                &request,
-                remote_calls,
-                |response| response.payload.success,
-                observer,
-            )
+            .broadcast_call_quorum(&request, remote_calls, |response| response.payload.success, observer)
             .await;
         Observed {
             result: outcome.result.map(|_| ()),
@@ -461,20 +438,14 @@ impl ClusterClient {
     }
 
     /// Installs the authoritative configuration returned by the leader.
-    pub async fn install_snapshot(
-        &self,
-        configuration: ClusterConfiguration,
-    ) -> Result<(), ClusterClientError> {
+    pub async fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<(), ClusterClientError> {
         let configuration = self.membership.install_snapshot(configuration)?;
         self.reconcile_remotes(&configuration).await;
         Ok(())
     }
 
     /// Applies a replicated configuration entry.
-    pub async fn install_configuration(
-        &self,
-        message: &ClusterMessage<ConfigurationBroadcast>,
-    ) -> ConfigurationAck {
+    pub async fn install_configuration(&self, message: &ClusterMessage<ConfigurationBroadcast>) -> ConfigurationAck {
         let broadcast = &message.payload;
         let snapshot = {
             let _write = self.membership.write_guard();
@@ -503,10 +474,7 @@ impl ClusterClient {
                 return ConfigurationAck::accepted(current.index);
             }
             let Some(expected) = current.index.next() else {
-                return ConfigurationAck::rejected(
-                    current.index,
-                    ConfigurationError::IndexOverflow.to_string(),
-                );
+                return ConfigurationAck::rejected(current.index, ConfigurationError::IndexOverflow.to_string());
             };
             if broadcast.entry.index != expected {
                 return ConfigurationAck::rejected(
@@ -525,10 +493,7 @@ impl ClusterClient {
                 }
             };
             if plan.configuration() != &broadcast.configuration {
-                return ConfigurationAck::rejected(
-                    current.index,
-                    "broadcast configuration does not match its entry",
-                );
+                return ConfigurationAck::rejected(current.index, "broadcast configuration does not match its entry");
             }
 
             if let Err(error) = self
@@ -567,10 +532,7 @@ impl ClusterClient {
         let result = self
             .change_configuration_inner(change, term, &mut highest_term)
             .await;
-        Observed {
-            result,
-            highest_term,
-        }
+        Observed { result, highest_term }
     }
 
     async fn change_configuration_inner(
@@ -704,20 +666,16 @@ impl ClusterClient {
             warn!("[membership] unable to reconcile remotes. [factory] is [None]");
             return;
         }
-        let missing = configuration.members().filter(|&member| {
-            member.id != self.node_id && !self.remote_nodes.contains_key(&member.id)
-        });
+        let missing = configuration
+            .members()
+            .filter(|&member| member.id != self.node_id && !self.remote_nodes.contains_key(&member.id));
         for member in missing {
             // Sharing `remote_for` ensures only one transport is registered per member.
             let _ = self.remote_for(member).await;
         }
     }
 
-    fn remote_calls<Req, Resp, Call>(
-        &self,
-        request: &Req,
-        call: Call,
-    ) -> FuturesUnordered<RemoteCallFuture<Resp>>
+    fn remote_calls<Req, Resp, Call>(&self, request: &Req, call: Call) -> FuturesUnordered<RemoteCallFuture<Resp>>
     where
         Req: Clone + Send + 'static,
         Resp: Send + 'static,
@@ -732,8 +690,7 @@ impl ClusterClient {
             .map(|remote_node| {
                 let request = request.clone();
                 let call_future = call(remote_node.value().clone(), request);
-                Box::pin(async move { timeout(max_timeout, call_future).await })
-                    as RemoteCallFuture<Resp>
+                Box::pin(async move { timeout(max_timeout, call_future).await }) as RemoteCallFuture<Resp>
             })
             .collect()
     }
@@ -851,10 +808,7 @@ impl ClusterClient {
                 request: format!("{request:?}"),
             })
         };
-        BroadcastOutcome {
-            result,
-            highest_term,
-        }
+        BroadcastOutcome { result, highest_term }
     }
 
     async fn broadcast_call<Req: Debug, Resp: NodeAware, RemCall, SuccessPred, QuorumPred>(
@@ -907,10 +861,7 @@ impl ClusterClient {
                 request: format!("{request:?}"),
             })
         };
-        BroadcastOutcome {
-            result,
-            highest_term,
-        }
+        BroadcastOutcome { result, highest_term }
     }
 }
 

@@ -107,9 +107,7 @@ async fn joining_an_existing_member_is_idempotent() {
 
     match second.payload {
         JoinResponse::Accepted {
-            configuration,
-            voter,
-            ..
+            configuration, voter, ..
         } => {
             assert!(!voter);
             assert_eq!(
@@ -152,12 +150,7 @@ async fn a_follower_redirects_the_joiner_to_its_leader() {
         configuration,
         &[("node2", Arc::new(Counters::default()), Behavior::approve())],
     );
-    let mut follower = follower_state(
-        "node1",
-        FakeLog::empty(),
-        Arc::new(FakeStorage::default()),
-        client,
-    );
+    let mut follower = follower_state("node1", FakeLog::empty(), Arc::new(FakeStorage::default()), client);
     follower.set_leader(node_id("node2"));
     let node = Node::Follower(follower);
 
@@ -274,10 +267,7 @@ async fn a_configuration_change_without_a_quorum_is_not_applied() {
         .handle_join(join_request(cluster.as_str(), "node4", "node4:1004"))
         .await;
 
-    assert!(
-        result.is_err(),
-        "the leader must not commit without a quorum"
-    );
+    assert!(result.is_err(), "the leader must not commit without a quorum");
     assert_eq!(client.configuration().index, LogIndex::default());
     assert!(!client.configuration().contains(&node_id("node4")));
 }
@@ -357,11 +347,7 @@ impl RemoteNodeFactory for RecordingFactory {
             counters,
             behavior: Behavior::approve(),
         });
-        Ok(RemoteNode::new(
-            recorder.clone(),
-            recorder.clone(),
-            recorder,
-        ))
+        Ok(RemoteNode::new(recorder.clone(), recorder.clone(), recorder))
     }
 }
 
@@ -383,13 +369,8 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
         ],
     )));
     let client = Arc::new(
-        ClusterClient::with_membership(
-            node_id("node1"),
-            membership,
-            Arc::new(nodes),
-            Duration::from_millis(40),
-        )
-        .with_factory(factory.clone()),
+        ClusterClient::with_membership(node_id("node1"), membership, Arc::new(nodes), Duration::from_millis(40))
+            .with_factory(factory.clone()),
     );
     let leader = leader_state(&client);
 
@@ -417,11 +398,7 @@ async fn a_factory_is_used_to_reach_the_new_learner() {
 async fn a_node_that_has_not_joined_cannot_form_a_quorum() {
     let client = Arc::new(ClusterClient::with_membership(
         node_id("node4"),
-        Arc::new(ClusterMembership::new(configuration(
-            "demo",
-            LogIndex::default(),
-            &[],
-        ))),
+        Arc::new(ClusterMembership::new(configuration("demo", LogIndex::default(), &[]))),
         Arc::new(DashMap::new()),
         Duration::from_millis(40),
     ));

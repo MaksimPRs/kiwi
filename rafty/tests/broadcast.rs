@@ -86,10 +86,8 @@ async fn heartbeat_reaches_every_peer() {
 #[tokio::test]
 async fn an_in_flight_broadcast_does_not_hold_the_peer_map_lock() {
     let peer = Arc::new(Counters::default());
-    let (client, peer_map) = cluster_client_with_peer_map(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::hanging())],
-    );
+    let (client, peer_map) =
+        cluster_client_with_peer_map("node1", &[("node2", Arc::clone(&peer), Behavior::hanging())]);
 
     let call = tokio::spawn(async move { client.heartbeat(heartbeat("node1")).await });
     wait_until(|| peer.heartbeats.load(Ordering::SeqCst) == 1).await;
@@ -161,10 +159,7 @@ async fn quorum_does_not_wait_for_a_hung_peer() {
     )
     .await;
 
-    assert!(
-        result.is_ok(),
-        "a hung peer must not block an already-formed quorum"
-    );
+    assert!(result.is_ok(), "a hung peer must not block an already-formed quorum");
 }
 
 #[tokio::test]
@@ -229,10 +224,7 @@ async fn broadcast_without_quorum_terminates() {
 #[tokio::test]
 async fn ask_for_log_routes_to_the_node_named_in_the_params() {
     let leader = Arc::new(Counters::default());
-    let client = cluster_client(
-        "follower",
-        &[("leader", leader.clone(), Behavior::approve())],
-    );
+    let client = cluster_client("follower", &[("leader", leader.clone(), Behavior::approve())]);
 
     let response = client
         .ask_for_log(
@@ -282,10 +274,7 @@ async fn ask_for_log_fails_for_an_unknown_node() {
 #[tokio::test]
 async fn ask_for_log_targets_the_request_node_id_not_the_local_node() {
     let leader = Arc::new(Counters::default());
-    let client = cluster_client(
-        "follower",
-        &[("leader", leader.clone(), Behavior::approve())],
-    );
+    let client = cluster_client("follower", &[("leader", leader.clone(), Behavior::approve())]);
 
     let result = client
         .ask_for_log(

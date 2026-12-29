@@ -48,14 +48,8 @@ fn snapshot_and_restore_round_trip_the_whole_state() {
     target.apply(&set("stale", "gone")).unwrap();
     target.restore(&snapshot).unwrap();
 
-    assert_eq!(
-        target.get(key("alpha")).unwrap(),
-        Some(Payload::String("one".into()))
-    );
-    assert_eq!(
-        target.get(key("beta")).unwrap(),
-        Some(Payload::String("two".into()))
-    );
+    assert_eq!(target.get(key("alpha")).unwrap(), Some(Payload::String("one".into())));
+    assert_eq!(target.get(key("beta")).unwrap(), Some(Payload::String("two".into())));
     assert_eq!(
         target.get(key("stale")).unwrap(),
         None,
@@ -105,10 +99,7 @@ fn the_internal_noop_leaves_the_materialized_state_and_snapshot_unchanged() {
     storage.apply(&Command::Noop).unwrap();
     storage.apply(&Command::Noop).unwrap();
 
-    assert_eq!(
-        storage.get(key("kept")).unwrap(),
-        Some(Payload::String("value".into()))
-    );
+    assert_eq!(storage.get(key("kept")).unwrap(), Some(Payload::String("value".into())));
     assert_eq!(
         storage.snapshot().unwrap(),
         before,

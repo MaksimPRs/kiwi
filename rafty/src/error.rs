@@ -6,9 +6,7 @@
 //! This module only gathers them into one [`Error`] for applications that prefer a
 //! single error type at their boundary.
 
-use crate::cluster::{
-    ClusterIdError, ConfigurationError, JournalError, MembershipError, NodeAddressError,
-};
+use crate::cluster::{ClusterIdError, ConfigurationError, JournalError, MembershipError, NodeAddressError};
 use crate::config::{ConfigError, DurationError};
 use crate::log::LogError;
 use crate::node_state::NodeStateError;

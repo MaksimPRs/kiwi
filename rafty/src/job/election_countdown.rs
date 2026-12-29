@@ -28,11 +28,7 @@ impl ElectionCountdownJob {
         Self { range, runtime }
     }
 
-    async fn run_election(
-        &self,
-        context: &JobContext,
-        runtime: &Arc<NodeRuntime>,
-    ) -> ElectionOutcome {
+    async fn run_election(&self, context: &JobContext, runtime: &Arc<NodeRuntime>) -> ElectionOutcome {
         // Take the write lock before the transition lock: the no-op append
         // needs the same write serialization as a client write, and the
         // documented lock order is `writes -> transition -> apply`.
@@ -67,39 +63,23 @@ impl ElectionCountdownJob {
                     warn!("[election] unable to apply committed prefix: {error}");
                 }
                 runtime
-                    .commit_role_locked(
-                        Node::Leader(leader),
-                        &_guard,
-                        Some(JobKey::ElectionCountdown),
-                    )
+                    .commit_role_locked(Node::Leader(leader), &_guard, Some(JobKey::ElectionCountdown))
                     .await;
                 ElectionOutcome::Won
             }
             Err(follower) => {
                 if let Some(response_term) = outcome.highest_response_term {
                     let applied = runtime
-                        .apply_higher_term_locked(
-                            response_term,
-                            &_guard,
-                            Some(JobKey::ElectionCountdown),
-                        )
+                        .apply_higher_term_locked(response_term, &_guard, Some(JobKey::ElectionCountdown))
                         .await;
                     if !applied {
                         runtime
-                            .commit_role_locked(
-                                Node::Follower(follower),
-                                &_guard,
-                                Some(JobKey::ElectionCountdown),
-                            )
+                            .commit_role_locked(Node::Follower(follower), &_guard, Some(JobKey::ElectionCountdown))
                             .await;
                     }
                 } else {
                     runtime
-                        .commit_role_locked(
-                            Node::Follower(follower),
-                            &_guard,
-                            Some(JobKey::ElectionCountdown),
-                        )
+                        .commit_role_locked(Node::Follower(follower), &_guard, Some(JobKey::ElectionCountdown))
                         .await;
                 }
                 ElectionOutcome::Lost

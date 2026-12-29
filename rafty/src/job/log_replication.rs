@@ -27,10 +27,7 @@ struct CatchUpState {
 }
 
 impl CatchUpState {
-    fn next_request(
-        &mut self,
-        log: &dyn CommandLog,
-    ) -> Result<Option<LogPosition>, NodeStateError> {
+    fn next_request(&mut self, log: &dyn CommandLog) -> Result<Option<LogPosition>, NodeStateError> {
         let position = match self.probe {
             Some(position) => position,
             None => {
@@ -67,11 +64,7 @@ impl LogReplicationJob {
         Self { runtime, leader_id }
     }
 
-    async fn catch_up(
-        &self,
-        context: &JobContext,
-        runtime: Arc<NodeRuntime>,
-    ) -> Result<(), SupervisorError> {
+    async fn catch_up(&self, context: &JobContext, runtime: Arc<NodeRuntime>) -> Result<(), SupervisorError> {
         let mut state = CatchUpState::default();
         let command_log = runtime.context().log.as_ref();
 
@@ -145,10 +138,7 @@ impl LogReplicationJob {
         {
             Ok(response) => Some(response),
             Err(error) => {
-                warn!(
-                    "[log replication] request to [{}] failed: {error}",
-                    self.leader_id
-                );
+                warn!("[log replication] request to [{}] failed: {error}", self.leader_id);
                 None
             }
         }
@@ -215,8 +205,8 @@ fn apply_success(
     }
     runtime.apply_committed()?;
     runtime.reset_or_start_countdown();
-    let caught_up = command_log.last_index() == payload.leader_last_index
-        && command_log.last_term() == payload.leader_last_term;
+    let caught_up =
+        command_log.last_index() == payload.leader_last_index && command_log.last_term() == payload.leader_last_term;
     Ok(if caught_up {
         CatchUpOutcome::Done
     } else {

@@ -74,9 +74,7 @@ impl InMemoryStorage {
 impl Storage for InMemoryStorage {
     fn apply(&self, command: &Command) -> Result<(), StorageError> {
         match command {
-            Command::Set(key, payload, _) => {
-                self.lock_values().insert(key.clone(), payload.clone())
-            }
+            Command::Set(key, payload, _) => self.lock_values().insert(key.clone(), payload.clone()),
             Command::Delete(key, _) => self.lock_values().remove(key),
             Command::Noop => None,
             Command::Get(_) => Err(StorageError::UnsupportedCommand { command: "Get" })?,
@@ -96,8 +94,7 @@ impl Storage for InMemoryStorage {
     }
 
     fn restore(&self, snapshot: &[u8]) -> Result<(), StorageError> {
-        let restored: StorageValues =
-            serde_json::from_slice(snapshot).map_err(StorageError::InvalidSnapshot)?;
+        let restored: StorageValues = serde_json::from_slice(snapshot).map_err(StorageError::InvalidSnapshot)?;
         let mut values = self.lock_values();
         *values = restored;
         Ok(())

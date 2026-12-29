@@ -38,14 +38,7 @@ impl SpyJob {
 
     fn looping(key: JobKey, trigger: Trigger) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let (job, starts, ticks) = Self::new(key, trigger);
-        (
-            Self {
-                forever: true,
-                ..job
-            },
-            starts,
-            ticks,
-        )
+        (Self { forever: true, ..job }, starts, ticks)
     }
 }
 
@@ -108,14 +101,12 @@ async fn register_and_start_is_a_single_call() {
 #[tokio::test]
 async fn starting_a_running_job_replaces_the_previous_run() {
     let registry = JobRegistry::from_current();
-    let (first, first_starts, first_ticks) =
-        SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
+    let (first, first_starts, first_ticks) = SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
     registry.register(Arc::new(first));
     registry.start(JobKey::HeartbeatPooling);
     settle().await;
 
-    let (second, second_starts, second_ticks) =
-        SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
+    let (second, second_starts, second_ticks) = SpyJob::looping(JobKey::HeartbeatPooling, Trigger::Once);
     registry.register(Arc::new(second));
     registry.start(JobKey::HeartbeatPooling);
     settle().await;
@@ -183,11 +174,7 @@ async fn every_trigger_ticks_repeatedly() {
     registry.register_and_start(Arc::new(job));
     settle().await;
 
-    assert_eq!(
-        starts.load(Ordering::SeqCst),
-        1,
-        "the first tick is immediate"
-    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "the first tick is immediate");
 
     for tick in 2..=5 {
         tokio::time::advance(PERIOD).await;
@@ -201,10 +188,7 @@ async fn every_trigger_ticks_repeatedly() {
 #[tokio::test(start_paused = true)]
 async fn reset_restarts_the_after_quiet_timer() {
     let registry = JobRegistry::from_current();
-    let (job, starts, _) = SpyJob::new(
-        JobKey::ElectionCountdown,
-        Trigger::AfterQuiet((PERIOD..=PERIOD).into()),
-    );
+    let (job, starts, _) = SpyJob::new(JobKey::ElectionCountdown, Trigger::AfterQuiet((PERIOD..=PERIOD).into()));
     registry.register_and_start(Arc::new(job));
     settle().await;
 
@@ -217,11 +201,7 @@ async fn reset_restarts_the_after_quiet_timer() {
 
     tokio::time::advance(PERIOD - Duration::from_millis(1)).await;
     settle().await;
-    assert_eq!(
-        starts.load(Ordering::SeqCst),
-        0,
-        "a reset must restart the deadline"
-    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "a reset must restart the deadline");
 
     tokio::time::advance(Duration::from_millis(2)).await;
     settle().await;
@@ -243,11 +223,7 @@ async fn after_quiet_fires_within_the_range() {
     registry.register_and_start(Arc::new(job));
     settle().await;
 
-    assert_eq!(
-        starts.load(Ordering::SeqCst),
-        0,
-        "AfterQuiet must not fire immediately"
-    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "AfterQuiet must not fire immediately");
 
     tokio::time::advance(MIN_TIMEOUT - Duration::from_millis(1)).await;
     settle().await;
@@ -379,10 +355,7 @@ async fn stop_before_start_unregisters_the_job() {
 #[tokio::test]
 async fn reset_without_a_running_job_is_ignored() {
     let registry = JobRegistry::from_current();
-    let (job, starts, _) = SpyJob::new(
-        JobKey::ElectionCountdown,
-        Trigger::AfterQuiet((PERIOD..=PERIOD).into()),
-    );
+    let (job, starts, _) = SpyJob::new(JobKey::ElectionCountdown, Trigger::AfterQuiet((PERIOD..=PERIOD).into()));
     registry.register(Arc::new(job));
 
     registry.reset(JobKey::ElectionCountdown);

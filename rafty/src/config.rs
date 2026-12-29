@@ -13,8 +13,7 @@
 //! `Valid<Config>::apply_overrides`.
 
 use crate::cluster::{
-    ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigurationError,
-    NodeAddress,
+    ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, ConfigurationError, NodeAddress,
 };
 use crate::node_state::NodeId;
 use crate::transport::model::LogIndex;
@@ -44,20 +43,11 @@ pub struct Config {
     pub node_id: NodeId,
     pub listen: NodeAddress,
     pub advertise: NodeAddress,
-    #[serde(
-        default = "default_request_timeout",
-        deserialize_with = "deserialize_duration"
-    )]
+    #[serde(default = "default_request_timeout", deserialize_with = "deserialize_duration")]
     pub request_timeout: Duration,
-    #[serde(
-        default = "default_heartbeat_interval",
-        deserialize_with = "deserialize_duration"
-    )]
+    #[serde(default = "default_heartbeat_interval", deserialize_with = "deserialize_duration")]
     pub heartbeat_interval: Duration,
-    #[serde(
-        default = "default_election_timeout",
-        deserialize_with = "deserialize_duration"
-    )]
+    #[serde(default = "default_election_timeout", deserialize_with = "deserialize_duration")]
     pub election_timeout: Duration,
     /// `true` only for the nodes that form the cluster for the first time.
     #[serde(default)]
@@ -92,15 +82,10 @@ pub enum ConfigValidationError {
     #[error("node id must not be empty")]
     EmptyNodeKey,
     #[error("node [{node_id}] has a non-dialable address [{address}]")]
-    NodeNotDialable {
-        node_id: NodeId,
-        address: NodeAddress,
-    },
+    NodeNotDialable { node_id: NodeId, address: NodeAddress },
     #[error("duplicate node address [{address}]")]
     DuplicateNodeAddress { address: NodeAddress },
-    #[error(
-        "current node [{node_id}] is configured at [{configured}] but advertises [{advertised}]"
-    )]
+    #[error("current node [{node_id}] is configured at [{configured}] but advertises [{advertised}]")]
     AdvertiseMismatch {
         node_id: NodeId,
         configured: NodeAddress,
@@ -110,9 +95,7 @@ pub enum ConfigValidationError {
     BootstrapNodeMissing { node_id: NodeId },
     #[error("heartbeat-interval must be greater than zero")]
     ZeroHeartbeatInterval,
-    #[error(
-        "election-timeout [{election_timeout:?}] must be greater than heartbeat-interval [{heartbeat_interval:?}]"
-    )]
+    #[error("election-timeout [{election_timeout:?}] must be greater than heartbeat-interval [{heartbeat_interval:?}]")]
     ElectionTimeoutTooShort {
         election_timeout: Duration,
         heartbeat_interval: Duration,
@@ -185,9 +168,7 @@ impl Config {
 
     /// The membership this node starts with. See [`Config::initial_configuration`].
     pub fn initial_membership(&self) -> Result<Arc<ClusterMembership>, ConfigurationError> {
-        Ok(Arc::new(ClusterMembership::new(
-            self.initial_configuration()?,
-        )))
+        Ok(Arc::new(ClusterMembership::new(self.initial_configuration()?)))
     }
 
     /// Nodes to contact when joining, excluding this node.
@@ -205,11 +186,7 @@ impl Config {
 
     /// The join request this node sends to a seed at startup.
     pub fn join_request(&self) -> JoinRequest {
-        JoinRequest::new(
-            self.cluster_id.clone(),
-            self.node_id.clone(),
-            self.advertise.clone(),
-        )
+        JoinRequest::new(self.cluster_id.clone(), self.node_id.clone(), self.advertise.clone())
     }
 }
 
@@ -218,10 +195,7 @@ impl Valid<Config> {
     ///
     /// The validated value is consumed: an invalid override cannot leave the caller
     /// holding a configuration that failed validation.
-    pub fn apply_overrides(
-        self,
-        overrides: ConfigOverrides,
-    ) -> Result<Self, ConfigValidationError> {
+    pub fn apply_overrides(self, overrides: ConfigOverrides) -> Result<Self, ConfigValidationError> {
         let mut config = self.into_inner();
         if let Some(cluster_id) = overrides.cluster_id {
             config.cluster_id = cluster_id;
@@ -354,20 +328,15 @@ fn extract_number<'a>(value: &'a str, remaining: &'a str) -> Result<(u64, &'a st
             value: value.to_owned(),
         });
     }
-    let number: NonZeroU64 =
-        remaining[..number_end]
-            .parse()
-            .map_err(|_| DurationError::NotAPositiveNumber {
-                value: value.to_owned(),
-            })?;
+    let number: NonZeroU64 = remaining[..number_end]
+        .parse()
+        .map_err(|_| DurationError::NotAPositiveNumber {
+            value: value.to_owned(),
+        })?;
     Ok((number.get(), &remaining[number_end..]))
 }
 
-fn extract_unit<'a>(
-    value: &'a str,
-    remaining: &'a str,
-    number: u64,
-) -> Result<(&'a str, &'a str), DurationError> {
+fn extract_unit<'a>(value: &'a str, remaining: &'a str, number: u64) -> Result<(&'a str, &'a str), DurationError> {
     let unit_end = remaining
         .find(|chr: char| !chr.is_ascii_alphabetic())
         .unwrap_or(remaining.len());
@@ -448,7 +417,6 @@ config:
     node1: node1:1001
 "#;
 
-    #[rustfmt::skip]
     #[rstest]
     #[case::duplicate_address(DUPLICATE_ADDRESS_CONFIG, "duplicate node address")]
     #[case::bootstrap_node_absent(MISSING_BOOTSTRAP_NODE_CONFIG, "bootstrap node [node9] must be present")]
@@ -459,10 +427,7 @@ config:
         let error = Config::from_yaml(yaml).unwrap_err();
         let message = format!("{error:#}");
 
-        assert!(
-            message.contains(expected_error),
-            "unexpected error: {message}"
-        );
+        assert!(message.contains(expected_error), "unexpected error: {message}");
     }
 
     #[test]
@@ -541,10 +506,7 @@ config:
         let config = Config::from_yaml(yaml).unwrap();
 
         assert_eq!(config.request_timeout, Duration::from_millis(750));
-        assert_eq!(
-            config.nodes[&NodeId::new("node2")].to_string(),
-            "node2:1002"
-        );
+        assert_eq!(config.nodes[&NodeId::new("node2")].to_string(), "node2:1002");
     }
 
     #[test]
@@ -573,7 +535,6 @@ config:
         );
     }
 
-    #[rustfmt::skip]
     #[rstest]
     #[case::milliseconds("150ms", Duration::from_millis(150))]
     #[case::seconds("2s", Duration::from_secs(2))]
@@ -604,10 +565,7 @@ config:
     #[case::zero("0s")]
     #[case::empty("")]
     fn reject_invalid_duration(#[case] input: &str) {
-        assert!(
-            parse_duration(input).is_err(),
-            "expected [{input}] to be rejected"
-        );
+        assert!(parse_duration(input).is_err(), "expected [{input}] to be rejected");
     }
 
     #[test]

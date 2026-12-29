@@ -8,9 +8,7 @@ use std::sync::Arc;
 /// A Raft term (leader epoch).
 ///
 /// Zero is the initial term, so every `u64` is a valid term.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Term(u64);
 
@@ -210,9 +208,7 @@ pub mod command {
         fn timestamp(&self) -> Option<DateTime<Utc>> {
             use self::Command::*;
             match self {
-                Set(_, _, timestamp) | Update(_, timestamp) | Delete(_, timestamp) => {
-                    Some(*timestamp)
-                }
+                Set(_, _, timestamp) | Update(_, timestamp) | Delete(_, timestamp) => Some(*timestamp),
                 Get(_) | Noop => None,
             }
         }
