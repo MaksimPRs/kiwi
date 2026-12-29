@@ -2171,6 +2171,7 @@ async fn a_term_advance_waits_for_an_in_flight_commit() {
     );
 
     let gate = AdvanceCommitGate::new();
+    let gate_release = gate.release_on_drop();
     log.block_next_advance_commit(Arc::clone(&gate));
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
     gate.wait_until_entered().await;
@@ -2192,7 +2193,7 @@ async fn a_term_advance_waits_for_an_in_flight_commit() {
         "the shared term must not advance while the write owns the apply lock"
     );
 
-    gate.release();
+    gate_release.release();
     push.await.expect("push task panicked").unwrap();
     step_down.await.expect("step-down task panicked").unwrap();
 

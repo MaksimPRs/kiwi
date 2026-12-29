@@ -30,6 +30,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 pub const PERIOD: Duration = Duration::from_millis(150);
 pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
@@ -116,6 +117,7 @@ pub struct FakeLog {
 pub struct AdvanceCommitGate {
     state: Mutex<AdvanceCommitState>,
     changed: Condvar,
+    entered: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -129,11 +131,29 @@ impl AdvanceCommitGate {
         Arc::new(Self::default())
     }
 
-    pub async fn wait_until_entered(&self) {
-        wait_until(|| self.state.lock().unwrap().entered).await;
+    /// Returns a guard that releases the gate when dropped, including while a
+    /// failed assertion unwinds the test.
+    pub fn release_on_drop(self: &Arc<Self>) -> AdvanceCommitRelease {
+        AdvanceCommitRelease { gate: Arc::clone(self) }
     }
 
-    pub fn release(&self) {
+    pub async fn wait_until_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = self.entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.state.lock().unwrap().entered {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the advance-commit gate was not entered in time");
+    }
+
+    fn release(&self) {
         let mut state = self.state.lock().unwrap();
         state.released = true;
         self.changed.notify_all();
@@ -142,10 +162,29 @@ impl AdvanceCommitGate {
     fn wait(&self) {
         let mut state = self.state.lock().unwrap();
         state.entered = true;
+        self.entered.notify_waiters();
         self.changed.notify_all();
         while !state.released {
             state = self.changed.wait(state).unwrap();
         }
+    }
+}
+
+/// Releases an [`AdvanceCommitGate`] on drop so it cannot leave a Tokio worker
+/// blocked during runtime shutdown after a test panics.
+pub struct AdvanceCommitRelease {
+    gate: Arc<AdvanceCommitGate>,
+}
+
+impl AdvanceCommitRelease {
+    pub fn release(self) {
+        self.gate.release();
+    }
+}
+
+impl Drop for AdvanceCommitRelease {
+    fn drop(&mut self) {
+        self.gate.release();
     }
 }
 
