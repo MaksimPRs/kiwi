@@ -4,12 +4,13 @@ use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::job::runtime::NodeRuntime;
 use crate::log::{AppendOutcome, CommandLog, LogError};
 use crate::node_state::{Node, NodeId, NodeStateError, State, states::Follower};
-use crate::supervisor::SupervisorError;
+use crate::supervisor::{SupervisorError, Transition};
 use crate::transport::model::log::{LogReplicationRequest, LogReplicationResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Term};
 use async_trait::async_trait;
 use log::warn;
 use std::sync::{Arc, Weak};
+use tokio::sync::MutexGuard;
 
 type LogPosition = (LogIndex, Term);
 
@@ -72,15 +73,16 @@ impl LogReplicationJob {
         runtime: Arc<NodeRuntime>,
     ) -> Result<(), SupervisorError> {
         let mut state = CatchUpState::default();
+        let command_log = runtime.context().log.as_ref();
 
         while context.is_current() {
             let Some(follower) = self.current_follower(&runtime) else {
                 return Ok(());
             };
-            let Some(position) = state.next_request(runtime.log.as_ref())? else {
+            let Some(position) = state.next_request(command_log)? else {
                 return Ok(());
             };
-            let local_version = log_version(runtime.log.as_ref());
+            let local_version = log_version(command_log);
             let Some(response) = self.request_log(&runtime, &follower, position).await else {
                 return Ok(());
             };
@@ -88,7 +90,8 @@ impl LogReplicationJob {
                 return Ok(());
             }
 
-            let _guard = runtime.transition.lock().await;
+            let transition = Arc::clone(runtime.transition());
+            let _guard = transition.lock().await;
             if !context.is_current() {
                 return Ok(());
             }
@@ -98,12 +101,14 @@ impl LogReplicationJob {
             if response.metadata.node_id != self.leader_id {
                 return Ok(());
             }
-            if log_version(runtime.log.as_ref()) != local_version {
+            if log_version(command_log) != local_version {
                 // The log changed in flight; discard the response and retry.
                 state.reset();
                 continue;
             }
-            if self.apply_response(&runtime, &follower, position, response, &mut state)?
+            if self
+                .apply_response(&runtime, &follower, position, response, &mut state, &_guard)
+                .await?
                 == CatchUpOutcome::Done
             {
                 return Ok(());
@@ -129,10 +134,11 @@ impl LogReplicationJob {
         let request = LogReplicationRequest {
             prev_index,
             prev_term,
-            chunk_size: runtime.config.replication_chunk_size,
+            chunk_size: runtime.config().replication_chunk_size,
         };
         let message = ClusterMessage::new(follower.node_id().clone(), follower.term(), request);
         match runtime
+            .context()
             .cluster_nodes
             .ask_for_log(self.leader_id.clone(), message)
             .await
@@ -148,47 +154,49 @@ impl LogReplicationJob {
         }
     }
 
-    fn apply_response(
+    async fn apply_response(
         &self,
         runtime: &Arc<NodeRuntime>,
         follower: &State<Follower>,
         position: LogPosition,
         response: ClusterMessage<LogReplicationResponse>,
         state: &mut CatchUpState,
+        guard: &MutexGuard<'_, Transition>,
     ) -> Result<CatchUpOutcome, SupervisorError> {
         let response_term = response.metadata.term;
         if response_term < follower.term() {
             return Ok(CatchUpOutcome::Done);
         }
-        follower.raise_term(response_term);
-        let mut payload = response.payload;
+        // The installed node is the follower we re-checked under the lock, so
+        // the single higher-term rule only raises its shared term here.
+        if response_term > runtime.context().term() {
+            runtime
+                .apply_higher_term_locked(response_term, guard, None)
+                .await;
+        }
+        let payload = response.payload;
 
-        if let Some(snapshot) = payload.snapshot.take() {
-            follower.install_snapshot(snapshot)?;
+        if let Some(snapshot) = payload.snapshot {
+            runtime.install_snapshot(snapshot)?;
             runtime.reset_or_start_countdown();
             state.reset();
-            return Ok(CatchUpOutcome::Continue);
-        }
-
-        if payload.success {
-            let outcome = apply_success(runtime, follower, position, payload)?;
+            Ok(CatchUpOutcome::Continue)
+        } else if payload.success {
             state.probe = None;
-            return Ok(outcome);
+            apply_success(runtime, position, payload)
+        } else {
+            apply_conflict(runtime, &payload, state)
         }
-
-        apply_conflict(runtime, &payload, state)
     }
 }
 
 fn apply_success(
     runtime: &Arc<NodeRuntime>,
-    follower: &State<Follower>,
     (prev_index, prev_term): LogPosition,
     payload: LogReplicationResponse,
 ) -> Result<CatchUpOutcome, SupervisorError> {
-    let outcome = runtime
-        .log
-        .append_entries(prev_index, prev_term, payload.entries);
+    let command_log = runtime.context().log.as_ref();
+    let outcome = command_log.append_entries(prev_index, prev_term, payload.entries);
     let last_matched = match outcome {
         AppendOutcome::Accepted { last_matched_index } => last_matched_index,
         AppendOutcome::Rejected {
@@ -201,16 +209,14 @@ fn apply_success(
             });
         }
     };
-    runtime
-        .log
-        .advance_commit(payload.leader_commit.min(last_matched));
-    if payload.leader_last_index < runtime.log.last_index() {
-        runtime.log.truncate_after(payload.leader_last_index)?;
+    command_log.advance_commit(payload.leader_commit.min(last_matched));
+    if payload.leader_last_index < command_log.last_index() {
+        command_log.truncate_after(payload.leader_last_index)?;
     }
-    follower.apply_committed()?;
+    runtime.apply_committed()?;
     runtime.reset_or_start_countdown();
-    let caught_up = runtime.log.last_index() == payload.leader_last_index
-        && runtime.log.last_term() == payload.leader_last_term;
+    let caught_up = command_log.last_index() == payload.leader_last_index
+        && command_log.last_term() == payload.leader_last_term;
     Ok(if caught_up {
         CatchUpOutcome::Done
     } else {
@@ -223,8 +229,9 @@ fn apply_conflict(
     payload: &LogReplicationResponse,
     state: &mut CatchUpState,
 ) -> Result<CatchUpOutcome, SupervisorError> {
-    let local_last = runtime.log.last_index();
-    let commit = runtime.log.commit_index();
+    let command_log = runtime.context().log.as_ref();
+    let local_last = command_log.last_index();
+    let commit = command_log.commit_index();
     if payload.leader_last_index < local_last {
         if payload.leader_last_index < commit {
             return Err(LogError::CommittedTruncation {
@@ -233,7 +240,7 @@ fn apply_conflict(
             }
             .into());
         }
-        runtime.log.truncate_after(payload.leader_last_index)?;
+        command_log.truncate_after(payload.leader_last_index)?;
         state.reset();
         return Ok(CatchUpOutcome::Continue);
     }
@@ -249,21 +256,11 @@ fn apply_conflict(
         }
         .into());
     }
-    let next_term = runtime
-        .log
+    let next_term = command_log
         .term_at(next_index)
         .ok_or(NodeStateError::MissingLogEntry { index: next_index })?;
     state.probe = Some((next_index, next_term));
     Ok(CatchUpOutcome::Continue)
-}
-
-fn log_version(log: &dyn CommandLog) -> (LogIndex, Term, LogIndex) {
-    let last_index = log.last_index();
-    let last_term = log.last_term();
-    let snapshot_index = log
-        .snapshot()
-        .map_or_default(|snapshot| snapshot.last_included_index);
-    (last_index, last_term, snapshot_index)
 }
 
 #[async_trait]
@@ -293,4 +290,13 @@ impl Job for LogReplicationJob {
     fn trigger(&self) -> Trigger {
         Trigger::Once
     }
+}
+
+fn log_version(log: &dyn CommandLog) -> (LogIndex, Term, LogIndex) {
+    let last_index = log.last_index();
+    let last_term = log.last_term();
+    let snapshot_index = log
+        .snapshot()
+        .map_or_default(|snapshot| snapshot.last_included_index);
+    (last_index, last_term, snapshot_index)
 }

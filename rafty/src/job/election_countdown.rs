@@ -36,12 +36,12 @@ impl ElectionCountdownJob {
         // Take the write lock before the transition lock: the no-op append
         // needs the same write serialization as a client write, and the
         // documented lock order is `writes -> transition -> apply`.
-        let write_node = runtime.load();
-        let _write = write_node.lock_leader_writes().await;
+        let _write = runtime.lock_leader_writes().await;
         if !context.is_current() {
             return ElectionOutcome::NotFollower;
         }
-        let _guard = runtime.transition.lock().await;
+        let transition = Arc::clone(runtime.transition());
+        let _guard = transition.lock().await;
         if !context.is_current() {
             return ElectionOutcome::NotFollower;
         }
@@ -51,31 +51,57 @@ impl ElectionCountdownJob {
         };
         let follower = follower.clone();
 
-        runtime
-            .stop_jobs(&[JobKey::HeartbeatPooling, JobKey::LogReplication])
-            .await;
-
         let candidate = follower.into_candidate();
         runtime
-            .node
-            .store(Arc::new(Node::Candidate(candidate.clone())));
+            .commit_role_locked(
+                Node::Candidate(candidate.clone()),
+                &_guard,
+                Some(JobKey::ElectionCountdown),
+            )
+            .await;
 
-        let outcome = candidate.start_election_observed(&_write).await;
+        let outcome = runtime.run_election_attempt(&candidate, &_write).await;
         match outcome.state {
             Ok(leader) => {
-                if let Err(error) = leader.apply_committed() {
+                if let Err(error) = runtime.apply_committed() {
                     warn!("[election] unable to apply committed prefix: {error}");
                 }
-                runtime.node.store(Arc::new(Node::Leader(leader)));
-                runtime.start_heartbeat();
-                runtime.ensure_snapshot_job();
+                runtime
+                    .commit_role_locked(
+                        Node::Leader(leader),
+                        &_guard,
+                        Some(JobKey::ElectionCountdown),
+                    )
+                    .await;
                 ElectionOutcome::Won
             }
             Err(follower) => {
                 if let Some(response_term) = outcome.highest_response_term {
-                    follower.raise_term(response_term);
+                    let applied = runtime
+                        .apply_higher_term_locked(
+                            response_term,
+                            &_guard,
+                            Some(JobKey::ElectionCountdown),
+                        )
+                        .await;
+                    if !applied {
+                        runtime
+                            .commit_role_locked(
+                                Node::Follower(follower),
+                                &_guard,
+                                Some(JobKey::ElectionCountdown),
+                            )
+                            .await;
+                    }
+                } else {
+                    runtime
+                        .commit_role_locked(
+                            Node::Follower(follower),
+                            &_guard,
+                            Some(JobKey::ElectionCountdown),
+                        )
+                        .await;
                 }
-                runtime.commit_follower(follower, &_guard);
                 ElectionOutcome::Lost
             }
         }

@@ -1,8 +1,12 @@
 //! Inbound node operations and explicit transitions.
+//!
+//! `NodeSupervisor` owns the orchestration of inbound vote, heartbeat, append,
+//! and log-request handling, as well as explicit role transitions. The shared
+//! handles, locks, and message-application operations live in the crate-private
+//! `NodeRuntime`; built-in jobs own their own bounded workflows.
 
 use crate::job::registry::JobRegistry;
 use crate::job::runtime::NodeRuntime;
-use crate::job::snapshot::SnapshotJob;
 use crate::log::{CommandLog, LogError};
 use crate::node_state::{Node, NodeId, NodeStateError, State, states::Follower};
 use crate::remote_node::ClusterClient;
@@ -19,7 +23,7 @@ use std::range::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -52,21 +56,6 @@ impl Default for NodeConfig {
     }
 }
 
-enum AppendEntriesPath {
-    Follower {
-        changed: bool,
-        stale_term: bool,
-        leader_is_sender: bool,
-    },
-    StepDown,
-}
-
-struct AppendEntriesOutcome {
-    follower: State<Follower>,
-    response: ClusterMessage<AppendEntriesResponse>,
-    path: AppendEntriesPath,
-}
-
 /// A failure in a supervised state transition or inbound RPC.
 #[derive(Debug, Error)]
 pub enum SupervisorError {
@@ -88,7 +77,11 @@ pub enum SupervisorError {
     Log(#[from] LogError),
 }
 
-/// Handles inbound RPCs and explicit transitions.
+/// The public boundary for inbound RPCs, explicit transitions, and snapshots.
+///
+/// The supervisor orchestrates an operation using the shared handles and
+/// message-application operations on the crate-private `NodeRuntime`, and
+/// commits the resulting role through the runtime's single reconciliation path.
 #[derive(Debug)]
 pub struct NodeSupervisor {
     runtime: Arc<NodeRuntime>,
@@ -96,6 +89,25 @@ pub struct NodeSupervisor {
 
 impl NodeSupervisor {
     /// Creates a supervisor for `node`.
+    ///
+    /// The state stored in `node` must have been built with the same
+    /// `cluster_nodes` and `log` handles passed here (the supervisor verifies
+    /// this). The supervisor binds the one shared runtime context to the
+    /// states already stored in the handle; every state derived from this node
+    /// then reaches the same owner. The attachment is one-shot for the node's
+    /// lifetime: a second supervisor for the same node panics, even after the
+    /// first supervisor is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a supervisor has already been attached to the node, or when
+    /// the supplied cluster client/log are not the handles the state was built
+    /// with.
+
+    // FIXME Every new function should accept only the parameters of type,
+    // defined in struct, wrapped in Arc. It's DI container's responsibility
+    // to ensure that all dependencies are supplied properly, not the struct
+    // itself.
     pub fn new(
         node: Arc<ArcSwap<Node>>,
         jobs: Arc<JobRegistry>,
@@ -104,15 +116,17 @@ impl NodeSupervisor {
         log: Arc<dyn CommandLog>,
         transition: Arc<Mutex<Transition>>,
     ) -> Arc<Self> {
-        let runtime = Arc::new(NodeRuntime {
-            node,
-            job_registry: jobs,
-            config,
-            cluster_nodes,
-            log,
-            transition,
-        });
-        runtime.node.load().attach_runtime(Arc::downgrade(&runtime));
+        let loaded = node.load_full();
+        let context = Arc::clone(loaded.context());
+        assert!(
+            Arc::ptr_eq(&context.cluster_nodes, &cluster_nodes),
+            "NodeSupervisor::new must receive the same ClusterClient the state was built with"
+        );
+        assert!(
+            Arc::ptr_eq(&context.log, &log),
+            "NodeSupervisor::new must receive the same CommandLog the state was built with"
+        );
+        let runtime = NodeRuntime::attach(context, node, jobs, config, transition);
         Arc::new(Self { runtime })
     }
 
@@ -122,32 +136,32 @@ impl NodeSupervisor {
 
     /// Starts the jobs for the current role.
     pub async fn start(&self) -> Result<(), SupervisorError> {
-        self.runtime.start_jobs().await;
+        self.runtime.start().await;
         Ok(())
     }
 
     /// Steps down to a follower of `leader_id`.
     pub async fn step_down(&self, leader_id: NodeId) -> Result<(), SupervisorError> {
-        let _guard = self.runtime.transition.lock().await;
+        let transition = Arc::clone(self.runtime.transition());
+        let _guard = transition.lock().await;
         let current = self.load();
-
-        match &*current {
+        let follower = match &*current {
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
                 follower.set_leader(leader_id);
-                self.runtime.commit_follower(follower, &_guard);
+                follower
             }
-            Node::Candidate(candidate) => {
-                let follower = candidate.clone().into_follower(leader_id);
-                self.runtime.install_follower(follower, &_guard).await;
-            }
+            Node::Candidate(candidate) => candidate.clone().into_follower(leader_id),
             Node::Leader(leader) => {
                 let next_term = Self::next_term(leader.term());
                 let follower = leader.clone().into_follower(leader_id);
-                follower.raise_term(next_term);
-                self.runtime.install_follower(follower, &_guard).await;
+                self.runtime.raise_term(next_term);
+                follower
             }
-        }
+        };
+        self.runtime
+            .commit_role_locked(Node::Follower(follower), &_guard, None)
+            .await;
         Ok(())
     }
 
@@ -156,28 +170,29 @@ impl NodeSupervisor {
         &self,
         request: ClusterMessage<VoteRequest>,
     ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
-        let _guard = self.runtime.transition.lock().await;
+        let transition = Arc::clone(self.runtime.transition());
+        let _guard = transition.lock().await;
         let node = self.load();
         let request_term = request.metadata.term;
 
         match &*node {
             Node::Follower(follower) => Ok(follower.process_vote(request)?),
             Node::Candidate(candidate) if request_term > candidate.term() => {
-                self.process_vote_after_step_down(
-                    candidate.clone().into_follower_without_leader(),
-                    request,
-                    &_guard,
-                )
-                .await
+                let follower = candidate.clone().into_follower_without_leader();
+                let response = follower.process_vote(request)?;
+                self.runtime
+                    .commit_role_locked(Node::Follower(follower), &_guard, None)
+                    .await;
+                Ok(response)
             }
             Node::Candidate(candidate) => Ok(candidate.process_vote(request)?),
             Node::Leader(leader) if request_term > leader.term() => {
-                self.process_vote_after_step_down(
-                    leader.clone().into_follower_without_leader(),
-                    request,
-                    &_guard,
-                )
-                .await
+                let follower = leader.clone().into_follower_without_leader();
+                let response = follower.process_vote(request)?;
+                self.runtime
+                    .commit_role_locked(Node::Follower(follower), &_guard, None)
+                    .await;
+                Ok(response)
             }
             Node::Leader(leader) => Ok(ClusterMessage::new(
                 leader.node_id().clone(),
@@ -185,17 +200,6 @@ impl NodeSupervisor {
                 VoteResponse { voted: false },
             )),
         }
-    }
-
-    async fn process_vote_after_step_down(
-        &self,
-        follower: State<Follower>,
-        request: ClusterMessage<VoteRequest>,
-        _guard: &MutexGuard<'_, Transition>,
-    ) -> Result<ClusterMessage<VoteResponse>, SupervisorError> {
-        let response = follower.process_vote(request)?;
-        self.runtime.install_follower(follower, _guard).await;
-        Ok(response)
     }
 
     /// Handles an inbound heartbeat.
@@ -221,7 +225,8 @@ impl NodeSupervisor {
         &self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), SupervisorError> {
-        let _guard = self.runtime.transition.lock().await;
+        let transition = Arc::clone(self.runtime.transition());
+        let _guard = transition.lock().await;
         let node = self.load();
         Self::reject_stale(&node, &request.metadata)?;
         let Metadata {
@@ -240,11 +245,13 @@ impl NodeSupervisor {
                 let changed = updated.term() != before_term
                     || updated.leader_id().as_ref() != before_leader.as_ref();
                 if changed {
-                    self.runtime.commit_follower(updated, &_guard);
+                    self.runtime
+                        .commit_role_locked(Node::Follower(updated), &_guard, None)
+                        .await;
                 } else if !stale_term {
                     self.runtime.reset_or_start_countdown();
-                    let mismatch = self.runtime.log.last_index() != request.last_index
-                        || self.runtime.log.last_term() != request.last_term;
+                    let mismatch = self.runtime.context().log.last_index() != request.last_index
+                        || self.runtime.context().log.last_term() != request.last_term;
                     if mismatch {
                         self.runtime.start_replication_if_idle(&updated);
                     }
@@ -255,14 +262,18 @@ impl NodeSupervisor {
             Node::Candidate(candidate) => candidate.clone().into_follower(sender),
             Node::Leader(leader) if request_term == leader.term() => {
                 let follower = leader.clone().into_follower_without_leader();
-                follower.raise_term(Self::next_term(request_term));
-                self.runtime.install_follower(follower, &_guard).await;
+                self.runtime.raise_term(Self::next_term(request_term));
+                self.runtime
+                    .commit_role_locked(Node::Follower(follower), &_guard, None)
+                    .await;
                 return Ok(());
             }
             Node::Leader(leader) => leader.clone().into_follower(sender),
         };
         let outcome = follower.process_heartbeat(request);
-        self.runtime.install_follower(follower, &_guard).await;
+        self.runtime
+            .commit_role_locked(Node::Follower(follower), &_guard, None)
+            .await;
         Ok(outcome?)
     }
 
@@ -271,7 +282,8 @@ impl NodeSupervisor {
         &self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> ClusterMessage<AppendEntriesResponse> {
-        let _guard = self.runtime.transition.lock().await;
+        let transition = Arc::clone(self.runtime.transition());
+        let _guard = transition.lock().await;
         let node = self.load();
         let local_id = node.node_id().clone();
         let local_term = node.term();
@@ -279,58 +291,26 @@ impl NodeSupervisor {
             return ClusterMessage::new(local_id, local_term, AppendEntriesResponse::default());
         }
 
-        let AppendEntriesOutcome {
-            follower,
-            response,
-            path,
-        } = self.process_append_entries_request(&node, request, &_guard);
-        match path {
-            AppendEntriesPath::Follower {
-                changed,
-                stale_term,
-                leader_is_sender,
-            } => {
-                if changed {
-                    self.runtime.commit_follower(follower, &_guard);
-                } else if !stale_term {
-                    self.runtime.reset_or_start_countdown();
-                    if !response.success && leader_is_sender {
-                        self.runtime.start_replication_if_idle(&follower);
-                    }
-                }
-            }
-            AppendEntriesPath::StepDown => {
-                self.runtime.install_follower(follower, &_guard).await;
-            }
-        }
-        response
-    }
-
-    fn process_append_entries_request(
-        &self,
-        node: &Node,
-        request: ClusterMessage<AppendEntriesRequest>,
-        _guard: &MutexGuard<'_, Transition>,
-    ) -> AppendEntriesOutcome {
         let sender = request.metadata.node_id.clone();
         let request_term = request.metadata.term;
-        if let Node::Leader(leader) = node
+
+        if let Node::Leader(leader) = &*node
             && request_term == leader.term()
         {
             let follower = leader.clone().into_follower_without_leader();
-            follower.raise_term(Self::next_term(request_term));
+            self.runtime.raise_term(Self::next_term(request_term));
             let response = ClusterMessage::new(
                 follower.node_id().clone(),
                 follower.term(),
                 AppendEntriesResponse::default(),
             );
-            return AppendEntriesOutcome {
-                follower,
-                response,
-                path: AppendEntriesPath::StepDown,
-            };
+            self.runtime
+                .commit_role_locked(Node::Follower(follower), &_guard, None)
+                .await;
+            return response;
         }
-        let (mut follower, before) = match node {
+
+        let (mut follower, before) = match &*node {
             Node::Follower(follower) => (
                 follower.clone(),
                 Some((follower.term(), follower.leader_id().cloned())),
@@ -355,20 +335,29 @@ impl NodeSupervisor {
                 )
             }
         };
-        let path = match before {
-            Some((before_term, before_leader)) => AppendEntriesPath::Follower {
-                changed: follower.term() != before_term
-                    || follower.leader_id() != before_leader.as_ref(),
-                stale_term,
-                leader_is_sender: follower.leader_id() == Some(&sender),
-            },
-            None => AppendEntriesPath::StepDown,
-        };
-        AppendEntriesOutcome {
-            follower,
-            response,
-            path,
+
+        match before {
+            Some((before_term, before_leader)) => {
+                let changed = follower.term() != before_term
+                    || follower.leader_id() != before_leader.as_ref();
+                if changed {
+                    self.runtime
+                        .commit_role_locked(Node::Follower(follower), &_guard, None)
+                        .await;
+                } else if !stale_term {
+                    self.runtime.reset_or_start_countdown();
+                    if !response.success && follower.leader_id() == Some(&sender) {
+                        self.runtime.start_replication_if_idle(&follower);
+                    }
+                }
+            }
+            None => {
+                self.runtime
+                    .commit_role_locked(Node::Follower(follower), &_guard, None)
+                    .await;
+            }
         }
+        response
     }
 
     /// Serves a follower catch-up request.
@@ -376,35 +365,33 @@ impl NodeSupervisor {
         &self,
         request: ClusterMessage<LogReplicationRequest>,
     ) -> ClusterMessage<LogReplicationResponse> {
-        let _guard = self.runtime.transition.lock().await;
+        let transition = Arc::clone(self.runtime.transition());
+        let _guard = transition.lock().await;
         let node = self.load();
         let local_id = node.node_id().clone();
         let local_term = node.term();
         let request_term = request.metadata.term;
 
         if request_term < local_term {
-            return self.log_failure_response(local_id, local_term, &_guard);
+            return self.log_failure_response(local_id, local_term);
         }
 
         if request_term > local_term {
             let follower = match &*node {
                 Node::Follower(follower) => {
                     let raised = follower.clone();
-                    raised.raise_term(request_term);
+                    self.runtime.raise_term(request_term);
                     self.runtime.reset_or_start_countdown();
-                    return self.log_failure_response(
-                        raised.node_id().clone(),
-                        raised.term(),
-                        &_guard,
-                    );
+                    return self.log_failure_response(raised.node_id().clone(), raised.term());
                 }
                 Node::Candidate(candidate) => candidate.clone().into_follower_without_leader(),
                 Node::Leader(leader) => leader.clone().into_follower_without_leader(),
             };
-            follower.raise_term(request_term);
-            let response =
-                self.log_failure_response(follower.node_id().clone(), follower.term(), &_guard);
-            self.runtime.install_follower(follower, &_guard).await;
+            self.runtime.raise_term(request_term);
+            let response = self.log_failure_response(follower.node_id().clone(), follower.term());
+            self.runtime
+                .commit_role_locked(Node::Follower(follower), &_guard, None)
+                .await;
             return response;
         }
 
@@ -412,9 +399,9 @@ impl NodeSupervisor {
             Node::Leader(leader) => ClusterMessage::new(
                 leader.node_id().clone(),
                 leader.term(),
-                leader.serve_log_request(&request.payload),
+                self.runtime.serve_log_request(&request.payload),
             ),
-            _ => self.log_failure_response(local_id, local_term, &_guard),
+            _ => self.log_failure_response(local_id, local_term),
         }
     }
 
@@ -422,7 +409,6 @@ impl NodeSupervisor {
         &self,
         node_id: NodeId,
         term: Term,
-        _guard: &MutexGuard<'_, Transition>,
     ) -> ClusterMessage<LogReplicationResponse> {
         ClusterMessage::new(
             node_id,
@@ -430,11 +416,11 @@ impl NodeSupervisor {
             LogReplicationResponse {
                 success: false,
                 entries: Vec::new(),
-                leader_commit: self.runtime.log.commit_index(),
+                leader_commit: self.runtime.context().log.commit_index(),
                 conflict_index: None,
                 conflict_term: None,
-                leader_last_index: self.runtime.log.last_index(),
-                leader_last_term: self.runtime.log.last_term(),
+                leader_last_index: self.runtime.context().log.last_index(),
+                leader_last_term: self.runtime.context().log.last_term(),
                 snapshot: None,
             },
         )
@@ -442,17 +428,13 @@ impl NodeSupervisor {
 
     /// Takes a snapshot at the current applied index.
     pub fn snapshot(&self) -> Result<Option<LogIndex>, SupervisorError> {
-        let node = self.load();
-        Ok(node.take_snapshot(None)?)
+        Ok(self.runtime.take_snapshot(None)?)
     }
 
     /// Takes a snapshot when the configured threshold is reached.
     pub fn maybe_snapshot(&self) -> Result<Option<LogIndex>, SupervisorError> {
-        let threshold = self.runtime.config.snapshot_threshold;
-        Ok(SnapshotJob::maybe_snapshot(
-            &self.runtime.load(),
-            threshold,
-        )?)
+        let threshold = self.runtime.config().snapshot_threshold;
+        Ok(self.runtime.take_snapshot(Some(threshold))?)
     }
 
     fn heartbeat_is_steady(
@@ -462,12 +444,12 @@ impl NodeSupervisor {
     ) -> bool {
         request.metadata.term == follower.term()
             && follower.leader_id() == Some(&request.metadata.node_id)
-            && self.runtime.log.last_index() == request.last_index
-            && self.runtime.log.last_term() == request.last_term
+            && self.runtime.context().log.last_index() == request.last_index
+            && self.runtime.context().log.last_term() == request.last_term
             && {
-                let commit = self.runtime.log.commit_index();
+                let commit = self.runtime.context().log.commit_index();
                 request.commit_index.min(request.last_index) <= commit
-                    && self.runtime.log.last_applied() >= commit
+                    && self.runtime.context().log.last_applied() >= commit
             }
     }
 

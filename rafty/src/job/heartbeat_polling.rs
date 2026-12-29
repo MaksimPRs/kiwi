@@ -1,3 +1,5 @@
+//! Leader heartbeat polling.
+
 use crate::job::registry::{Control, Job, JobContext, JobKey, Trigger};
 use crate::job::runtime::NodeRuntime;
 use crate::node_state::Node;
@@ -33,12 +35,12 @@ impl Job for HeartbeatPollingJob {
         };
         // Retry transport failures on the next tick. A higher response term is
         // still observed when the transport call itself failed.
-        let (_result, highest_response_term) = leader.send_heartbeat_observed().await;
+        let (_result, highest_response_term) = runtime.send_heartbeat_observed(leader).await;
         if !context.is_current() {
             return Control::Done;
         }
         if let Some(response_term) = highest_response_term {
-            let _guard = runtime.transition.lock().await;
+            let _guard = runtime.transition().lock().await;
             if !context.is_current() {
                 return Control::Done;
             }

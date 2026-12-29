@@ -38,9 +38,9 @@ flowchart LR
 
     subgraph Core["rafty"]
         Supervisor["NodeSupervisor<br/>role transitions · inbound RPCs · snapshots"]
-        Runtime["NodeRuntime<br/>shared handles · transition lock"]
+        Runtime["NodeRuntime<br/>shared handles · locks · consensus operations · role commits"]
         Handle["Shared node handle<br/>ArcSwap Node"]
-        State["Typed state<br/>Follower / Candidate / Leader"]
+        State["Typed role value<br/>Follower / Candidate / Leader"]
         Log["CommandLog trait<br/>indexed entries · commit/apply · snapshot"]
         Store["Storage trait<br/>apply · get · snapshot/restore"]
         Jobs["JobRegistry"]
@@ -54,44 +54,34 @@ flowchart LR
 
     Caller -->|"match on Node role"| Handle
     Caller -->|"heartbeat · vote · append · log request · snapshot"| Supervisor
-    Supervisor -->|"inbound RPCs · explicit transitions"| Handle
-    Supervisor -->|"start/stop role jobs"| Jobs
-    Supervisor -->|"shared handles · transition lock"| Runtime
+    Supervisor -->|"orchestrate operations · commit roles"| Runtime
     Handle --> State
-    State --> Log
-    State --> Store
-    State --> Cluster
+    State -->|"operation facades"| Runtime
+    Runtime --> Handle
+    Runtime --> Log
+    Runtime --> Store
+    Runtime --> Cluster
+    Runtime -->|"start/stop role jobs"| Jobs
     Jobs --> Election
     Jobs --> Heartbeat
     Jobs --> Replication
     Jobs --> Snapshot
-    Runtime --> Handle
-    Runtime --> Log
-    Runtime --> Cluster
-    Election -->|"election transitions"| Handle
-    Election -->|"starts heartbeat"| Heartbeat
-    Election -->|"ensures snapshot"| Snapshot
-    Heartbeat -->|"reads leader · sends heartbeat"| Handle
-    Snapshot -->|"thresholded snapshot"| Handle
+    Election -->|"election attempts · role commits"| Runtime
+    Heartbeat -->|"sends heartbeat · higher-term commit"| Runtime
+    Replication -->|"catch-up · local apply"| Runtime
+    Snapshot -->|"thresholded snapshot"| Runtime
     Cluster --> Remote
     Remote --> Peers["Peer RPC clients<br/>Candidate / Follower / Leader"]
-    Replication -->|"reads log · commits/applies"| Log
-    Replication -->|"asks for log"| Cluster
 ```
 
 ### Roles and typed states
 
-`State<S>` carries:
-
-- the node identity;
-- the cluster client;
-- the log (and its commit/apply/snapshot metadata);
-- the storage;
-- the current term;
-- and the shared apply and leader-write serialization primitives.
-
-It carries no job machinery: no job registry, no `NodeConfig`, and no method that starts a job.
-Which job runs belongs to `NodeSupervisor`.
+`State<S>` is the typed role value. It holds the role marker and its role-owned data (the
+follower's recorded leader and the leader's elected term) plus one `NodeContext` shared by every
+state derived from the node. The context holds the node identity, term, cluster client, log,
+storage, and shared apply and leader-write locks; it lives with the crate-private `NodeRuntime`.
+`State` carries no job machinery: no job registry, no `NodeConfig`, and no method that starts a
+job. Its public operation methods are facades for the runtime's shared consensus operations.
 
 `S` is one of the sealed marker types `Follower`, `Candidate`, or `Leader`.
 Only operations that make sense in that role are implemented, so the compiler prevents, for
@@ -136,32 +126,35 @@ stateDiagram-v2
 ```
 
 A node is always constructed as a `Follower`; the other states are reached through transitions.
-The transition consumes `self` and returns the next typed state, reusing the same `node_id`, shared
-`term`, `log`, `storage`, and `cluster client`.
+The transition consumes `self` and returns the next typed state, reusing the same `NodeContext`
+and therefore the same identity, term, log, storage, cluster client, and locks.
 
 `State::into_*` is a pure value conversion. A transition becomes visible only when its writer
 commits it to the `ArcSwap` under the shared transition lock. Inbound operations and explicit
-transitions are handled by `NodeSupervisor`; the built-in jobs own their own transitions, including
-the election attempt. The writer stops the jobs of the old role before committing the new state
-and starts the new role's jobs after it. Stale states (clones taken before the commit) can still be
-converted, but they cannot rewrite the job set. Every leader demotion advances the shared term:
-`step_down`, an equal-term leader message, and a higher-term message each raise it. An in-flight
-leader write therefore fails its term check and cannot commit after the demotion.
+transitions are orchestrated by `NodeSupervisor`; the built-in jobs own their election, heartbeat,
+and catch-up workflows. Both use the runtime's single role-commit path, which stops the jobs of
+the role being left before storing the new state, starts the new role's jobs after it, and keeps
+the snapshot job. Every leader demotion advances the shared term: `step_down`, an equal-term
+leader message, and a higher-term message each raise it. An in-flight leader write therefore
+fails its term check and cannot commit after the demotion.
 
-Outbound RPC responses with a higher term also drive a transition. The states derived from one node
-share a control binding that `NodeSupervisor::new` attaches to the runtime. `State<Leader>::push`,
-`send_heartbeat`, the configuration operations, and `State<Candidate>::start_election` observe the
-highest response term; when it is above the installed node's term, the runtime takes the shared
-transition lock, re-checks the installed role and term, and installs a leaderless follower at the
-reported term (a follower only raises its term). A stale response, or a response whose term is
-lower or equal to the local term, has no effect. A response that arrives after a prompt quorum
-return is retained by a bounded background observer task and reaches the same runtime transition;
-that transition re-checks the installed term under the lock, so a stale late response does not
-create a second transition. A standalone state without a bound supervisor has no installed node to
-replace and only raises the shared term.
+Outbound RPC responses with a higher term also drive a transition. Every state from one node points
+at the same `NodeContext`; `NodeSupervisor::new` establishes one one-shot attachment from that
+context to the runtime. `State<Leader>::push`, `send_heartbeat`, the configuration operations, and
+`State<Candidate>::start_election` observe the highest response term; when it is above the
+installed node's term, the runtime takes the shared transition lock, re-checks the installed role
+and term, and installs a leaderless follower at the reported term (a follower only raises its
+term). A stale response, or a response whose term is lower or equal to the local term, has no
+effect. A response that arrives after a prompt quorum return is retained by a bounded background
+observer task and reaches the same runtime transition; that transition re-checks the installed
+term under the lock, so a stale late response does not create a second transition. A standalone
+state without an attached runtime has no installed node to replace and only raises the shared
+term. Constructing a second supervisor for the same node panics; the attachment lasts for the
+node's lifetime.
 
 Role changes and writes to the shared node are serialized by one transition mutex.
-`NodeSupervisor` and the built-in jobs share it through the crate-private `NodeRuntime`.
+`NodeSupervisor` and the built-in jobs use the crate-private `NodeRuntime`'s shared context and
+operations.
 Every mutex has a named payload type: the public `Transition` marker for node transitions,
 and domain-specific marker or state structs for the other locks.
 Helpers that require one of these locks to be held already receive its guard by reference,
@@ -186,8 +179,8 @@ a higher response term, so that path nests `writes -> transition -> apply`. The 
 takes the leader-write mutex before the transition lock and holds both across its election and
 no-op append, so that path has the same `writes -> transition -> apply` order; no path acquires the
 write mutex while holding the transition lock. A higher term returned by the no-op append while
-that job holds the transition lock is carried in `ElectionOutcome` and applied to the returned
-follower by the job, not observed by re-locking the runtime. No path takes
+that job holds the transition lock is handled by the runtime's already-locked higher-term rule;
+the job does not retake the transition lock. No path takes
 `transition` while holding `apply`, a job-registry guard, or a log/storage guard. Shared-term
 updates also take `apply`, so a demotion cannot land between a leader write's term check and its
 append or commit. A `DashMap` or `ArcSwap` guard is never held across a network await:
@@ -247,8 +240,9 @@ commit is now a log index.
 
 ### Terms and elections
 
-The term is an `Arc<AtomicU64>` shared by every state derived from the same node, so advancing it
-through one handle is immediately visible through the others. It starts at zero.
+The term is an `Arc<AtomicU64>` in the node's shared `NodeContext`, so advancing it through one
+state-derived operation is immediately visible everywhere else the node is observed. It starts at
+zero.
 
 An election works as follows:
 
@@ -273,9 +267,10 @@ An election works as follows:
   a higher term arrives while the replies are in flight, that term is adopted and the pending
   replies for the old term are dropped, so a candidate cannot win an election it no longer holds.
 - A vote reply whose metadata term is higher than the campaign term also feeds the response path: the
-  candidate raises its shared term and does not install a leader, and the election job commits the
-  returned leaderless follower under the transition lock. A lower or equal reply term changes
-  nothing beyond the existing vote predicate.
+  candidate or leader becomes a leaderless follower at the reported term, while a follower only
+  raises its term. The election countdown applies that rule through the runtime without retaking
+  the transition lock it already holds, then commits the returned follower instead of a leader. A
+  lower or equal reply term changes nothing beyond the existing vote predicate.
 - A won quorum is re-checked against the term the election started in before the leader state is
   installed. The no-op replication repeats the same term check after the quorum reply. If the node
   adopted a higher term in the meantime, the win is discarded and the candidate steps back to a
@@ -300,41 +295,39 @@ sequenceDiagram
     autonumber
     participant Timer as ElectionCountdownJob
     participant Runtime as NodeRuntime
-    participant Handle as Node handle
-    participant Candidate as Candidate state
     participant Cluster as ClusterClient
     participant Peers as Remote peers
 
-    Timer->>Runtime: lock transition
-    Timer->>Handle: commit Candidate
-    Timer->>Candidate: start_election()
-    Candidate->>Candidate: term += 1
-    Candidate->>Cluster: ask_for_vote(VoteRequest { last_index, last_term })
+    Timer->>Runtime: lock writes, then transition
+    Timer->>Runtime: commit Candidate
+    Timer->>Runtime: run one election attempt
+    Runtime->>Runtime: term += 1
+    Runtime->>Cluster: ask_for_vote(VoteRequest { last_index, last_term })
     Cluster->>Peers: broadcast with per-call timeout
     Peers-->>Cluster: VoteResponse
-    Cluster-->>Candidate: quorum reached or error
+    Cluster-->>Runtime: quorum reached or error
     opt won in the current term
-        Candidate->>Cluster: append_entries(Command::Noop, elected term)
+        Runtime->>Cluster: append_entries(Command::Noop, elected term)
         Cluster->>Peers: normal append quorum
         Peers-->>Cluster: AppendEntriesResponse
-        Cluster-->>Candidate: commit no-op or leave it uncommitted
+        Cluster-->>Runtime: commit no-op or leave it uncommitted
     end
-    Candidate-->>Timer: leader or recovered follower
+    Runtime-->>Timer: leader or recovered follower
     alt quorum reached
-        Timer->>Handle: commit Leader
-        Timer->>Runtime: start HeartbeatPollingJob
+        Timer->>Runtime: commit Leader and reconcile role jobs
         Timer-->>Timer: Control::Done
     else rejected or timed out
-        Timer->>Handle: commit Follower
+        Timer->>Runtime: commit Follower and reconcile role jobs
         Timer-->>Timer: Control::Continue (same run)
     end
 ```
 
 The timeout that triggers an election is owned by `ElectionCountdownJob`, not by the state
 machine. Its delay is redrawn from a range on every reset (`AfterQuiet` trigger), which is how
-split votes are reduced. When the timeout fires, the job locks the transition mutex, installs and
-runs the candidate itself, and commits either the leader or recovered follower. The supervisor
-does not run elections on the job's behalf.
+split votes are reduced. When the timeout fires, the job takes the leader-write mutex and then the
+transition mutex, asks the runtime to commit the candidate, runs one bounded election attempt, and
+commits either the leader or recovered follower. The supervisor does not run elections on the
+job's behalf; this orchestration remains in `ElectionCountdownJob`.
 
 ### Heartbeats, replication and commit propagation
 
@@ -351,10 +344,10 @@ rules, then decides what to do:
   sender and resets its countdown. A leader receiving a newer-term heartbeat steps down to a
   follower following the sender. A leader receiving an equal-term heartbeat steps down to a
   leaderless follower at the next term and ignores the heartbeat.
-- A leader whose heartbeat response carries a higher term stops the heartbeat polling job (or, when
-  the polling job itself observed it, excludes its own key and returns `Control::Done`), raises
-  the shared term to the reported value, and installs a leaderless follower through the runtime.
-  A lower or equal heartbeat response term leaves the leader untouched.
+- A leader whose heartbeat response carries a higher term installs a leaderless follower at that
+  term through the runtime. When the polling job itself observed the response, the role commit
+  skips that job's key and the job returns `Control::Done`; transitions from other paths still
+  stop it as usual. A lower or equal heartbeat response term leaves the leader untouched.
 - `State<Follower>::process_heartbeat` merges the term upwards and records the sender as leader.
   For a follower or candidate, any non-stale leader message (request term at least the local term)
   records the sender as the leader for the current term, replacing an older or same-term recorded
@@ -392,11 +385,11 @@ and a later leader may truncate it. The first client write on such a leader norm
 the no-op, not at index 1. The countdown job takes the leader-write mutex before the transition
 lock and holds both across its no-op, so the append uses the normal write order. A higher term
 reported by that append before it returns is not observed by re-locking the held transition: the
-election outcome carries it, and the job raises the returned follower and commits it instead of
-installing a leader. If the shared term moved on while the no-op was in flight, its term fence
-discards the win. A response that arrives after a prompt quorum return is still reported by the
-background observer, so an election that returned success can still step down before or after the
-leader is installed.
+election attempt carries it back to the job, which invokes the runtime's already-locked higher-term
+rule and commits the returned follower instead of installing a leader. If the shared term moved on
+while the no-op was in flight, its term fence discards the win. A response that arrives after a
+prompt quorum return is still reported by the background observer, so an election that returned
+success can still step down before or after the leader is installed.
 
 A follower does not accept client writes into its log; `State<Follower>::push` returns a typed
 not-leader error for write commands.
@@ -513,10 +506,10 @@ Both read `S = last_applied` and its term, capture `Storage::snapshot()`, build
 exist. If any step fails, the old snapshot and log stay intact and the error is returned. The leader
 serves the log's stored latest snapshot to followers that are behind its boundary.
 
-`SnapshotJob` runs every `snapshot_interval`; it loads the shared node and performs the threshold
-check itself, then calls `take_snapshot` under the apply lock. `NodeSupervisor::maybe_snapshot()`
-remains a synchronous convenience for callers that need the same thresholded check. The job
-remains valid in every role and is never stopped by ordinary role transitions.
+`SnapshotJob` runs every `snapshot_interval` and calls the runtime's thresholded snapshot
+operation under the shared apply lock. The runtime performs the threshold check itself;
+`NodeSupervisor::maybe_snapshot()` remains a synchronous convenience for callers that need the
+same check. The job remains valid in every role and is never stopped by ordinary role transitions.
 
 ### Jobs
 
@@ -552,11 +545,11 @@ running does not warn and return: the previous context is fenced, its driver is 
 new run replaces it.
 
 `stop` stays async. It must not be called from inside the job being stopped, because it awaits that
-job's own `JoinHandle`. The election countdown triggers election transitions and is excluded from
-the stop list so it can return `Control::Done` itself. The heartbeat polling job is excluded only
-from the stop list of its own response-driven step-down; it returns `Control::Done` after
-committing the follower, while transitions from other paths still stop it. The snapshot job is
-excluded from every role-transition stop list.
+job's own `JoinHandle`. The runtime's role-commit path skips the key of the job driving its own
+transition: the election countdown returns `Control::Done` after a win or `Control::Continue` after
+a loss, and the heartbeat polling job returns `Control::Done` after its own response-driven
+step-down while transitions from other paths still stop it. The snapshot job is valid in every
+role and is never in a role-transition stop list.
 
 ### Peer RPC and quorum
 
@@ -605,9 +598,9 @@ best-effort acks sent to newly added members.
 | --- | --- |
 | `config` | `Config`, YAML loading, static bootstrap configuration, and `ConfigValidationError`. |
 | `cluster` | `ClusterId`, `NodeAddress`, `ClusterConfiguration`, `ConfigChange`, `ConfigurationPlan`, and `ClusterMembership`. |
-| `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. Pure typed transitions, role-scoped operations, apply/commit helpers, and snapshot coordination live here. |
-| `supervisor` | `NodeSupervisor`, `NodeConfig`, and the `Transition` lock marker. Handles inbound RPCs and explicit role transitions, exposes snapshot entry points, and shares the node/job handles and transition lock through the crate-private runtime. |
-| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, the crate-private shared `NodeRuntime`, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their execution and transition logic. |
+| `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. `State` is the typed role value plus a shared `NodeContext`; its role-scoped operations are facades over the runtime's consensus operations. |
+| `supervisor` | `NodeSupervisor`, `NodeConfig`, and the `Transition` lock marker. Orchestrates inbound RPCs and explicit role transitions using the runtime's operations, commits roles through its reconciliation path, and exposes snapshot entry points. |
+| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, and the crate-private `NodeRuntime` with shared handles, consensus operations, and role-job lifecycle helpers, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their bounded execution and transition logic. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
@@ -819,14 +812,13 @@ let config = Arc::new(NodeConfig::default());
 
 // All nodes start as followers. The type argument is required because the
 // state parameter cannot be inferred from the constructor arguments.
-// The apply/snapshot lock, leader-write lock, and runtime-control handle are
-// caller-owned handles shared by every state derived from this one.
+// The apply/snapshot and leader-write locks are caller-owned handles shared by
+// every state derived from this one.
 let follower = State::<Follower>::new(
     NodeId::new("node1"),
     Arc::clone(&cluster),
     Arc::clone(&log),
     Arc::clone(&storage),
-    Default::default(),
     Default::default(),
     Default::default(),
 );
@@ -843,9 +835,11 @@ let supervisor = NodeSupervisor::new(
 );
 ```
 
-`NodeSupervisor::new` returns `Arc<NodeSupervisor>`. It stores the shared handles in a crate-private
-`NodeRuntime` shared with the jobs; the jobs hold a `Weak` reference to that runtime, so the job
-registry does not form a cycle. The methods take `&self`.
+`NodeSupervisor::new` returns `Arc<NodeSupervisor>`. It verifies that the supplied cluster client
+and log are the same handles the state was built with, then attaches a crate-private
+`NodeRuntime` to the state's shared `NodeContext`. The runtime owns the node slot, job registry,
+configuration, and consensus operations; jobs hold a `Weak` reference to it, so the registry does
+not form a cycle. The attachment is one-shot for the node's lifetime. The methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
@@ -870,9 +864,9 @@ Elections are triggered by the countdown that `start` installed jobs. When its d
 `ElectionCountdownJob` takes the leader-write mutex and then the transition lock, stops the
 follower jobs, installs the candidate state, runs one election, and then installs either the
 leader state (starting heartbeats) or the follower state. Its no-op append uses the held write
-guard; a higher no-op response term is returned in the election outcome and committed as a
-follower without re-locking the transition. A won election ends the countdown; a lost one leaves
-the same run timing the next attempt.
+guard; a higher no-op response term is returned in the election attempt result and applied
+through the runtime's already-locked higher-term rule, which commits a follower. A won election
+ends the countdown; a lost one leaves the same run timing the next attempt.
 
 When a leader must step down, use:
 
@@ -970,7 +964,7 @@ The raw `State<Follower>::process_heartbeat` only merges the term, records the s
 for any non-stale message, and applies the matching-log commit/apply part of the message: it does
 not reset the countdown, does not start or stop jobs, and does not step a candidate or leader down.
 `State<Follower>::process_append_entries` applies the prefix-checked append (and matching
-commit/apply), but have no job lifecycle to update. Use the supervisor for inbound operations and
+commit/apply), but has no job lifecycle to update. Use the supervisor for inbound operations and
 the owning jobs for elections and catch-up; their shared transition lock is what makes the managed
 path serialized.
 
@@ -1137,9 +1131,9 @@ This is the honest baseline, not a roadmap promise:
 - **Reserved commands.** `Command::Update` is rejected by `Storage::apply`; `Payload::Object` is
   reserved.
 - **Snapshot transport is one message.** Snapshots are sent whole, not streamed in chunks.
-- **API edges.** `State::<Follower>::new` needs an explicit type argument, node updates through
-  the raw state need caller-managed compare-and-swap, `JobKey` is a closed enum, and jobs receive a
-  `JobContext` that they must consult before side effects.
+- **API edges.** `State::<Follower>::new` needs an explicit type argument, `JobKey` is a closed
+  enum, and jobs receive a `JobContext` that they must consult before side effects. A state has no
+  handle for installing itself or reconciling role jobs; those transitions go through the runtime.
 
 ## Development
 

@@ -755,7 +755,6 @@ pub fn follower_state(
         storage,
         Default::default(),
         Default::default(),
-        Default::default(),
     )
 }
 
