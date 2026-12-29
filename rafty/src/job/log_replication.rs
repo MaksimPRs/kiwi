@@ -73,15 +73,16 @@ impl LogReplicationJob {
         runtime: Arc<NodeRuntime>,
     ) -> Result<(), SupervisorError> {
         let mut state = CatchUpState::default();
+        let command_log = runtime.context().log.as_ref();
 
         while context.is_current() {
             let Some(follower) = self.current_follower(&runtime) else {
                 return Ok(());
             };
-            let Some(position) = state.next_request(runtime.context().log.as_ref())? else {
+            let Some(position) = state.next_request(command_log)? else {
                 return Ok(());
             };
-            let local_version = log_version(runtime.context().log.as_ref());
+            let local_version = log_version(command_log);
             let Some(response) = self.request_log(&runtime, &follower, position).await else {
                 return Ok(());
             };
@@ -100,7 +101,7 @@ impl LogReplicationJob {
             if response.metadata.node_id != self.leader_id {
                 return Ok(());
             }
-            if log_version(runtime.context().log.as_ref()) != local_version {
+            if log_version(command_log) != local_version {
                 // The log changed in flight; discard the response and retry.
                 state.reset();
                 continue;
@@ -173,110 +174,93 @@ impl LogReplicationJob {
                 .apply_higher_term_locked(response_term, guard, None)
                 .await;
         }
-        let mut payload = response.payload;
+        let payload = response.payload;
 
-        if let Some(snapshot) = payload.snapshot.take() {
+        if let Some(snapshot) = payload.snapshot {
             runtime.install_snapshot(snapshot)?;
             runtime.reset_or_start_countdown();
             state.reset();
-            return Ok(CatchUpOutcome::Continue);
-        }
-
-        if payload.success {
-            let outcome = self.apply_success(runtime, position, payload)?;
+            Ok(CatchUpOutcome::Continue)
+        } else if payload.success {
             state.probe = None;
-            return Ok(outcome);
+            apply_success(runtime, position, payload)
+        } else {
+            apply_conflict(runtime, &payload, state)
         }
-
-        self.apply_conflict(runtime, &payload, state)
     }
+}
 
-    fn apply_success(
-        &self,
-        runtime: &Arc<NodeRuntime>,
-        (prev_index, prev_term): LogPosition,
-        payload: LogReplicationResponse,
-    ) -> Result<CatchUpOutcome, SupervisorError> {
-        let outcome = runtime
-            .context()
-            .log
-            .append_entries(prev_index, prev_term, payload.entries);
-        let last_matched = match outcome {
-            AppendOutcome::Accepted { last_matched_index } => last_matched_index,
-            AppendOutcome::Rejected {
+fn apply_success(
+    runtime: &Arc<NodeRuntime>,
+    (prev_index, prev_term): LogPosition,
+    payload: LogReplicationResponse,
+) -> Result<CatchUpOutcome, SupervisorError> {
+    let command_log = runtime.context().log.as_ref();
+    let outcome = command_log.append_entries(prev_index, prev_term, payload.entries);
+    let last_matched = match outcome {
+        AppendOutcome::Accepted { last_matched_index } => last_matched_index,
+        AppendOutcome::Rejected {
+            conflict_index,
+            conflict_term,
+        } => {
+            return Err(SupervisorError::UnexpectedAppendRejection {
                 conflict_index,
                 conflict_term,
-            } => {
-                return Err(SupervisorError::UnexpectedAppendRejection {
-                    conflict_index,
-                    conflict_term,
-                });
-            }
-        };
-        runtime
-            .context()
-            .log
-            .advance_commit(payload.leader_commit.min(last_matched));
-        if payload.leader_last_index < runtime.context().log.last_index() {
-            runtime
-                .context()
-                .log
-                .truncate_after(payload.leader_last_index)?;
+            });
         }
-        runtime.apply_committed()?;
-        runtime.reset_or_start_countdown();
-        let caught_up = runtime.context().log.last_index() == payload.leader_last_index
-            && runtime.context().log.last_term() == payload.leader_last_term;
-        Ok(if caught_up {
-            CatchUpOutcome::Done
-        } else {
-            CatchUpOutcome::Continue
-        })
+    };
+    command_log.advance_commit(payload.leader_commit.min(last_matched));
+    if payload.leader_last_index < command_log.last_index() {
+        command_log.truncate_after(payload.leader_last_index)?;
     }
+    runtime.apply_committed()?;
+    runtime.reset_or_start_countdown();
+    let caught_up = command_log.last_index() == payload.leader_last_index
+        && command_log.last_term() == payload.leader_last_term;
+    Ok(if caught_up {
+        CatchUpOutcome::Done
+    } else {
+        CatchUpOutcome::Continue
+    })
+}
 
-    fn apply_conflict(
-        &self,
-        runtime: &NodeRuntime,
-        payload: &LogReplicationResponse,
-        state: &mut CatchUpState,
-    ) -> Result<CatchUpOutcome, SupervisorError> {
-        let local_last = runtime.context().log.last_index();
-        let commit = runtime.context().log.commit_index();
-        if payload.leader_last_index < local_last {
-            if payload.leader_last_index < commit {
-                return Err(LogError::CommittedTruncation {
-                    index: payload.leader_last_index,
-                    commit_index: commit,
-                }
-                .into());
-            }
-            runtime
-                .context()
-                .log
-                .truncate_after(payload.leader_last_index)?;
-            state.reset();
-            return Ok(CatchUpOutcome::Continue);
-        }
-
-        let Some(conflict_index) = payload.conflict_index else {
-            return Ok(CatchUpOutcome::Done);
-        };
-        let next_index = conflict_index.saturating_sub(1);
-        if conflict_index <= commit {
+fn apply_conflict(
+    runtime: &NodeRuntime,
+    payload: &LogReplicationResponse,
+    state: &mut CatchUpState,
+) -> Result<CatchUpOutcome, SupervisorError> {
+    let command_log = runtime.context().log.as_ref();
+    let local_last = command_log.last_index();
+    let commit = command_log.commit_index();
+    if payload.leader_last_index < local_last {
+        if payload.leader_last_index < commit {
             return Err(LogError::CommittedTruncation {
-                index: next_index,
+                index: payload.leader_last_index,
                 commit_index: commit,
             }
-            .into());
+                       .into());
         }
-        let next_term = runtime
-            .context()
-            .log
-            .term_at(next_index)
-            .ok_or(NodeStateError::MissingLogEntry { index: next_index })?;
-        state.probe = Some((next_index, next_term));
-        Ok(CatchUpOutcome::Continue)
+        command_log.truncate_after(payload.leader_last_index)?;
+        state.reset();
+        return Ok(CatchUpOutcome::Continue);
     }
+
+    let Some(conflict_index) = payload.conflict_index else {
+        return Ok(CatchUpOutcome::Done);
+    };
+    let next_index = conflict_index.saturating_sub(1);
+    if conflict_index <= commit {
+        return Err(LogError::CommittedTruncation {
+            index: next_index,
+            commit_index: commit,
+        }
+                   .into());
+    }
+    let next_term = command_log
+        .term_at(next_index)
+        .ok_or(NodeStateError::MissingLogEntry { index: next_index })?;
+    state.probe = Some((next_index, next_term));
+    Ok(CatchUpOutcome::Continue)
 }
 
 #[async_trait]

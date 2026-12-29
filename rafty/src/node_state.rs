@@ -216,6 +216,7 @@ impl<S: StateOption> State<S> {
     /// until a `NodeSupervisor` is constructed for it. The apply/snapshot,
     /// leader-write, and cluster/log/storage handles are caller-owned and must
     /// be the same allocations for every state derived from this node.
+    // FIXME Do not create any structs other than Self inside constructor functions
     pub fn new(
         node_id: NodeId,
         cluster_nodes: Arc<ClusterClient>,
@@ -278,8 +279,7 @@ impl<S: StateOption> State<S> {
         &self,
         request: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
-        let runtime = self.runtime();
-        runtime.apply_configuration(request).await
+        self.runtime().apply_configuration(request).await
     }
 }
 
@@ -301,8 +301,7 @@ impl State<Follower> {
         &self,
         request: ClusterMessage<JoinRequest>,
     ) -> ClusterMessage<JoinResponse> {
-        let runtime = self.runtime();
-        runtime.follower_handle_join(self, request)
+        self.runtime().follower_handle_join(self, request)
     }
 
     /// A follower does not accept client writes.
@@ -311,16 +310,14 @@ impl State<Follower> {
     /// internal election `Noop` are unsupported; write commands are rejected
     /// because only the leader may append them.
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
-        let runtime = self.runtime();
-        runtime.follower_push(command)
+        self.runtime().follower_push(command)
     }
 
     pub fn process_vote(
         &self,
         request: ClusterMessage<VoteRequest>,
     ) -> Result<ClusterMessage<VoteResponse>, NodeStateError> {
-        let runtime = self.runtime();
-        runtime.process_vote(&request)
+        self.runtime().process_vote(&request)
     }
 
     /// Applies a leader heartbeat: term/leader bookkeeping plus commit
@@ -332,8 +329,7 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<HeartbeatRequest>,
     ) -> Result<(), NodeStateError> {
-        let runtime = self.runtime();
-        runtime.apply_follower_heartbeat(self, request)
+        self.runtime().apply_follower_heartbeat(self, request)
     }
 
     /// Applies a leader `AppendEntries` push: term/leader bookkeeping and the
@@ -343,8 +339,7 @@ impl State<Follower> {
         &mut self,
         request: ClusterMessage<AppendEntriesRequest>,
     ) -> Result<ClusterMessage<AppendEntriesResponse>, NodeStateError> {
-        let runtime = self.runtime();
-        runtime.apply_follower_append_entries(self, request)
+        self.runtime().apply_follower_append_entries(self, request)
     }
 }
 

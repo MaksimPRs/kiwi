@@ -103,6 +103,11 @@ impl NodeSupervisor {
     /// Panics when a supervisor has already been attached to the node, or when
     /// the supplied cluster client/log are not the handles the state was built
     /// with.
+
+    // FIXME Every new function should accept only the parameters of type,
+    // defined in struct, wrapped in Arc. It's DI container's responsibility
+    // to ensure that all dependencies are supplied properly, not the struct
+    // itself.
     pub fn new(
         node: Arc<ArcSwap<Node>>,
         jobs: Arc<JobRegistry>,
@@ -140,29 +145,25 @@ impl NodeSupervisor {
         let transition = Arc::clone(self.runtime.transition());
         let _guard = transition.lock().await;
         let current = self.load();
-        match &*current {
+        let follower = match &*current {
             Node::Follower(follower) => {
                 let mut follower = follower.clone();
                 follower.set_leader(leader_id);
-                self.runtime
-                    .commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
+                follower
             }
             Node::Candidate(candidate) => {
-                let follower = candidate.clone().into_follower(leader_id);
-                self.runtime
-                    .commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
+                candidate.clone().into_follower(leader_id)
             }
             Node::Leader(leader) => {
                 let next_term = Self::next_term(leader.term());
                 let follower = leader.clone().into_follower(leader_id);
                 self.runtime.raise_term(next_term);
-                self.runtime
-                    .commit_role_locked(Node::Follower(follower), &_guard, None)
-                    .await;
+                follower
             }
-        }
+        };
+        self.runtime
+            .commit_role_locked(Node::Follower(follower), &_guard, None)
+            .await;
         Ok(())
     }
 

@@ -478,7 +478,8 @@ impl CommandLog for InMemoryCommandLog {
 
     fn advance_applied(&self, index: LogIndex) {
         let mut state = self.lock_state();
-        if index > state.last_applied && index <= state.commit_index {
+        // last_applied < index <= commit_index
+        if state.last_applied < index && index <= state.commit_index {
             state.last_applied = index;
         }
     }

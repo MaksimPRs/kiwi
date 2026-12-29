@@ -1,15 +1,14 @@
 //! The crate-private shared handles and consensus operations for one node.
 //!
 //! `NodeRuntime` holds the node-scoped consensus handles and locks and owns the
-//! operation logic that used to live on `State`. It also provides the single
-//! role-commit path. The election, heartbeat, catch-up, and snapshot workflows
-//! remain in their jobs; inbound RPC orchestration remains in `NodeSupervisor`.
-//! [`State`] values hold one shared `NodeContext`
-//! pointing at the same runtime and delegate their public operations here. A
-//! state constructed before a supervisor exists runs in the explicit standalone
-//! mode: it can apply messages and run operations on the shared handles, but it
-//! has no installed node slot and therefore never installs or transitions a
-//! node.
+//! operation logic. It also provides the single role-commit path. The election,
+//! heartbeat, catch-up, and snapshot workflows remain in their jobs; inbound
+//! RPC orchestration remains in `NodeSupervisor`.
+//! [`State`] values hold one shared `NodeContext` pointing at the same runtime
+//! and delegate their public operations here. A state constructed before a
+//! supervisor exists runs in the explicit standalone mode: it can apply messages
+//! and run operations on the shared handles, but it  has no installed node slot
+//! and therefore never installs or transitions a node.
 
 use crate::cluster::{ClusterConfiguration, ConfigChange};
 use crate::job::election_countdown::ElectionCountdownJob;
@@ -38,6 +37,7 @@ use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Ter
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
+use serde_saphyr::granit_parser::input::SkipTabs::No;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak};
 use std::time::Duration;
@@ -50,12 +50,11 @@ const MAX_TIMEOUT: Duration = Duration::from_millis(500);
 /// The node-scoped handles and locks shared by every state derived from one
 /// node, plus the single attachment through which they reach the runtime.
 ///
-/// The handles are caller-owned `Arc`s. `NodeRuntime` owns this core while it is
-/// installed; a standalone state shares the same core without an installed
-/// node slot. The attachment is established once, when the supervisor is
-/// constructed, and is shared by every state of the node. There is one
-/// supervisor attachment for the node's lifetime: constructing a second
-/// supervisor for the same node panics.
+/// `NodeRuntime` owns this core while it is installed; a standalone state
+/// shares the same core without an installed node slot. The attachment is
+/// established once, when the supervisor is constructed, and is shared by
+/// every state of the node. There is one supervisor attachment for the node's
+/// lifetime: constructing a second supervisor for the same node panics.
 #[derive(Debug)]
 pub(crate) struct NodeContext {
     pub(crate) node_id: NodeId,
@@ -266,20 +265,20 @@ impl NodeRuntime {
         &self,
         _guard: &StdMutexGuard<'_, ApplySnapshot>,
     ) -> Result<(), NodeStateError> {
+        let command_log = self.context.log.as_ref();
         loop {
-            let applied = self.context.log.last_applied();
-            let commit = self.context.log.commit_index();
+            let applied = command_log.last_applied();
+            let commit = command_log.commit_index();
             if applied >= commit {
                 return Ok(());
             }
-            let index = applied
-                .next()
+            let index = applied.next()
                 .ok_or(LogError::IndexOverflow { index: applied })?;
-            let Some(entry) = self.context.log.entry(index) else {
+            let Some(entry) = command_log.entry(index) else {
                 return Err(NodeStateError::MissingLogEntry { index });
             };
             self.context.storage.apply(&entry.command)?;
-            self.context.log.advance_applied(index);
+            command_log.advance_applied(index);
         }
     }
 
@@ -698,9 +697,7 @@ impl NodeRuntime {
             let runtime = runtime.clone();
             let context = context.clone();
             Box::pin(async move {
-                if let Some(runtime) = context.runtime() {
-                    runtime.observe_higher_term(response_term).await;
-                } else if let Some(runtime) = runtime.upgrade() {
+                if let Some(runtime) = context.runtime().or_else(|| runtime.upgrade()) {
                     runtime.observe_higher_term(response_term).await;
                 } else {
                     // A standalone state has no installed node to replace; a
@@ -719,11 +716,11 @@ impl NodeRuntime {
     /// installs a leaderless follower at the reported term and reconciles its
     /// jobs in one transition.
     async fn observe_higher_term(self: &Arc<Self>, response_term: Term) {
-        let Some(_installed) = &self.installed else {
+        let Some(installed) = &self.installed else {
             self.context.raise_term(response_term);
             return;
         };
-        let transition = Arc::clone(&self.installed().transition);
+        let transition = Arc::clone(&installed.transition);
         let _guard = transition.lock().await;
         self.apply_higher_term_locked(response_term, &_guard, None)
             .await;
@@ -736,6 +733,7 @@ impl NodeRuntime {
     /// job whose own transition would stop it must not await its own handle,
     /// so the owner skips that one key. Returns whether the installed node
     /// changed term.
+    #[rustfmt::skip]
     pub(crate) async fn apply_higher_term_locked(
         self: &Arc<Self>,
         response_term: Term,
@@ -746,22 +744,15 @@ impl NodeRuntime {
         if response_term <= current.term() {
             return false;
         }
-        match &*current {
-            Node::Follower(_) => {
-                self.context.raise_term(response_term);
-            }
-            Node::Candidate(candidate) => {
-                let follower = candidate.clone().into_follower_without_leader();
-                self.context.raise_term(response_term);
-                self.commit_role_locked(Node::Follower(follower), _guard, self_job)
-                    .await;
-            }
-            Node::Leader(leader) => {
-                let follower = leader.clone().into_follower_without_leader();
-                self.context.raise_term(response_term);
-                self.commit_role_locked(Node::Follower(follower), _guard, self_job)
-                    .await;
-            }
+        self.context.raise_term(response_term);
+        let new_follower = match &*current {
+            Node::Follower(_) => None,
+            Node::Candidate(candidate) => Some(candidate.clone().into_follower_without_leader()),
+            Node::Leader(leader) => Some(leader.clone().into_follower_without_leader()),
+        };
+        if let Some(follower) = new_follower {
+            self.commit_role_locked(Node::Follower(follower), _guard, self_job)
+                .await;
         }
         true
     }
@@ -1082,14 +1073,9 @@ impl NodeRuntime {
                         };
                     }
                     if let Err(error) = noop.result {
-                        if leader.term() != election_term {
-                            return ElectionAttempt {
-                                state: Err(leader.into_follower_without_leader()),
-                                highest_response_term: None,
-                            };
-                        }
                         warn!("[election] unable to append the leader no-op: {error}");
-                    } else if leader.term() != election_term {
+                    }
+                    if leader.term() != election_term {
                         return ElectionAttempt {
                             state: Err(leader.into_follower_without_leader()),
                             highest_response_term: None,
@@ -1157,10 +1143,10 @@ impl NodeRuntime {
                 self.installed().job_registry.stop(key).await;
             }
         }
-        self.installed().node.store(Arc::new(next));
+        let new_node = Arc::new(next);
+        self.installed().node.store(Arc::clone(&new_node));
         self.ensure_snapshot_job();
-        let committed = self.load();
-        match &*committed {
+        match &*new_node {
             Node::Follower(follower) => {
                 self.reset_or_start_countdown();
                 self.start_replication(follower);
@@ -1177,8 +1163,7 @@ impl NodeRuntime {
     /// This replaces the role's running job set (and the snapshot job when it
     /// is missing), matching the supervisor's explicit start entry point.
     pub(crate) async fn start(self: &Arc<Self>) {
-        let transition = Arc::clone(&self.installed().transition);
-        let _guard = transition.lock().await;
+        let _guard = self.installed().transition.lock().await;
         let current = self.load();
         match &*current {
             Node::Follower(_) => {
