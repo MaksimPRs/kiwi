@@ -87,8 +87,20 @@ async fn vote_from_higher_term_is_granted_and_advances_the_term() {
 async fn second_vote_in_the_same_term_is_denied() {
     let state = follower_with_candidates(&["peer-a", "peer-b"]);
 
-    assert!(state.process_vote(vote_request("peer-a", Term::new(5))).unwrap().payload.voted);
-    assert!(!state.process_vote(vote_request("peer-b", Term::new(5))).unwrap().payload.voted);
+    assert!(
+        state
+            .process_vote(vote_request("peer-a", Term::new(5)))
+            .unwrap()
+            .payload
+            .voted
+    );
+    assert!(
+        !state
+            .process_vote(vote_request("peer-b", Term::new(5)))
+            .unwrap()
+            .payload
+            .voted
+    );
     assert_eq!(state.term().get(), 5);
 }
 
@@ -135,15 +147,8 @@ async fn vote_from_an_unknown_candidate_is_rejected() {
         NodeStateError::UnknownCandidate { candidate_id }
             if candidate_id == &node_id("whoever")
     ));
-    assert!(
-        error.to_string().contains("whoever"),
-        "unexpected message: {error}"
-    );
-    assert_eq!(
-        state.term().get(),
-        0,
-        "an unknown candidate must not advance the term"
-    );
+    assert!(error.to_string().contains("whoever"), "unexpected message: {error}");
+    assert_eq!(state.term().get(), 0, "an unknown candidate must not advance the term");
 }
 
 #[tokio::test]
@@ -183,11 +188,7 @@ async fn election_is_won_when_peers_approve() {
         .await
         .expect("election should succeed");
 
-    assert_eq!(
-        leader.term().get(),
-        1,
-        "an election must bump the term exactly once"
-    );
+    assert_eq!(leader.term().get(), 1, "an election must bump the term exactly once");
     assert_eq!(approvals.votes.load(Ordering::SeqCst), 1);
 }
 
@@ -199,10 +200,7 @@ async fn election_is_lost_when_peers_reject() {
 
     let result = candidate.start_election().await;
 
-    assert!(
-        result.is_err(),
-        "a candidate with no yes-votes must not become leader"
-    );
+    assert!(result.is_err(), "a candidate with no yes-votes must not become leader");
 }
 
 /// A candidate that is still waiting for vote replies must drop the ones that
@@ -245,11 +243,7 @@ async fn vote_responses_from_a_superseded_term_are_ignored() {
         .await
         .expect("election task panicked")
         .expect_err("a vote for the superseded term must not elect a leader");
-    assert_eq!(
-        follower.term().get(),
-        2,
-        "the node keeps the higher term it observed"
-    );
+    assert_eq!(follower.term().get(), 2, "the node keeps the higher term it observed");
     assert_eq!(
         follower.leader_id(),
         None,
@@ -286,16 +280,8 @@ async fn a_superseded_quorum_does_not_elect_a_leader() {
         .await
         .expect("election task panicked")
         .expect_err("a quorum gathered in term 1 must not elect a leader in term 2");
-    assert_eq!(
-        follower.term().get(),
-        2,
-        "the node keeps the higher term it observed"
-    );
-    assert_eq!(
-        follower.leader_id(),
-        None,
-        "the stale win must not install a leader"
-    );
+    assert_eq!(follower.term().get(), 2, "the node keeps the higher term it observed");
+    assert_eq!(follower.leader_id(), None, "the stale win must not install a leader");
     assert_eq!(
         relay.counters.terms(),
         vec![Term::new(1)],
@@ -309,16 +295,8 @@ async fn a_higher_term_during_the_election_noop_discards_the_win() {
 
     let peer = Arc::new(Counters::default());
     let log = Arc::new(InMemoryCommandLog::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::delayed(PEER_DELAY))],
-    );
-    let state = follower_state(
-        "node1",
-        log.clone(),
-        Arc::new(InMemoryStorage::default()),
-        client,
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::delayed(PEER_DELAY))]);
+    let state = follower_state("node1", log.clone(), Arc::new(InMemoryStorage::default()), client);
     let candidate = state.into_candidate();
     let probe = candidate.clone();
     let election = tokio::spawn(async move { candidate.start_election().await });

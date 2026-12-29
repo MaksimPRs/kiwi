@@ -55,13 +55,12 @@ impl ValidateWith<ClusterConfiguration> for ConfigChange {
                 Ok(())
             }
             ConfigChange::Promote { node_id } => {
-                let member =
-                    current
-                        .members
-                        .get(node_id)
-                        .ok_or_else(|| ConfigurationError::NotAMember {
-                            node_id: node_id.clone(),
-                        })?;
+                let member = current
+                    .members
+                    .get(node_id)
+                    .ok_or_else(|| ConfigurationError::NotAMember {
+                        node_id: node_id.clone(),
+                    })?;
                 if member.is_voter() {
                     Err(ConfigurationError::AlreadyVoter {
                         node_id: node_id.clone(),
@@ -70,13 +69,12 @@ impl ValidateWith<ClusterConfiguration> for ConfigChange {
                 Ok(())
             }
             ConfigChange::Remove { node_id } => {
-                let member =
-                    current
-                        .members
-                        .get(node_id)
-                        .ok_or_else(|| ConfigurationError::NotAMember {
-                            node_id: node_id.clone(),
-                        })?;
+                let member = current
+                    .members
+                    .get(node_id)
+                    .ok_or_else(|| ConfigurationError::NotAMember {
+                        node_id: node_id.clone(),
+                    })?;
                 if member.is_voter() && current.voter_count() == 1 {
                     Err(ConfigurationError::LastVoter {
                         node_id: node_id.clone(),

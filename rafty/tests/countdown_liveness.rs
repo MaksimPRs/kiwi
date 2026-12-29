@@ -95,10 +95,7 @@ async fn election_win_then_immediate_step_down_leaves_a_live_countdown() {
     log::set_max_level(LevelFilter::Trace);
 
     let peer = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::approve())]);
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));

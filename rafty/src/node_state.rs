@@ -22,9 +22,7 @@ use crate::storage::{Storage, StorageError};
 use crate::transport::model::command::Command;
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{AppendEntriesRequest, AppendEntriesResponse};
-use crate::transport::model::membership::{
-    ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
-};
+use crate::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Term};
 use serde::{Deserialize, Serialize};
@@ -101,10 +99,7 @@ pub enum NodeStateError {
     #[error("node [{candidate_id}] not found")]
     UnknownCandidate { candidate_id: NodeId },
     #[error("node's term [{local_term}] is greater than request's [{request_term}]")]
-    HeartbeatTermTooLow {
-        local_term: Term,
-        request_term: Term,
-    },
+    HeartbeatTermTooLow { local_term: Term, request_term: Term },
     // FIXME get rid of it
     #[error("command [{command}] is not supported")]
     UnsupportedCommand { command: &'static str },
@@ -225,14 +220,7 @@ impl<S: StateOption> State<S> {
         apply: Arc<StdMutex<ApplySnapshot>>,
         writes: Arc<AsyncMutex<LeaderWrite>>,
     ) -> State<Follower> {
-        let context = Arc::new(NodeContext::new(
-            node_id,
-            cluster_nodes,
-            log,
-            storage,
-            apply,
-            writes,
-        ));
+        let context = Arc::new(NodeContext::new(node_id, cluster_nodes, log, storage, apply, writes));
         State {
             context,
             state: Follower::default(),
@@ -297,10 +285,7 @@ impl State<Follower> {
     }
 
     /// A follower cannot admit nodes; it redirects the joiner to the leader it knows.
-    pub fn handle_join(
-        &self,
-        request: ClusterMessage<JoinRequest>,
-    ) -> ClusterMessage<JoinResponse> {
+    pub fn handle_join(&self, request: ClusterMessage<JoinRequest>) -> ClusterMessage<JoinResponse> {
         self.runtime().follower_handle_join(self, request)
     }
 
@@ -325,10 +310,7 @@ impl State<Follower> {
     ///
     /// A heartbeat whose `(last_index, last_term)` differs leaves the commit
     /// index alone; the supervisor decides whether to start the catch-up round.
-    pub fn process_heartbeat(
-        &mut self,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), NodeStateError> {
+    pub fn process_heartbeat(&mut self, request: ClusterMessage<HeartbeatRequest>) -> Result<(), NodeStateError> {
         self.runtime().apply_follower_heartbeat(self, request)
     }
 
@@ -357,10 +339,7 @@ impl State<Candidate> {
         self._into(Follower { leader_id: None })
     }
 
-    pub fn handle_join(
-        &self,
-        _request: ClusterMessage<JoinRequest>,
-    ) -> ClusterMessage<JoinResponse> {
+    pub fn handle_join(&self, _request: ClusterMessage<JoinRequest>) -> ClusterMessage<JoinResponse> {
         let runtime = self.runtime();
         runtime.candidate_handle_join()
     }
@@ -434,19 +413,13 @@ impl State<Leader> {
     }
 
     /// Promotes a caught-up learner to a voter.
-    pub async fn promote_member(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
+    pub async fn promote_member(&self, node_id: NodeId) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
         let runtime = self.runtime();
         runtime.promote_member(node_id).await
     }
 
     /// Removes a member and replicates the new configuration.
-    pub async fn remove_member(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
+    pub async fn remove_member(&self, node_id: NodeId) -> Result<Arc<ClusterConfiguration>, NodeStateError> {
         let runtime = self.runtime();
         runtime.remove_member(node_id).await
     }

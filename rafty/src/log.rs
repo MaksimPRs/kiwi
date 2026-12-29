@@ -59,15 +59,10 @@ pub enum LogError {
     #[error("command log operation failed: {0}")]
     Operation(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot remove committed entry at index [{index}] (commit index [{commit_index}])")]
-    CommittedTruncation {
-        index: LogIndex,
-        commit_index: LogIndex,
-    },
+    CommittedTruncation { index: LogIndex, commit_index: LogIndex },
     #[error("log index overflow after [{index}]")]
     IndexOverflow { index: LogIndex },
-    #[error(
-        "snapshot index [{snapshot_index}] is older than stored snapshot [{current_snapshot_index}]"
-    )]
+    #[error("snapshot index [{snapshot_index}] is older than stored snapshot [{current_snapshot_index}]")]
     StaleSnapshot {
         snapshot_index: LogIndex,
         current_snapshot_index: LogIndex,
@@ -77,9 +72,7 @@ pub enum LogError {
         snapshot_index: LogIndex,
         last_applied: LogIndex,
     },
-    #[error(
-        "snapshot term [{snapshot_term}] does not match log term [{log_term}] at index [{index}]"
-    )]
+    #[error("snapshot term [{snapshot_term}] does not match log term [{log_term}] at index [{index}]")]
     SnapshotTermMismatch {
         index: LogIndex,
         snapshot_term: Term,
@@ -140,12 +133,7 @@ pub trait CommandLog: Debug + Send + Sync {
     /// from that point. A prefix mismatch, a non-contiguous batch, an overflow,
     /// or a conflict at or below `commit_index` returns
     /// [`AppendOutcome::Rejected`] without modifying the log.
-    fn append_entries(
-        &self,
-        prev_index: LogIndex,
-        prev_term: Term,
-        entries: Vec<LogEntry>,
-    ) -> AppendOutcome;
+    fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>) -> AppendOutcome;
 
     /// Discards entries with index greater than `index`.
     ///
@@ -237,10 +225,7 @@ impl LogState {
 
     fn entry(&self, index: LogIndex) -> Option<&LogEntry> {
         let base = self.base();
-        if index.is_none()
-            || index > self.last_index()
-            || (index <= base && self.snapshot.is_some())
-        {
+        if index.is_none() || index > self.last_index() || (index <= base && self.snapshot.is_some()) {
             return None;
         }
         let position = usize::try_from(index.distance_from(base)?.checked_sub(1)?).ok()?;
@@ -308,12 +293,7 @@ impl LogState {
         }
     }
 
-    fn apply_merge(
-        &mut self,
-        append_from: usize,
-        truncate_to: Option<usize>,
-        entries: Vec<LogEntry>,
-    ) {
+    fn apply_merge(&mut self, append_from: usize, truncate_to: Option<usize>, entries: Vec<LogEntry>) {
         if let Some(keep) = truncate_to {
             self.entries.truncate(keep);
             self.entries.shrink_to_fit();
@@ -321,12 +301,7 @@ impl LogState {
         self.entries.extend(entries.into_iter().skip(append_from));
     }
 
-    fn append_entries(
-        &mut self,
-        prev_index: LogIndex,
-        prev_term: Term,
-        entries: Vec<LogEntry>,
-    ) -> AppendOutcome {
+    fn append_entries(&mut self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>) -> AppendOutcome {
         if let Some((conflict_index, conflict_term)) = self.prefix_conflict(prev_index, prev_term) {
             return AppendOutcome::Rejected {
                 conflict_index,
@@ -401,11 +376,7 @@ impl CommandLog for InMemoryCommandLog {
         let index = state.last_index().next().ok_or(LogError::IndexOverflow {
             index: state.last_index(),
         })?;
-        state.entries.push(LogEntry {
-            index,
-            term,
-            command,
-        });
+        state.entries.push(LogEntry { index, term, command });
         Ok(index)
     }
 
@@ -434,12 +405,7 @@ impl CommandLog for InMemoryCommandLog {
         state.entries[start..].iter().take(limit).cloned().collect()
     }
 
-    fn append_entries(
-        &self,
-        prev_index: LogIndex,
-        prev_term: Term,
-        entries: Vec<LogEntry>,
-    ) -> AppendOutcome {
+    fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>) -> AppendOutcome {
         self.lock_state()
             .append_entries(prev_index, prev_term, entries)
     }

@@ -82,11 +82,7 @@ async fn standalone_state_operations_only_raise_the_shared_term() {
     let peer = Arc::new(Counters::default());
     let client = cluster_client(
         "node1",
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(4)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(4)))],
     );
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
@@ -132,12 +128,7 @@ async fn catch_up_higher_term_is_applied_by_the_owner_and_keeps_follower_jobs() 
     let client = scripted_client("leader", Arc::clone(&scripted));
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
-    let state = follower_state(
-        "follower",
-        log.clone(),
-        storage.clone(),
-        Arc::clone(&client),
-    );
+    let state = follower_state("follower", log.clone(), storage.clone(), Arc::clone(&client));
     let (supervisor, jobs, handle) = harness(
         Node::Follower(state),
         test_registry(),
@@ -207,11 +198,7 @@ async fn heartbeat_job_self_step_down_keeps_the_snapshot_and_follower_jobs() {
     let peer = Arc::new(Counters::default());
     let client = cluster_client(
         "node1",
-        &[(
-            "node2",
-            Arc::clone(&peer),
-            Behavior::reporting_term(Term::new(5)),
-        )],
+        &[("node2", Arc::clone(&peer), Behavior::reporting_term(Term::new(5)))],
     );
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
@@ -249,10 +236,7 @@ async fn heartbeat_job_self_step_down_keeps_the_snapshot_and_follower_jobs() {
 #[tokio::test(start_paused = true)]
 async fn election_outcomes_reconcile_role_jobs_and_keep_the_snapshot_job() {
     let approving = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&approving), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&approving), Behavior::approve())]);
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
@@ -278,10 +262,7 @@ async fn election_outcomes_reconcile_role_jobs_and_keep_the_snapshot_job() {
     jobs.shutdown().await;
 
     let rejecting = Arc::new(Counters::default());
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&rejecting), Behavior::reject())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&rejecting), Behavior::reject())]);
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));

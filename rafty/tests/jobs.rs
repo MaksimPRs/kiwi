@@ -14,11 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-fn leader_with_peer(
-    peer: &Arc<Counters>,
-    behavior: Behavior,
-    heartbeat_period: Duration,
-) -> NodeHarness {
+fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_period: Duration) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
     let log: Arc<dyn CommandLog> = FakeLog::empty();
@@ -65,8 +61,7 @@ fn follower_supervisor(
 #[tokio::test(start_paused = true)]
 async fn countdown_does_not_fire_before_the_period() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, handle) =
-        follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
+    let (supervisor, registry, handle) = follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -82,8 +77,7 @@ async fn countdown_does_not_fire_before_the_period() {
 #[tokio::test(start_paused = true)]
 async fn countdown_starts_an_election_after_the_period() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, handle) =
-        follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
+    let (supervisor, registry, handle) = follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -114,10 +108,7 @@ async fn countdown_honours_the_timeout_range() {
 
     let peer = Arc::new(Counters::default());
     let jobs = test_registry();
-    let client = cluster_client(
-        "node1",
-        &[("node2", Arc::clone(&peer), Behavior::approve())],
-    );
+    let client = cluster_client("node1", &[("node2", Arc::clone(&peer), Behavior::approve())]);
     let log: Arc<dyn CommandLog> = FakeLog::empty();
     let state = follower_state(
         "node1",
@@ -151,8 +142,7 @@ async fn countdown_honours_the_timeout_range() {
 #[tokio::test(start_paused = true)]
 async fn reset_postpones_the_election() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, _handle) =
-        follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
+    let (supervisor, registry, _handle) = follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -177,8 +167,7 @@ async fn reset_postpones_the_election() {
 #[tokio::test(start_paused = true)]
 async fn repeated_resets_are_coalesced() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, _handle) =
-        follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
+    let (supervisor, registry, _handle) = follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -197,8 +186,7 @@ async fn repeated_resets_are_coalesced() {
 #[tokio::test(start_paused = true)]
 async fn stop_prevents_the_election() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, handle) =
-        follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
+    let (supervisor, registry, handle) = follower_supervisor(&peer, Behavior::approve(), PERIOD, HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -214,8 +202,7 @@ async fn stop_prevents_the_election() {
 #[tokio::test(start_paused = true)]
 async fn a_leader_does_not_run_the_countdown() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, handle) =
-        leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
+    let (supervisor, registry, handle) = leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
 
     supervisor.start().await.unwrap();
     settle().await;
@@ -253,11 +240,7 @@ async fn failed_election_is_retried() {
     tokio::time::advance(PERIOD + Duration::from_millis(1)).await;
     settle().await;
 
-    assert_eq!(
-        peer.votes.load(Ordering::SeqCst),
-        2,
-        "the watchdog must try again"
-    );
+    assert_eq!(peer.votes.load(Ordering::SeqCst), 2, "the watchdog must try again");
 
     registry.shutdown().await;
 }
@@ -265,15 +248,10 @@ async fn failed_election_is_retried() {
 #[tokio::test(start_paused = true)]
 async fn heartbeat_polling_sends_on_every_tick() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, _handle) =
-        leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
+    let (supervisor, registry, _handle) = leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
-    assert_eq!(
-        peer.heartbeats.load(Ordering::SeqCst),
-        1,
-        "the first tick is immediate"
-    );
+    assert_eq!(peer.heartbeats.load(Ordering::SeqCst), 1, "the first tick is immediate");
 
     for tick in 2..=5 {
         tokio::time::advance(HEARTBEAT_PERIOD).await;
@@ -368,8 +346,7 @@ async fn heartbeat_polling_accepts_a_self_only_peer_set() {
 #[tokio::test(start_paused = true)]
 async fn heartbeat_polling_survives_an_unreachable_peer() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, _handle) =
-        leader_with_peer(&peer, Behavior::hanging(), HEARTBEAT_PERIOD);
+    let (supervisor, registry, _handle) = leader_with_peer(&peer, Behavior::hanging(), HEARTBEAT_PERIOD);
 
     supervisor.start().await.unwrap();
     settle().await;
@@ -391,8 +368,7 @@ async fn heartbeat_polling_survives_an_unreachable_peer() {
 #[tokio::test(start_paused = true)]
 async fn aborting_heartbeat_polling_stops_the_ticks() {
     let peer = Arc::new(Counters::default());
-    let (supervisor, registry, _handle) =
-        leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
+    let (supervisor, registry, _handle) = leader_with_peer(&peer, Behavior::approve(), HEARTBEAT_PERIOD);
     supervisor.start().await.unwrap();
     settle().await;
 

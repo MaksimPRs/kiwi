@@ -47,13 +47,11 @@ impl Validate for Config {
         }
 
         match self.nodes.get(&self.node_id) {
-            Some(address) if address != &self.advertise => {
-                Err(ConfigValidationError::AdvertiseMismatch {
-                    node_id: self.node_id.clone(),
-                    configured: address.clone(),
-                    advertised: self.advertise.clone(),
-                })?
-            }
+            Some(address) if address != &self.advertise => Err(ConfigValidationError::AdvertiseMismatch {
+                node_id: self.node_id.clone(),
+                configured: address.clone(),
+                advertised: self.advertise.clone(),
+            })?,
             None if self.bootstrap => Err(ConfigValidationError::BootstrapNodeMissing {
                 node_id: self.node_id.clone(),
             })?,

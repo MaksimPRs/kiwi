@@ -60,13 +60,8 @@ impl Default for NodeConfig {
 #[derive(Debug, Error)]
 pub enum SupervisorError {
     #[error("request's heartbeat term {request_term} is lower than node's term {local_term}")]
-    StaleHeartbeat {
-        request_term: Term,
-        local_term: Term,
-    },
-    #[error(
-        "leader confirmed entries that the local log rejected at [{conflict_index}] term [{conflict_term}]"
-    )]
+    StaleHeartbeat { request_term: Term, local_term: Term },
+    #[error("leader confirmed entries that the local log rejected at [{conflict_index}] term [{conflict_term}]")]
     UnexpectedAppendRejection {
         conflict_index: LogIndex,
         conflict_term: Term,
@@ -203,10 +198,7 @@ impl NodeSupervisor {
     }
 
     /// Handles an inbound heartbeat.
-    pub async fn process_heartbeat(
-        &self,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), SupervisorError> {
+    pub async fn process_heartbeat(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<(), SupervisorError> {
         let node = self.load();
         Self::reject_stale(&node, &request.metadata)?;
 
@@ -221,10 +213,7 @@ impl NodeSupervisor {
         self.process_heartbeat_locked(request).await
     }
 
-    async fn process_heartbeat_locked(
-        &self,
-        request: ClusterMessage<HeartbeatRequest>,
-    ) -> Result<(), SupervisorError> {
+    async fn process_heartbeat_locked(&self, request: ClusterMessage<HeartbeatRequest>) -> Result<(), SupervisorError> {
         let transition = Arc::clone(self.runtime.transition());
         let _guard = transition.lock().await;
         let node = self.load();
@@ -240,10 +229,8 @@ impl NodeSupervisor {
                 let before_leader = follower.leader_id();
                 let mut updated = follower.clone();
                 let outcome = updated.process_heartbeat(request.clone());
-                let stale_term =
-                    matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
-                let changed = updated.term() != before_term
-                    || updated.leader_id().as_ref() != before_leader.as_ref();
+                let stale_term = matches!(&outcome, Err(NodeStateError::HeartbeatTermTooLow { .. }));
+                let changed = updated.term() != before_term || updated.leader_id().as_ref() != before_leader.as_ref();
                 if changed {
                     self.runtime
                         .commit_role_locked(Node::Follower(updated), &_guard, None)
@@ -311,10 +298,7 @@ impl NodeSupervisor {
         }
 
         let (mut follower, before) = match &*node {
-            Node::Follower(follower) => (
-                follower.clone(),
-                Some((follower.term(), follower.leader_id().cloned())),
-            ),
+            Node::Follower(follower) => (follower.clone(), Some((follower.term(), follower.leader_id().cloned()))),
             Node::Candidate(candidate) => (candidate.clone().into_follower(sender.clone()), None),
             Node::Leader(leader) => (leader.clone().into_follower(sender.clone()), None),
         };
@@ -338,8 +322,7 @@ impl NodeSupervisor {
 
         match before {
             Some((before_term, before_leader)) => {
-                let changed = follower.term() != before_term
-                    || follower.leader_id() != before_leader.as_ref();
+                let changed = follower.term() != before_term || follower.leader_id() != before_leader.as_ref();
                 if changed {
                     self.runtime
                         .commit_role_locked(Node::Follower(follower), &_guard, None)
@@ -405,11 +388,7 @@ impl NodeSupervisor {
         }
     }
 
-    fn log_failure_response(
-        &self,
-        node_id: NodeId,
-        term: Term,
-    ) -> ClusterMessage<LogReplicationResponse> {
+    fn log_failure_response(&self, node_id: NodeId, term: Term) -> ClusterMessage<LogReplicationResponse> {
         ClusterMessage::new(
             node_id,
             term,
@@ -437,11 +416,7 @@ impl NodeSupervisor {
         Ok(self.runtime.take_snapshot(Some(threshold))?)
     }
 
-    fn heartbeat_is_steady(
-        &self,
-        follower: &State<Follower>,
-        request: &ClusterMessage<HeartbeatRequest>,
-    ) -> bool {
+    fn heartbeat_is_steady(&self, follower: &State<Follower>, request: &ClusterMessage<HeartbeatRequest>) -> bool {
         request.metadata.term == follower.term()
             && follower.leader_id() == Some(&request.metadata.node_id)
             && self.runtime.context().log.last_index() == request.last_index

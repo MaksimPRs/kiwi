@@ -45,11 +45,7 @@ impl JoinJob {
 #[async_trait]
 impl Job for JoinJob {
     async fn execute(&self, context: &JobContext) -> Control {
-        let message = ClusterMessage::new(
-            self.node_id.clone(),
-            Term::default(),
-            Arc::clone(&self.request),
-        );
+        let message = ClusterMessage::new(self.node_id.clone(), Term::default(), Arc::clone(&self.request));
         let mut queue = self.seeds.clone();
         let mut index = 0;
 

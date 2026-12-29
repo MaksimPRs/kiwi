@@ -246,10 +246,7 @@ pub enum ConfigurationError {
     #[error("node [{node_id}] is already a member")]
     NodeAlreadyMember { node_id: NodeId },
     #[error("node [{node_id}] has a non-dialable address [{address}]")]
-    NonDialableAddress {
-        node_id: NodeId,
-        address: NodeAddress,
-    },
+    NonDialableAddress { node_id: NodeId, address: NodeAddress },
     #[error("address [{address}] is already used by another member")]
     AddressAlreadyUsed { address: NodeAddress },
     #[error("node [{node_id}] is not a member")]
@@ -311,11 +308,7 @@ impl ClusterConfiguration {
     /// Number of nodes that form a majority, including the local node when it is a voter.
     pub fn quorum_size(&self) -> Option<usize> {
         let voters = self.voter_count();
-        if voters == 0 {
-            None
-        } else {
-            Some(voters / 2 + 1)
-        }
+        if voters == 0 { None } else { Some(voters / 2 + 1) }
     }
 
     pub fn get(&self, node_id: &NodeId) -> Option<&ClusterMember> {
@@ -351,10 +344,7 @@ impl ClusterConfiguration {
     /// This is the validation used by both the leader (before broadcasting) and the
     /// follower (before installing). All change-specific rules live in the
     /// [`ValidateWith`] implementation for [`ConfigChange`].
-    pub fn validated_plan(
-        &self,
-        change: &ConfigChange,
-    ) -> Result<ConfigurationChangePlan, ConfigurationError> {
+    pub fn validated_plan(&self, change: &ConfigChange) -> Result<ConfigurationChangePlan, ConfigurationError> {
         // Configurations may be built from public fields, so establish the starting
         // invariant before relying on the change rules to preserve it.
         let current = Unvalidated::new(self.clone()).validate()?;
@@ -367,16 +357,9 @@ impl ClusterConfiguration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ConfigChange {
-    AddLearner {
-        node_id: NodeId,
-        address: NodeAddress,
-    },
-    Promote {
-        node_id: NodeId,
-    },
-    Remove {
-        node_id: NodeId,
-    },
+    AddLearner { node_id: NodeId, address: NodeAddress },
+    Promote { node_id: NodeId },
+    Remove { node_id: NodeId },
 }
 
 impl ConfigChange {
@@ -386,10 +369,7 @@ impl ConfigChange {
     /// The change-specific rules are checked against `current` first. The index is
     /// derived from that configuration, the mutation is applied, and the result is
     /// validated again; no invalid configuration can be wrapped as [`Valid`].
-    fn apply(
-        &self,
-        current: Valid<ClusterConfiguration>,
-    ) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
+    fn apply(&self, current: Valid<ClusterConfiguration>) -> Result<Valid<ClusterConfiguration>, ConfigurationError> {
         self.validate_with(current.as_ref())?;
         let mut next = current.into_inner();
         next.index = next.index.next().ok_or(ConfigurationError::IndexOverflow)?;
@@ -455,11 +435,7 @@ pub struct ConfigurationEntry {
 
 impl ConfigurationEntry {
     pub fn new(index: LogIndex, term: Term, change: ConfigChange) -> Self {
-        Self {
-            index,
-            term,
-            change,
-        }
+        Self { index, term, change }
     }
 }
 
@@ -518,9 +494,7 @@ impl ConfigurationJournal for InMemoryConfigurationJournal {
 /// A failed membership snapshot or configuration-entry application.
 #[derive(Debug, Error)]
 pub enum MembershipError {
-    #[error(
-        "configuration belongs to cluster [{snapshot_cluster_id}], local cluster is [{local_cluster_id}]"
-    )]
+    #[error("configuration belongs to cluster [{snapshot_cluster_id}], local cluster is [{local_cluster_id}]")]
     ClusterMismatch {
         snapshot_cluster_id: ClusterId,
         local_cluster_id: ClusterId,
@@ -642,10 +616,7 @@ impl ClusterMembership {
     /// Returns the current configuration unchanged when the entry was already applied
     /// (at-least-once delivery) and fails when entries were skipped, because applying a
     /// later change without its predecessor could corrupt membership.
-    pub fn apply(
-        &self,
-        entry: ConfigurationEntry,
-    ) -> Result<Arc<ClusterConfiguration>, MembershipError> {
+    pub fn apply(&self, entry: ConfigurationEntry) -> Result<Arc<ClusterConfiguration>, MembershipError> {
         let _write = self.write_guard();
         let current = self.configuration();
         if entry.index <= current.index {
@@ -719,9 +690,7 @@ mod tests {
             })
             .unwrap();
         let promoted = with_learner
-            .applied(&ConfigChange::Promote {
-                node_id: id("node4"),
-            })
+            .applied(&ConfigChange::Promote { node_id: id("node4") })
             .unwrap();
 
         assert_eq!(promoted.voter_count(), 4);
@@ -738,9 +707,7 @@ mod tests {
         .unwrap();
 
         let error = single
-            .applied(&ConfigChange::Remove {
-                node_id: id("node1"),
-            })
+            .applied(&ConfigChange::Remove { node_id: id("node1") })
             .unwrap_err();
 
         assert!(matches!(
@@ -813,9 +780,7 @@ mod tests {
         let gap = ConfigurationEntry::new(
             LogIndex::new(3),
             Term::new(3),
-            ConfigChange::Promote {
-                node_id: id("node4"),
-            },
+            ConfigChange::Promote { node_id: id("node4") },
         );
         assert!(matches!(
             membership.apply(gap),
@@ -881,9 +846,6 @@ mod tests {
         assert_eq!(ipv6.port(), 1001);
         assert_eq!(ipv6.to_string(), "[::1]:1001");
 
-        assert!(
-            "node2".parse::<NodeAddress>().is_err(),
-            "a port is required"
-        );
+        assert!("node2".parse::<NodeAddress>().is_err(), "a port is required");
     }
 }

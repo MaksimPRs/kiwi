@@ -29,9 +29,7 @@ use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
-use crate::transport::model::membership::{
-    ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
-};
+use crate::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Term};
 use arc_swap::ArcSwap;
@@ -261,10 +259,7 @@ impl NodeRuntime {
 
     /// Applies committed entries while the caller already holds the shared
     /// apply lock. Never call this without holding that lock.
-    fn apply_committed_locked(
-        &self,
-        _guard: &StdMutexGuard<'_, ApplySnapshot>,
-    ) -> Result<(), NodeStateError> {
+    fn apply_committed_locked(&self, _guard: &StdMutexGuard<'_, ApplySnapshot>) -> Result<(), NodeStateError> {
         let command_log = self.context.log.as_ref();
         loop {
             let applied = command_log.last_applied();
@@ -322,10 +317,7 @@ impl NodeRuntime {
     /// With `threshold`, the snapshot is only taken when
     /// `last_applied - snapshot_index >= threshold`. The old snapshot and log
     /// stay intact when storage capture or compaction fails.
-    pub(crate) fn take_snapshot(
-        &self,
-        threshold: Option<u64>,
-    ) -> Result<Option<LogIndex>, NodeStateError> {
+    pub(crate) fn take_snapshot(&self, threshold: Option<u64>) -> Result<Option<LogIndex>, NodeStateError> {
         let _guard = self.context.lock_apply();
         let current_snapshot = self
             .context
@@ -352,10 +344,7 @@ impl NodeRuntime {
     /// current log and stored snapshot. Holds the shared apply lock across the
     /// snapshot/log/entries reads, so a concurrent leader write cannot produce a
     /// response that mixes log states.
-    pub(crate) fn serve_log_request(
-        &self,
-        request: &LogReplicationRequest,
-    ) -> LogReplicationResponse {
+    pub(crate) fn serve_log_request(&self, request: &LogReplicationRequest) -> LogReplicationResponse {
         let _guard = self.context.lock_apply();
         let snapshot = self.context.log.snapshot();
         let snapshot_term = snapshot
@@ -473,9 +462,7 @@ impl NodeRuntime {
         self.apply_leader_message(follower, node_id, term)?;
 
         let payload = request.payload;
-        if self.context.log.last_index() == payload.last_index
-            && self.context.log.last_term() == payload.last_term
-        {
+        if self.context.log.last_index() == payload.last_index && self.context.log.last_term() == payload.last_term {
             let target = payload.commit_index.min(payload.last_index);
             self.context.log.advance_commit(target);
             self.apply_committed()?;
@@ -493,10 +480,10 @@ impl NodeRuntime {
         self.apply_leader_message(follower, node_id, term)?;
 
         let payload = request.payload;
-        let outcome =
-            self.context
-                .log
-                .append_entries(payload.prev_index, payload.prev_term, payload.entries);
+        let outcome = self
+            .context
+            .log
+            .append_entries(payload.prev_index, payload.prev_term, payload.entries);
         match outcome {
             AppendOutcome::Accepted { last_matched_index } => {
                 let target = payload.leader_commit.min(last_matched_index);
@@ -617,14 +604,12 @@ impl NodeRuntime {
         }
 
         match current.get(&payload.node_id) {
-            Some(member) if member.address != payload.address => {
-                Ok(self.construct_msg(JoinResponse::Rejected {
-                    reason: format!(
-                        "node [{}] is already a member at [{}]; address changes require remove + add",
-                        payload.node_id, member.address
-                    ),
-                }))
-            }
+            Some(member) if member.address != payload.address => Ok(self.construct_msg(JoinResponse::Rejected {
+                reason: format!(
+                    "node [{}] is already a member at [{}]; address changes require remove + add",
+                    payload.node_id, member.address
+                ),
+            })),
             Some(member) => Ok(self.construct_msg(JoinResponse::Accepted {
                 leader_id: self.context.node_id.clone(),
                 configuration: (*current).clone(),
@@ -734,7 +719,6 @@ impl NodeRuntime {
     /// job whose own transition would stop it must not await its own handle,
     /// so the owner skips that one key. Returns whether the installed node
     /// changed term.
-    #[rustfmt::skip]
     pub(crate) async fn apply_higher_term_locked(
         self: &Arc<Self>,
         response_term: Term,
@@ -980,18 +964,12 @@ impl NodeRuntime {
         )
         .await;
         match result {
-            Ok(observed) => (
-                observed.result.map_err(NodeStateError::from),
-                observed.highest_term,
-            ),
+            Ok(observed) => (observed.result.map_err(NodeStateError::from), observed.highest_term),
             Err(error) => (Err(NodeStateError::HeartbeatTimedOut(error)), None),
         }
     }
 
-    pub(crate) async fn leader_send_heartbeat(
-        self: &Arc<Self>,
-        leader: &State<Leader>,
-    ) -> Result<(), NodeStateError> {
+    pub(crate) async fn leader_send_heartbeat(self: &Arc<Self>, leader: &State<Leader>) -> Result<(), NodeStateError> {
         let (result, highest_response_term) = self.send_heartbeat_observed(leader).await;
         self.observe_response_term(highest_response_term).await;
         result
@@ -1036,11 +1014,9 @@ impl NodeRuntime {
         let observer = self.response_term_observer();
         let result = timeout(
             MAX_TIMEOUT,
-            self.context.cluster_nodes.ask_for_vote_observed(
-                &self.context.term,
-                request,
-                Some(observer),
-            ),
+            self.context
+                .cluster_nodes
+                .ask_for_vote_observed(&self.context.term, request, Some(observer)),
         )
         .await;
         let (transport_result, highest_response_term) = match result {

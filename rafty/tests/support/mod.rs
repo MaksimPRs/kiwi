@@ -10,15 +10,11 @@
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use dashmap::DashMap;
-use rafty::cluster::{
-    ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress,
-};
+use rafty::cluster::{ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress};
 use rafty::job::registry::JobRegistry;
 use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
 use rafty::node_state::{Node, NodeId, State, states::Follower, states::Leader};
-use rafty::remote_node::{
-    CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode,
-};
+use rafty::remote_node::{CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode};
 use rafty::storage::{InMemoryStorage, Storage, StorageError};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 use rafty::transport::model::command::{Command, Payload};
@@ -26,9 +22,7 @@ use rafty::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
 use rafty::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
-use rafty::transport::model::membership::{
-    ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse,
-};
+use rafty::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
 use rafty::transport::model::vote::{VoteRequest, VoteResponse};
 use rafty::transport::model::{ClusterMessage, Key, LogIndex, Term};
 use rafty::validation::Valid;
@@ -218,12 +212,7 @@ impl CommandLog for FakeLog {
         self.inner.entries_after(from, limit)
     }
 
-    fn append_entries(
-        &self,
-        prev_index: LogIndex,
-        prev_term: Term,
-        entries: Vec<LogEntry>,
-    ) -> AppendOutcome {
+    fn append_entries(&self, prev_index: LogIndex, prev_term: Term, entries: Vec<LogEntry>) -> AppendOutcome {
         self.inner.append_entries(prev_index, prev_term, entries)
     }
 
@@ -488,10 +477,7 @@ fn empty_replication_response(prev_index: LogIndex, prev_term: Term) -> LogRepli
 
 #[async_trait]
 impl CandidateClient for Recorder {
-    async fn ask_for_vote(
-        &self,
-        request: &ClusterMessage<VoteRequest>,
-    ) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
         self.counters.votes.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.counters.record_vote_request(&request.payload);
@@ -549,10 +535,7 @@ impl LeaderClient for Recorder {
         )
     }
 
-    async fn heartbeat(
-        &self,
-        request: &ClusterMessage<HeartbeatRequest>,
-    ) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(&self, request: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
         self.counters.heartbeats.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
@@ -607,16 +590,9 @@ impl JoinResponder {
 
 #[async_trait]
 impl JoinClient for JoinResponder {
-    async fn join(
-        &self,
-        request: &ClusterMessage<Arc<JoinRequest>>,
-    ) -> ClusterMessage<JoinResponse> {
+    async fn join(&self, request: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        ClusterMessage::new(
-            self.id.clone(),
-            request.metadata.term,
-            self.response.clone(),
-        )
+        ClusterMessage::new(self.id.clone(), request.metadata.term, self.response.clone())
     }
 }
 
@@ -630,10 +606,7 @@ pub fn remote_node(id: &str, counters: Arc<Counters>, behavior: Behavior) -> Rem
 }
 
 /// Builds a client for `local` whose peer set is exactly `peers` (self excluded).
-pub fn cluster_client(
-    local: &str,
-    peers: &[(&str, Arc<Counters>, Behavior)],
-) -> Arc<ClusterClient> {
+pub fn cluster_client(local: &str, peers: &[(&str, Arc<Counters>, Behavior)]) -> Arc<ClusterClient> {
     cluster_client_with_peer_map(local, peers).0
 }
 
@@ -644,10 +617,7 @@ pub fn cluster_client_with_peer_map(
 ) -> (Arc<ClusterClient>, Arc<DashMap<NodeId, RemoteNode>>) {
     let nodes = DashMap::new();
     for (id, counters, behavior) in peers {
-        nodes.insert(
-            node_id(id),
-            remote_node(id, Arc::clone(counters), *behavior),
-        );
+        nodes.insert(node_id(id), remote_node(id, Arc::clone(counters), *behavior));
     }
     let nodes = Arc::new(nodes);
     (
@@ -845,20 +815,17 @@ impl FollowerClient for ScriptedFollower {
         request: ClusterMessage<LogReplicationRequest>,
     ) -> ClusterMessage<LogReplicationResponse> {
         self.requests.lock().unwrap().push(request.payload.clone());
-        let (response_term, response) =
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| {
-                    (
-                        None,
-                        empty_replication_response(
-                            request.payload.prev_index,
-                            request.payload.prev_term,
-                        ),
-                    )
-                });
+        let (response_term, response) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                (
+                    None,
+                    empty_replication_response(request.payload.prev_index, request.payload.prev_term),
+                )
+            });
         ClusterMessage::new(
             self.id.clone(),
             response_term.unwrap_or(request.metadata.term),
@@ -876,17 +843,11 @@ impl CandidateClient for ScriptedFollower {
 
 #[async_trait]
 impl LeaderClient for ScriptedFollower {
-    async fn append_entries(
-        &self,
-        _: &ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse> {
+    async fn append_entries(&self, _: &ClusterMessage<AppendEntriesRequest>) -> ClusterMessage<AppendEntriesResponse> {
         unreachable!("scripted follower is only used for log replication")
     }
 
-    async fn heartbeat(
-        &self,
-        _: &ClusterMessage<HeartbeatRequest>,
-    ) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(&self, _: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
         unreachable!("scripted follower is only used for log replication")
     }
 }
@@ -921,10 +882,7 @@ impl SupervisorPeer {
 
 #[async_trait]
 impl CandidateClient for SupervisorPeer {
-    async fn ask_for_vote(
-        &self,
-        request: &ClusterMessage<VoteRequest>,
-    ) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
         match self.upgrade() {
             Some(supervisor) => match supervisor.process_vote(request.clone()).await {
                 Ok(response) => response,
@@ -934,11 +892,7 @@ impl CandidateClient for SupervisorPeer {
                     VoteResponse { voted: false },
                 ),
             },
-            None => ClusterMessage::new(
-                self.id.clone(),
-                request.metadata.term,
-                VoteResponse { voted: false },
-            ),
+            None => ClusterMessage::new(self.id.clone(), request.metadata.term, VoteResponse { voted: false }),
         }
     }
 }
@@ -989,32 +943,19 @@ impl LeaderClient for SupervisorPeer {
         }
     }
 
-    async fn heartbeat(
-        &self,
-        request: &ClusterMessage<HeartbeatRequest>,
-    ) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(&self, request: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
         match self.upgrade() {
             Some(supervisor) => {
                 let _ = supervisor.process_heartbeat(request.clone()).await;
-                ClusterMessage::new(
-                    self.id.clone(),
-                    node_term(&supervisor.load()),
-                    HeartbeatResponse {},
-                )
+                ClusterMessage::new(self.id.clone(), node_term(&supervisor.load()), HeartbeatResponse {})
             }
-            None => {
-                ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {})
-            }
+            None => ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {}),
         }
     }
 }
 
 /// Builds a client whose only peer is a supervisor-backed transport.
-pub fn supervisor_peer_client(
-    local: &str,
-    peer_id: &str,
-    peer: &Arc<NodeSupervisor>,
-) -> Arc<ClusterClient> {
+pub fn supervisor_peer_client(local: &str, peer_id: &str, peer: &Arc<NodeSupervisor>) -> Arc<ClusterClient> {
     let transport = SupervisorPeer::new(peer_id, peer);
     let remote = RemoteNode::new(transport.clone(), transport.clone(), transport);
     let nodes = DashMap::from_iter([(node_id(peer_id), remote)]);
@@ -1063,44 +1004,28 @@ impl VoteRelay {
 
 #[async_trait]
 impl CandidateClient for VoteRelay {
-    async fn ask_for_vote(
-        &self,
-        request: &ClusterMessage<VoteRequest>,
-    ) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
         self.counters.votes.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.asked.add_permits(1);
-        ClusterMessage::new(
-            self.id.clone(),
-            request.metadata.term,
-            VoteResponse { voted: true },
-        )
+        ClusterMessage::new(self.id.clone(), request.metadata.term, VoteResponse { voted: true })
     }
 }
 
 #[async_trait]
 impl FollowerClient for VoteRelay {
-    async fn request_log(
-        &self,
-        _: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse> {
+    async fn request_log(&self, _: ClusterMessage<LogReplicationRequest>) -> ClusterMessage<LogReplicationResponse> {
         unreachable!("the vote relay is only used for elections")
     }
 }
 
 #[async_trait]
 impl LeaderClient for VoteRelay {
-    async fn append_entries(
-        &self,
-        _: &ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse> {
+    async fn append_entries(&self, _: &ClusterMessage<AppendEntriesRequest>) -> ClusterMessage<AppendEntriesResponse> {
         unreachable!("the vote relay is only used for elections")
     }
 
-    async fn heartbeat(
-        &self,
-        _: &ClusterMessage<HeartbeatRequest>,
-    ) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(&self, _: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
         unreachable!("the vote relay is only used for elections")
     }
 }
@@ -1162,10 +1087,7 @@ pub fn cluster_client_with_configuration(
 ) -> Arc<ClusterClient> {
     let nodes = DashMap::with_capacity(peers.len());
     for (id, counters, behavior) in peers {
-        nodes.insert(
-            node_id(id),
-            remote_node(id, Arc::clone(counters), *behavior),
-        );
+        nodes.insert(node_id(id), remote_node(id, Arc::clone(counters), *behavior));
     }
     let membership = Arc::new(ClusterMembership::new(configuration));
     Arc::new(ClusterClient::with_membership(
