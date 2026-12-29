@@ -238,7 +238,7 @@ fn apply_conflict(
                 index: payload.leader_last_index,
                 commit_index: commit,
             }
-                       .into());
+            .into());
         }
         command_log.truncate_after(payload.leader_last_index)?;
         state.reset();
@@ -254,7 +254,7 @@ fn apply_conflict(
             index: next_index,
             commit_index: commit,
         }
-                   .into());
+        .into());
     }
     let next_term = command_log
         .term_at(next_index)

@@ -151,9 +151,7 @@ impl NodeSupervisor {
                 follower.set_leader(leader_id);
                 follower
             }
-            Node::Candidate(candidate) => {
-                candidate.clone().into_follower(leader_id)
-            }
+            Node::Candidate(candidate) => candidate.clone().into_follower(leader_id),
             Node::Leader(leader) => {
                 let next_term = Self::next_term(leader.term());
                 let follower = leader.clone().into_follower(leader_id);

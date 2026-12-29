@@ -272,7 +272,8 @@ impl NodeRuntime {
             if applied >= commit {
                 return Ok(());
             }
-            let index = applied.next()
+            let index = applied
+                .next()
                 .ok_or(LogError::IndexOverflow { index: applied })?;
             let Some(entry) = command_log.entry(index) else {
                 return Err(NodeStateError::MissingLogEntry { index });
