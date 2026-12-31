@@ -5,16 +5,19 @@
 //! the YAML file supplies the cluster topology. Precedence is CLI > environment >
 //! YAML > defaults.
 //!
-//! The peer transport (heartbeat, log replication and join) is not wired to HTTP yet, so
-//! the configuration currently initializes membership only.
+//! The composition layer builds every shared handle, then starts the bootstrap or join
+//! lifecycle. The peer transport is supplied by a separate module; this binary owns the
+//! HTTP API listener and the graceful shutdown that stops every background job.
 
 use clap::Parser;
 use kiwi::build_router;
-use kiwi::di_container::build_provider_for;
+use kiwi::di_container::build_provider_from_handles;
+use kiwi::node::{NodeHandles, RunningNode};
 use rafty::cluster::{ClusterId, NodeAddress};
 use rafty::config::{Config, ConfigOverrides};
 use rafty::node_state::NodeId;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(name = "kiwi", version, about = "Raft cluster node")]
@@ -49,10 +52,20 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), kiwi::error::Error> {
+async fn main() -> ExitCode {
     pretty_env_logger::init();
     dotenvy::dotenv().ok();
 
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("kiwi: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), kiwi::error::Error> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
     let config = config.apply_overrides(ConfigOverrides {
@@ -70,7 +83,9 @@ async fn main() -> Result<(), kiwi::error::Error> {
         cli.config.display()
     );
 
-    let app = build_router(build_provider_for(&config));
+    let handles = NodeHandles::from_config(&config);
+    let provider = build_provider_from_handles(handles.clone());
+    let app = build_router(provider);
     let listener = tokio::net::TcpListener::bind(&cli.http_listen)
         .await
         .map_err(|source| kiwi::error::Error::Bind {
@@ -78,6 +93,45 @@ async fn main() -> Result<(), kiwi::error::Error> {
             source,
         })?;
     log::info!("listening on [{}]", cli.http_listen);
-    axum::serve(listener, app).await?;
+
+    let running = RunningNode::start(handles).await?;
+    let served = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+
+    log::info!("shutdown requested; stopping background jobs");
+    running.shutdown().await;
+    served?;
     Ok(())
+}
+
+/// Resolves when the process is asked to stop, so the HTTP server can drain first.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            log::error!("unable to listen for Ctrl+C: {error}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                log::error!("unable to listen for SIGTERM: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    log::info!("received shutdown signal");
 }

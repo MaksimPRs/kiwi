@@ -70,6 +70,15 @@ impl Validate for Config {
         if self.request_timeout.is_zero() {
             Err(ConfigValidationError::ZeroRequestTimeout)?
         }
+        if self.replication_chunk_size == 0 {
+            Err(ConfigValidationError::ZeroReplicationChunkSize)?
+        }
+        if self.snapshot_threshold == 0 {
+            Err(ConfigValidationError::ZeroSnapshotThreshold)?
+        }
+        if self.snapshot_interval.is_zero() {
+            Err(ConfigValidationError::ZeroSnapshotInterval)?
+        }
         Ok(())
     }
 }

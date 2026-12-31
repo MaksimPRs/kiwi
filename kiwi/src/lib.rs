@@ -6,6 +6,7 @@
 pub mod di_container;
 pub mod error;
 pub mod handlers;
+pub mod node;
 
 use axum::Router;
 use axum::routing::{get, post};

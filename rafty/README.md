@@ -13,8 +13,10 @@ role, and call the appropriate consensus operations.
 
 > **Status: library only.** The reference `InMemoryCommandLog` and `InMemoryStorage` are fully
 > implemented, including indexed entries, commit/apply cursors, snapshots, and compaction. There is
-> still no persistence, network transport, binary, or read-index protocol in this checkout. See
-> [Current limitations](#current-limitations-wip) before relying on it for anything durable.
+> still no persistence or network transport in this library. The workspace also contains the
+> `kiwi` reference node binary, which composes these handles, serves the HTTP API, starts a
+> bootstrap or join lifecycle, and shuts its jobs down.
+> See [Current limitations](#current-limitations-wip) before relying on it for anything durable.
 
 ## How Raft is modelled here
 
@@ -327,7 +329,11 @@ machine. Its delay is redrawn from a range on every reset (`AfterQuiet` trigger)
 split votes are reduced. When the timeout fires, the job takes the leader-write mutex and then the
 transition mutex, asks the runtime to commit the candidate, runs one bounded election attempt, and
 commits either the leader or recovered follower. The supervisor does not run elections on the
-job's behalf; this orchestration remains in `ElectionCountdownJob`.
+job's behalf; this orchestration remains in `ElectionCountdownJob`. A node whose membership entry
+is a learner (or that is not a member at all) never campaigns: the countdown remains scheduled but
+the job returns without raising the term or sending vote requests. Once a replicated configuration
+promotes the node to a voter, the next countdown can run an election; a heartbeat still resets it
+while a leader is alive.
 
 ### Heartbeats, replication and commit propagation
 
@@ -695,7 +701,10 @@ Current entry points:
 
 - `Config::from_yaml` and `Config::load` return `Valid<Config>`. `Valid<Config>::apply_overrides`
   consumes the value and revalidates it, so a failed override cannot leave a validated
-  configuration behind.
+  configuration behind. `Config` carries the timings (`request_timeout`, `heartbeat_interval`,
+  `election_timeout`), `replication_chunk_size`, `snapshot_threshold`, and `snapshot_interval`;
+  zero chunk size, snapshot threshold, or snapshot interval is rejected. A server maps those
+  fields into `NodeConfig`.
 - `ClusterConfiguration::new` returns `Valid<ClusterConfiguration>`, and `ClusterMembership`
   constructors require it. Incoming snapshots are checked with
   `ValidateWith<ClusterConfiguration>` (cluster id, stale index, structural validity) before
@@ -795,34 +804,33 @@ expects that.
 ```rust
 use arc_swap::ArcSwap;
 use rafty::job::registry::JobRegistry;
-use rafty::job::runtime::NodeRuntime;
-use rafty::log::InMemoryCommandLog;
-use rafty::node_state::{Node, NodeId, State, states::Follower};
-use rafty::storage::InMemoryStorage;
+use rafty::job::runtime::{NodeContext, NodeRuntime};
+use rafty::log::{CommandLog, InMemoryCommandLog};
+use rafty::node_state::{ApplySnapshot, LeaderWrite, Node, NodeId, State, states::Follower};
+use rafty::storage::{InMemoryStorage, Storage};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 
 // The registry is owned by the supervisor. The state has no job machinery.
 let jobs = Arc::new(JobRegistry::from_current());
 
-let log = Arc::new(InMemoryCommandLog::default());
-let storage = Arc::new(InMemoryStorage::default());
+let log: Arc<dyn CommandLog> = Arc::new(InMemoryCommandLog::default());
+let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
 
 // The config is the supervisor's: it reads the timing fields, the replication
 // chunk size, and the snapshot threshold/interval for the jobs it starts.
 let config = Arc::new(NodeConfig::default());
 
-// All nodes start as followers. The type argument is required because the
-// state parameter cannot be inferred from the constructor arguments.
-// The apply/snapshot and leader-write locks are caller-owned handles shared by
-// every state derived from this one.
-let follower = State::<Follower>::new(
+// All nodes start as followers. The context is shared by every state derived
+// from this one; its apply/snapshot and leader-write locks are caller-owned.
+let context = Arc::new(NodeContext::new(
     NodeId::new("node1"),
     Arc::clone(&cluster),
     Arc::clone(&log),
     Arc::clone(&storage),
-    Default::default(),
-    Default::default(),
-);
+    Arc::new(std::sync::Mutex::new(ApplySnapshot)),
+    Arc::new(tokio::sync::Mutex::new(LeaderWrite)),
+));
+let follower = State::<Follower>::new(context);
 
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
 let transition = Arc::new(tokio::sync::Mutex::new(Transition));
@@ -830,19 +838,17 @@ let runtime = NodeRuntime::new(
     Arc::clone(&node),
     Arc::clone(&jobs),
     config,
-    cluster,
-    log,
     transition,
 );
 let supervisor = NodeSupervisor::new(runtime);
 ```
 
-`NodeRuntime::new` returns `Arc<NodeRuntime>`. It verifies that the supplied cluster client
-and log are the same handles the state was built with, then attaches the runtime to the state's
-shared `NodeContext`. `NodeSupervisor::new` takes that runtime and returns `NodeSupervisor`. The
-runtime owns the node slot, job registry, configuration, and consensus operations; jobs hold a
-`Weak` reference to it, so the registry does not form a cycle. The attachment is one-shot for the
-node's lifetime. The supervisor's methods take `&self`.
+`NodeRuntime::new` returns `Arc<NodeRuntime>`. The cluster client, log, storage, and shared locks
+come from the `NodeContext` of the state already in the node slot; the constructor attaches the
+runtime to that shared context. `NodeSupervisor::new` takes that runtime and returns
+`NodeSupervisor`. The runtime owns the node slot, job registry, configuration, and consensus
+operations; jobs hold a `Weak` reference to it, so the registry does not form a cycle. The
+attachment is one-shot for the node's lifetime. The supervisor's methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.
@@ -1106,8 +1112,8 @@ waits for the task to be dropped.
 └── AGENTS.md           # instructions for agents working in this repo
 ```
 
-`../kiwi` is not a crate in this checkout: there is no `Cargo.toml`, source, or workspace member for
-it, and nothing named `kiwi` is built.
+`../kiwi` is the workspace's reference node crate: it composes the public `rafty` handles and
+serves the HTTP API.
 
 ## Current limitations (WIP)
 
@@ -1116,8 +1122,9 @@ This is the honest baseline, not a roadmap promise:
 - **No persistence.** Terms, role state, logs, commit/apply cursors, snapshots, and votes live in
   memory in caller-supplied objects. There is no durable `voted_for`, WAL, or restart recovery;
   the in-memory log and snapshot survive only as long as the objects the caller holds.
-- **No network layer.** The transport is traits only. There is no HTTP server/client, no wire
-  serialization pipeline, and no binary to run.
+- **No peer network layer.** The library's transport is traits only. There is no HTTP peer
+  transport or wire serialization pipeline; the `kiwi` crate supplies the binary and its HTTP
+  API router, but peer RPCs are not wired yet.
 - **No read protocol.** There is no linearizable read or read-index API; `State` has no get method
   and callers query `Storage::get` directly. `Get` is not logged. The election no-op establishes
   the current-term commit a future read-index protocol must wait for; it must not serve reads from

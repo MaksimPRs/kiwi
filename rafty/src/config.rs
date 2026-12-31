@@ -33,6 +33,9 @@ const DEFAULT_CLUSTER_ID: &str = "rafty";
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DEFAULT_ELECTION_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_REPLICATION_CHUNK_SIZE: usize = 1000;
+const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 1000;
+const DEFAULT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -49,6 +52,15 @@ pub struct Config {
     pub heartbeat_interval: Duration,
     #[serde(default = "default_election_timeout", deserialize_with = "deserialize_duration")]
     pub election_timeout: Duration,
+    /// Number of commands requested per log-replication round.
+    #[serde(default = "default_replication_chunk_size")]
+    pub replication_chunk_size: usize,
+    /// Take a snapshot once `last_applied - snapshot_index >= threshold`.
+    #[serde(default = "default_snapshot_threshold")]
+    pub snapshot_threshold: u64,
+    /// Period of the snapshot threshold check.
+    #[serde(default = "default_snapshot_interval", deserialize_with = "deserialize_duration")]
+    pub snapshot_interval: Duration,
     /// `true` only for the nodes that form the cluster for the first time.
     #[serde(default)]
     pub bootstrap: bool,
@@ -102,6 +114,12 @@ pub enum ConfigValidationError {
     },
     #[error("request-timeout must be greater than zero")]
     ZeroRequestTimeout,
+    #[error("replication-chunk-size must be greater than zero")]
+    ZeroReplicationChunkSize,
+    #[error("snapshot-threshold must be greater than zero")]
+    ZeroSnapshotThreshold,
+    #[error("snapshot-interval must be greater than zero")]
+    ZeroSnapshotInterval,
 }
 
 /// A failure while loading or parsing a bootstrap configuration.
@@ -237,6 +255,18 @@ fn default_heartbeat_interval() -> Duration {
 
 fn default_election_timeout() -> Duration {
     DEFAULT_ELECTION_TIMEOUT
+}
+
+fn default_replication_chunk_size() -> usize {
+    DEFAULT_REPLICATION_CHUNK_SIZE
+}
+
+fn default_snapshot_threshold() -> u64 {
+    DEFAULT_SNAPSHOT_THRESHOLD
+}
+
+fn default_snapshot_interval() -> Duration {
+    DEFAULT_SNAPSHOT_INTERVAL
 }
 
 fn deserialize_duration<'de, D>(deserializer: D) -> std::result::Result<Duration, D::Error>
@@ -417,6 +447,19 @@ config:
     node1: node1:1001
 "#;
 
+    const INVALID_SNAPSHOT_SETTINGS_CONFIG: &str = r#"
+config:
+  cluster-id: demo
+  current-node: node1
+  listen: 0.0.0.0:1001
+  advertise: node1:1001
+  replication-chunk-size: 0
+  snapshot-threshold: 0
+  snapshot-interval: 0s
+  nodes:
+    node1: node1:1001
+"#;
+
     #[rstest]
     #[case::duplicate_address(DUPLICATE_ADDRESS_CONFIG, "duplicate node address")]
     #[case::bootstrap_node_absent(MISSING_BOOTSTRAP_NODE_CONFIG, "bootstrap node [node9] must be present")]
@@ -442,6 +485,9 @@ config:
         assert!(config.bootstrap);
         assert_eq!(config.heartbeat_interval, Duration::from_millis(150));
         assert_eq!(config.election_timeout, Duration::from_secs(1));
+        assert_eq!(config.replication_chunk_size, 1000);
+        assert_eq!(config.snapshot_threshold, 1000);
+        assert_eq!(config.snapshot_interval, Duration::from_secs(1));
 
         let configuration = config.initial_configuration().unwrap();
         assert_eq!(configuration.voter_count(), 3);
@@ -583,6 +629,44 @@ config:
         let config = Config::from_yaml(yaml).unwrap();
 
         assert_eq!(config.request_timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn parses_replication_and_snapshot_settings() {
+        let yaml = r#"
+config:
+  cluster-id: demo
+  current-node: node1
+  listen: 0.0.0.0:1001
+  advertise: node1:1001
+  replication-chunk-size: 64
+  snapshot-threshold: 512
+  snapshot-interval: 250ms
+  nodes:
+    node1: node1:1001
+"#;
+        let config = Config::from_yaml(yaml).unwrap();
+
+        assert_eq!(config.replication_chunk_size, 64);
+        assert_eq!(config.snapshot_threshold, 512);
+        assert_eq!(config.snapshot_interval, Duration::from_millis(250));
+    }
+
+    #[rstest]
+    #[case::chunk_size("replication-chunk-size", "replication-chunk-size must be greater than zero")]
+    #[case::snapshot_threshold("snapshot-threshold", "snapshot-threshold must be greater than zero")]
+    #[case::snapshot_interval("snapshot-interval", "expected a positive number")]
+    fn rejects_zero_replication_or_snapshot_settings(#[case] field: &str, #[case] expected: &str) {
+        let yaml = INVALID_SNAPSHOT_SETTINGS_CONFIG.replace(
+            "  replication-chunk-size: 0\n  snapshot-threshold: 0\n  snapshot-interval: 0s\n",
+            &format!(
+                "  {field}: 0{unit}\n",
+                unit = if field == "snapshot-interval" { "s" } else { "" }
+            ),
+        );
+        let error = Config::from_yaml(&yaml).unwrap_err();
+
+        assert!(format!("{error:#}").contains(expected), "unexpected error: {error:#}");
     }
 
     #[test]

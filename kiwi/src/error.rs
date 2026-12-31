@@ -21,6 +21,9 @@ pub enum Error {
     /// A supervised node operation failed.
     #[error(transparent)]
     Supervisor(#[from] rafty::supervisor::SupervisorError),
+    /// A peer transport could not be created from the configuration.
+    #[error(transparent)]
+    Transport(#[from] rafty::remote_node::RemoteNodeError),
     /// An I/O operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

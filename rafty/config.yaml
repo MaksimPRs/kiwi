@@ -19,6 +19,12 @@ config:
   heartbeat-interval: 150ms
   # Must be greater than heartbeat-interval.
   election-timeout: 1s
+  # Number of log entries requested per catch-up round.
+  replication-chunk-size: 1000
+  # Take a snapshot once last_applied - snapshot_index reaches this threshold.
+  snapshot-threshold: 1000
+  # How often the snapshot threshold is checked.
+  snapshot-interval: 1s
   # `true` only when forming the cluster for the first time.
   bootstrap: true
   nodes:
