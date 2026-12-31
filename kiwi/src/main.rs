@@ -5,14 +5,15 @@
 //! the YAML file supplies the cluster topology. Precedence is CLI > environment >
 //! YAML > defaults.
 //!
-//! The composition layer builds every shared handle, then starts the bootstrap or join
-//! lifecycle. The peer transport is supplied by a separate module; this binary owns the
-//! HTTP API listener and the graceful shutdown that stops every background job.
+//! The DI container builds and retains every shared service, then the binary starts the
+//! bootstrap or join lifecycle through that container. The peer transport is supplied by
+//! a separate module; this binary owns the HTTP API listener and the graceful shutdown
+//! that stops every background job.
 
 use clap::Parser;
 use kiwi::build_router;
-use kiwi::di_container::build_provider_from_handles;
-use kiwi::node::{NodeHandles, RunningNode};
+use kiwi::di_container::build_provider_for;
+use kiwi::node::RunningNode;
 use rafty::cluster::{ClusterId, NodeAddress};
 use rafty::config::{Config, ConfigOverrides};
 use rafty::node_state::NodeId;
@@ -83,9 +84,8 @@ async fn run() -> Result<(), kiwi::error::Error> {
         cli.config.display()
     );
 
-    let handles = NodeHandles::from_config(&config);
-    let provider = build_provider_from_handles(handles.clone());
-    let app = build_router(provider);
+    let provider = build_provider_for(&config);
+    let app = build_router(provider.clone());
     let listener = tokio::net::TcpListener::bind(&cli.http_listen)
         .await
         .map_err(|source| kiwi::error::Error::Bind {
@@ -94,7 +94,7 @@ async fn run() -> Result<(), kiwi::error::Error> {
         })?;
     log::info!("listening on [{}]", cli.http_listen);
 
-    let running = RunningNode::start(handles).await?;
+    let running = RunningNode::start(provider).await?;
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;

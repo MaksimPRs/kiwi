@@ -1,13 +1,15 @@
-//! Composition and lifecycle wiring: retained handles, config mapping, bootstrap and
+//! Composition and lifecycle wiring: DI-owned services, config mapping, bootstrap and
 //! join startup, and shutdown of every registry-owned job.
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use kiwi::di_container::build_provider_from_handles;
-use kiwi::node::{NodeHandles, RunningNode};
+use dashmap::DashMap;
+use di::ServiceProvider;
+use kiwi::di_container::build_provider_for;
+use kiwi::node::RunningNode;
 use rafty::cluster::{ClusterConfiguration, ClusterId, ClusterMember, NodeAddress};
 use rafty::config::Config;
-use rafty::job::registry::JobKey;
+use rafty::job::registry::{JobKey, JobRegistry};
 use rafty::job::runtime::{NodeContext, NodeRuntime};
 use rafty::log::CommandLog;
 use rafty::node_state::{Node, NodeId};
@@ -74,29 +76,31 @@ async fn wait_until(description: &str, timeout: Duration, condition: impl Fn() -
     panic!("timed out waiting for {description}");
 }
 
-fn node_is_leader(handles: &NodeHandles) -> bool {
-    matches!(&*handles.node.load_full(), Node::Leader(_))
+fn node_is_leader(provider: &ServiceProvider) -> bool {
+    matches!(&*provider.get_required::<ArcSwap<Node>>().load_full(), Node::Leader(_))
 }
 
 #[tokio::test]
 async fn bootstrap_node_starts_the_supervisor_and_runs_its_jobs() {
-    let handles = NodeHandles::from_config(&config(BOOTSTRAP_CONFIG));
-    assert_eq!(handles.membership.configuration().voter_count(), 1);
+    let provider = build_provider_for(&config(BOOTSTRAP_CONFIG));
+    let cluster_client = provider.get_required::<ClusterClient>();
+    let jobs = provider.get_required::<JobRegistry>();
+    assert_eq!(cluster_client.membership().configuration().voter_count(), 1);
 
-    let running = RunningNode::start(handles.clone())
+    let running = RunningNode::start(provider.clone())
         .await
         .expect("bootstrap node must start");
-    assert!(handles.jobs.is_running(JobKey::ElectionCountdown));
-    assert!(handles.jobs.is_running(JobKey::Snapshot));
+    assert!(jobs.is_running(JobKey::ElectionCountdown));
+    assert!(jobs.is_running(JobKey::Snapshot));
     assert!(
-        handles.jobs.is_registered(JobKey::Join) == false,
+        jobs.is_registered(JobKey::Join) == false,
         "a bootstrap node must not install a join job"
     );
 
     wait_until(
         "the single bootstrap voter to elect itself",
         Duration::from_secs(2),
-        || node_is_leader(&handles),
+        || node_is_leader(&provider),
     )
     .await;
 
@@ -108,15 +112,15 @@ async fn bootstrap_node_starts_the_supervisor_and_runs_its_jobs() {
         JobKey::Join,
         JobKey::Snapshot,
     ] {
-        assert!(!handles.jobs.is_running(key), "{key:?} outlived shutdown");
+        assert!(!jobs.is_running(key), "{key:?} outlived shutdown");
     }
 }
 
 #[tokio::test]
-async fn provider_retains_the_same_shared_handles_and_maps_config() {
+async fn provider_owns_the_shared_services_and_maps_config() {
     let config = config(BOOTSTRAP_CONFIG);
-    let handles = NodeHandles::from_config(&config);
-    let provider = build_provider_from_handles(handles.clone());
+    let provider = build_provider_for(&config);
+    let same_provider = provider.clone();
 
     let node_config = provider.get_required::<NodeConfig>();
     assert_eq!(node_config.heartbeat_interval, config.heartbeat_interval);
@@ -128,23 +132,37 @@ async fn provider_retains_the_same_shared_handles_and_maps_config() {
 
     // The NodeContext regression: constructing a State takes a context, so the
     // container must resolve the same context the runtime attached to.
-    let context = provider.get_required::<NodeContext>();
-    assert!(Arc::ptr_eq(&context, &handles.context));
-    assert!(Arc::ptr_eq(&provider.get_required::<NodeRuntime>(), &handles.runtime));
+    assert!(Arc::ptr_eq(
+        &provider.get_required::<NodeContext>(),
+        &same_provider.get_required::<NodeContext>()
+    ));
+    assert!(Arc::ptr_eq(
+        &provider.get_required::<NodeRuntime>(),
+        &same_provider.get_required::<NodeRuntime>()
+    ));
     assert!(Arc::ptr_eq(
         &provider.get_required::<NodeSupervisor>(),
-        &handles.supervisor
+        &same_provider.get_required::<NodeSupervisor>()
     ));
     assert!(Arc::ptr_eq(
         &provider.get_required::<ClusterClient>(),
-        &handles.cluster_client
+        &same_provider.get_required::<ClusterClient>()
     ));
-    assert!(Arc::ptr_eq(&provider.get_required::<dyn CommandLog>(), &handles.log));
-    assert!(Arc::ptr_eq(&provider.get_required::<dyn Storage>(), &handles.storage));
-    assert!(Arc::ptr_eq(&provider.get_required::<ArcSwap<Node>>(), &handles.node));
+    assert!(Arc::ptr_eq(
+        &provider.get_required::<dyn CommandLog>(),
+        &same_provider.get_required::<dyn CommandLog>()
+    ));
+    assert!(Arc::ptr_eq(
+        &provider.get_required::<dyn Storage>(),
+        &same_provider.get_required::<dyn Storage>()
+    ));
+    assert!(Arc::ptr_eq(
+        &provider.get_required::<ArcSwap<Node>>(),
+        &same_provider.get_required::<ArcSwap<Node>>()
+    ));
     assert!(Arc::ptr_eq(
         &provider.get_required::<Mutex<Transition>>(),
-        &handles.transition
+        &same_provider.get_required::<Mutex<Transition>>()
     ));
 }
 
@@ -237,9 +255,11 @@ fn joining_configuration() -> ClusterConfiguration {
 
 #[tokio::test]
 async fn joining_node_runs_join_until_admitted_then_starts_consensus_jobs() {
-    let handles = NodeHandles::from_config(&config(JOIN_CONFIG));
+    let provider = build_provider_for(&config(JOIN_CONFIG));
+    let cluster_client = provider.get_required::<ClusterClient>();
+    let jobs = provider.get_required::<JobRegistry>();
     assert_eq!(
-        handles.membership.configuration().voter_count(),
+        cluster_client.membership().configuration().voter_count(),
         0,
         "a joiner must not start with a quorum"
     );
@@ -250,50 +270,51 @@ async fn joining_node_runs_join_until_admitted_then_starts_consensus_jobs() {
         leader_id: NodeId::new("node1"),
         configuration: joining_configuration(),
     });
-    handles.remote_nodes.insert(
-        NodeId::new("node1"),
-        RemoteNode::with_join(peer.clone(), peer.clone(), peer.clone(), peer.clone()),
-    );
+    provider
+        .get_required::<DashMap<NodeId, RemoteNode>>()
+        .insert(
+            NodeId::new("node1"),
+            RemoteNode::with_join(peer.clone(), peer.clone(), peer.clone(), peer.clone()),
+        );
 
-    let running = RunningNode::start(handles.clone())
+    let running = RunningNode::start(provider.clone())
         .await
         .expect("joining node must start its join flow");
-    assert!(handles.jobs.is_running(JobKey::Join));
+    assert!(jobs.is_running(JobKey::Join));
     assert!(
-        !handles.jobs.is_running(JobKey::ElectionCountdown),
+        !jobs.is_running(JobKey::ElectionCountdown),
         "a joiner must not campaign before admission"
     );
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
-        !handles.jobs.is_running(JobKey::ElectionCountdown),
+        !jobs.is_running(JobKey::ElectionCountdown),
         "a repeatedly rejected joiner must keep waiting"
     );
-    assert!(handles.jobs.is_running(JobKey::Join));
+    assert!(jobs.is_running(JobKey::Join));
 
     ready.store(true, Ordering::Release);
     wait_until(
         "the admitted joiner to start its consensus jobs",
         Duration::from_secs(2),
-        || handles.jobs.is_running(JobKey::ElectionCountdown),
+        || jobs.is_running(JobKey::ElectionCountdown),
     )
     .await;
     assert_eq!(
-        handles
-            .cluster_client
+        cluster_client
             .configuration()
             .get(&NodeId::new("node4"))
             .map(|member| member.is_learner()),
         Some(true)
     );
     assert!(
-        !handles.jobs.is_running(JobKey::Join),
+        !jobs.is_running(JobKey::Join),
         "the join job must be stopped after admission"
     );
 
     running.shutdown().await;
-    assert!(!handles.jobs.is_running(JobKey::ElectionCountdown));
-    assert!(!handles.jobs.is_running(JobKey::Snapshot));
+    assert!(!jobs.is_running(JobKey::ElectionCountdown));
+    assert!(!jobs.is_running(JobKey::Snapshot));
 }
 
 #[test]

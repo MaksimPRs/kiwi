@@ -1,18 +1,21 @@
 //! Dependency-injection wiring for one node.
 //!
-//! [`NodeHandles`] owns the actual allocations; this module only registers those same
-//! shared handles with the DI container so handlers and future modules resolve the
-//! node they are serving instead of constructing a second one.
+//! The DI container owns every shared allocation for a node. Membership, the cluster
+//! client, log and storage, the consensus locks and context, the node slot, the job
+//! registry, the runtime, and the supervisor are all singleton services built from
+//! other services. Handlers and the lifecycle resolve those services instead of
+//! receiving a second set of handles.
 
-use crate::node::NodeHandles;
+use crate::node::node_config_from;
 use arc_swap::ArcSwap;
-use di::{Ref, ServiceCollection, ServiceProvider, singleton, singleton_as_self};
+use dashmap::DashMap;
+use di::{Ref, ServiceCollection, ServiceProvider, existing_as_self, singleton, singleton_as_self};
 use rafty::config::{Config, DEFAULT_REQUEST_TIMEOUT};
 use rafty::job::registry::JobRegistry;
 use rafty::job::runtime::{NodeContext, NodeRuntime};
 use rafty::log::{CommandLog, InMemoryCommandLog};
-use rafty::node_state::{ApplySnapshot, LeaderWrite, Node, NodeId};
-use rafty::remote_node::ClusterClient;
+use rafty::node_state::{ApplySnapshot, LeaderWrite, Node, NodeId, State, states::Follower};
+use rafty::remote_node::{ClusterClient, RemoteNode};
 use rafty::storage::{InMemoryStorage, Storage};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 use std::sync::Mutex as StdMutex;
@@ -21,86 +24,92 @@ use tokio::sync::Mutex;
 
 /// Builds the DI container for a node from a validated bootstrap configuration.
 pub fn build_provider_for(config: &Config) -> ServiceProvider {
-    build_provider_from_handles(NodeHandles::from_config(config))
+    assemble(Some(config.clone()), config.node_id.clone(), config.request_timeout)
 }
 
 /// Builds the DI container for an in-process node without a configuration file.
 ///
-/// This is the lightweight path used by router tests; it still builds the full shared
-/// handle set through [`NodeHandles::standalone`].
+/// This is the lightweight path used by router tests; it still builds the full set of
+/// shared services through the DI container.
 pub fn build_provider(node_id: &str) -> ServiceProvider {
-    build_provider_from_handles(NodeHandles::standalone(node_id))
+    assemble(None, NodeId::new(node_id), DEFAULT_REQUEST_TIMEOUT)
 }
 
-/// Registers one node's already-built shared handles with a DI container.
-///
-/// The caller keeps its own [`NodeHandles`] clone, so the node, supervisor, jobs, and
-/// every lock are the exact allocations the handlers resolve.
-pub fn build_provider_from_handles(handles: NodeHandles) -> ServiceProvider {
-    let request_timeout = handles
-        .config
-        .as_ref()
-        .map(|config| config.request_timeout)
-        .unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+fn assemble(config: Option<Config>, node_id: NodeId, request_timeout: Duration) -> ServiceProvider {
+    let node_config = config.as_ref().map(node_config_from).unwrap_or_default();
+    let mut services = ServiceCollection::new();
+    if let Some(config) = config {
+        services.add(existing_as_self(config));
+    }
 
-    ServiceCollection::new()
-        .add(singleton::<dyn CommandLog, InMemoryCommandLog>().from({
-            let log = handles.log_impl.clone();
-            move |_| log.clone()
+    services
+        .add(existing_as_self(node_id))
+        .add(existing_as_self(request_timeout))
+        .add(existing_as_self(node_config))
+        .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Ref::new(DashMap::new())))
+        .add(singleton_as_self::<ClusterClient>().from(cluster_client))
+        .add(singleton_as_self::<InMemoryCommandLog>().from(|_| Ref::new(InMemoryCommandLog::default())))
+        .add(singleton::<dyn CommandLog, InMemoryCommandLog>().from(|provider| {
+            let log: Ref<dyn CommandLog> = provider.get_required::<InMemoryCommandLog>();
+            log
         }))
-        .add(singleton::<dyn Storage, InMemoryStorage>().from({
-            let storage = handles.storage_impl.clone();
-            move |_| storage.clone()
+        .add(singleton_as_self::<InMemoryStorage>().from(|_| Ref::new(InMemoryStorage::default())))
+        .add(singleton::<dyn Storage, InMemoryStorage>().from(|provider| {
+            let storage: Ref<dyn Storage> = provider.get_required::<InMemoryStorage>();
+            storage
         }))
-        .add(singleton_as_self::<JobRegistry>().from({
-            let jobs = handles.jobs.clone();
-            move |_| jobs.clone()
-        }))
-        .add(singleton_as_self::<Duration>().from(move |_| Ref::new(request_timeout)))
-        .add(singleton_as_self::<NodeConfig>().from({
-            let config = handles.node_config.clone();
-            move |_| config.clone()
-        }))
-        .add(singleton_as_self::<NodeId>().from({
-            let node_id = handles.node_id.clone();
-            move |_| Ref::new(node_id.clone())
-        }))
-        .add(singleton_as_self::<StdMutex<ApplySnapshot>>().from({
-            let apply = handles.apply.clone();
-            move |_| apply.clone()
-        }))
-        .add(singleton_as_self::<Mutex<LeaderWrite>>().from({
-            let writes = handles.writes.clone();
-            move |_| writes.clone()
-        }))
-        .add(singleton_as_self::<Mutex<Transition>>().from({
-            let transition = handles.transition.clone();
-            move |_| transition.clone()
-        }))
-        .add(singleton_as_self::<ClusterClient>().from({
-            let client = handles.cluster_client.clone();
-            move |_| client.clone()
-        }))
-        .add(singleton_as_self::<NodeContext>().from({
-            let context = handles.context.clone();
-            move |_| context.clone()
-        }))
-        .add(singleton_as_self::<ArcSwap<Node>>().from({
-            let node = handles.node.clone();
-            move |_| node.clone()
-        }))
-        .add(singleton_as_self::<NodeRuntime>().from({
-            let runtime = handles.runtime.clone();
-            move |_| runtime.clone()
-        }))
-        .add(singleton_as_self::<NodeSupervisor>().from({
-            let supervisor = handles.supervisor.clone();
-            move |_| supervisor.clone()
-        }))
-        .add(singleton_as_self::<NodeHandles>().from({
-            let node = handles.clone();
-            move |_| Ref::new(node.clone())
-        }))
+        .add(singleton_as_self::<StdMutex<ApplySnapshot>>().from(|_| Ref::new(StdMutex::new(ApplySnapshot))))
+        .add(singleton_as_self::<Mutex<LeaderWrite>>().from(|_| Ref::new(Mutex::new(LeaderWrite))))
+        .add(singleton_as_self::<JobRegistry>().from(|_| Ref::new(JobRegistry::from_current())))
+        .add(singleton_as_self::<Mutex<Transition>>().from(|_| Ref::new(Mutex::new(Transition))))
+        .add(singleton_as_self::<NodeContext>().from(node_context))
+        .add(singleton_as_self::<ArcSwap<Node>>().from(node_slot))
+        .add(singleton_as_self::<NodeRuntime>().from(node_runtime))
+        .add(
+            singleton_as_self::<NodeSupervisor>()
+                .from(|provider| Ref::new(NodeSupervisor::new(provider.get_required::<NodeRuntime>()))),
+        )
         .build_provider()
         .expect("Unable to create DI configuration")
+}
+
+fn cluster_client(provider: &ServiceProvider) -> Ref<ClusterClient> {
+    let node_id = provider.get_required::<NodeId>();
+    let remote_nodes = provider.get_required::<DashMap<NodeId, RemoteNode>>();
+    let request_timeout = *provider.get_required::<Duration>();
+    let client = match provider.get::<Config>() {
+        Some(config) => {
+            let membership = config
+                .initial_membership()
+                .expect("validated configuration has a valid initial membership");
+            ClusterClient::with_membership(node_id.as_ref().clone(), membership, remote_nodes, request_timeout)
+        }
+        None => ClusterClient::new(node_id.as_ref().clone(), remote_nodes, request_timeout),
+    };
+    Ref::new(client)
+}
+
+fn node_context(provider: &ServiceProvider) -> Ref<NodeContext> {
+    Ref::new(NodeContext::new(
+        provider.get_required::<NodeId>().as_ref().clone(),
+        provider.get_required::<ClusterClient>(),
+        provider.get_required::<dyn CommandLog>(),
+        provider.get_required::<dyn Storage>(),
+        provider.get_required::<StdMutex<ApplySnapshot>>(),
+        provider.get_required::<Mutex<LeaderWrite>>(),
+    ))
+}
+
+fn node_slot(provider: &ServiceProvider) -> Ref<ArcSwap<Node>> {
+    let follower = State::<Follower>::new(provider.get_required::<NodeContext>());
+    Ref::new(ArcSwap::from_pointee(Node::Follower(follower)))
+}
+
+fn node_runtime(provider: &ServiceProvider) -> Ref<NodeRuntime> {
+    NodeRuntime::new(
+        provider.get_required::<ArcSwap<Node>>(),
+        provider.get_required::<JobRegistry>(),
+        provider.get_required::<NodeConfig>(),
+        provider.get_required::<Mutex<Transition>>(),
+    )
 }
