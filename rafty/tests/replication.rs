@@ -23,7 +23,7 @@ use support::*;
 fn long_config() -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(5),
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -72,7 +72,7 @@ async fn leader_with(behavior: Behavior, config: Arc<NodeConfig>) -> LeaderFixtu
         .start_election()
         .await
         .expect("election should succeed");
-    let (supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), config, client, log.clone());
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), config);
     LeaderFixture {
         supervisor,
         jobs,
@@ -103,7 +103,7 @@ fn follower_fixture(
     config: Arc<NodeConfig>,
 ) -> FollowerFixture {
     let state = follower_state(id, log.clone(), storage.clone(), Arc::clone(&client));
-    let (supervisor, jobs, handle) = harness(Node::Follower(state), test_registry(), config, client, log.clone());
+    let (supervisor, jobs, handle) = harness(Node::Follower(state), test_registry(), config);
     FollowerFixture {
         supervisor,
         jobs,
@@ -594,7 +594,7 @@ async fn leader_serves_a_snapshot_and_follower_continues_from_its_boundary() {
 async fn snapshot_job_compacts_once_the_threshold_is_reached() {
     let config = Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(5),
         replication_chunk_size: 1024,
         snapshot_threshold: 2,
         snapshot_interval: Duration::from_millis(100),
@@ -656,13 +656,7 @@ async fn a_failed_compaction_keeps_the_old_snapshot_and_log() {
     let storage = Arc::new(FakeStorage::default());
     let client = cluster_client("node1", &[]);
     let state = follower_state("node1", log.clone(), storage, Arc::clone(&client));
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, _handle) = harness(Node::Follower(state), test_registry(), long_config());
 
     assert!(supervisor.snapshot().is_err());
     assert!(log.snapshot().is_none());
@@ -904,13 +898,7 @@ async fn a_failed_apply_stops_at_the_failing_entry_and_retries(#[case] commands:
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&client),
     );
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, _handle) = harness(Node::Follower(state), test_registry(), long_config());
 
     let entries: Vec<_> = commands
         .iter()
@@ -981,13 +969,7 @@ async fn a_leader_does_not_commit_before_the_quorum_reply() {
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
     let leader = state.into_candidate().into_leader();
-    let (_supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (_supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config());
     let leader = expect_leader(&handle.load());
     let push = tokio::spawn(async move { leader.push(set("alpha", 1)).await });
 
@@ -1026,13 +1008,7 @@ async fn the_election_noop_commits_earlier_uncommitted_entries() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let leader = state.into_candidate().start_election().await.unwrap();
-    let (_supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (_supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config());
     let leader = expect_leader(&handle.load());
     assert_eq!(leader.term(), Term::new(2));
     assert_eq!(log.entry(LogIndex::new(2)).unwrap().command, Command::Noop);
@@ -1133,13 +1109,7 @@ async fn a_follower_rejects_a_mismatched_prefix_with_conflict_hints_and_starts_c
         .unwrap();
     assert_eq!(state.leader_id(), Some(&node_id("leader")));
 
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, _handle) = harness(Node::Follower(state), test_registry(), long_config());
 
     let response = supervisor
         .process_append_entries(ClusterMessage::new(
@@ -1441,7 +1411,7 @@ async fn snapshots_are_threshold_gated_and_can_be_forced_on_demand() {
 async fn maybe_snapshot_takes_a_snapshot_at_the_threshold_boundary() {
     let config = Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(5),
         replication_chunk_size: 1024,
         snapshot_threshold: 2,
         snapshot_interval: Duration::from_secs(3600),
@@ -1607,13 +1577,7 @@ async fn a_failed_snapshot_install_restores_the_previous_storage() {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&client),
     );
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        Arc::clone(&log) as Arc<dyn CommandLog>,
-    );
+    let (supervisor, jobs, _handle) = harness(Node::Follower(state), test_registry(), long_config());
 
     supervisor
         .process_heartbeat(heartbeat(
@@ -2162,13 +2126,7 @@ async fn a_term_advance_waits_for_an_in_flight_commit() {
         Arc::clone(&client),
     );
     let leader = state.into_candidate().start_election().await.unwrap();
-    let (supervisor, jobs, handle) = harness(
-        Node::Leader(leader.clone()),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader.clone()), test_registry(), long_config());
 
     let gate = AdvanceCommitGate::new();
     let gate_release = gate.release_on_drop();

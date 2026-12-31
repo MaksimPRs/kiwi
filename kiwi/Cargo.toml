@@ -1,0 +1,30 @@
+[package]
+name = "kiwi"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "kiwi"
+
+[dependencies]
+rafty = { path = "../rafty" }
+
+clap = { workspace = true }
+dashmap = { workspace = true }
+arc-swap = { workspace = true }
+log = { workspace = true }
+pretty_env_logger = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+axum = { workspace = true }
+dotenvy = { workspace = true }
+more-di = { workspace = true }
+more-di-axum = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+tower = { workspace = true }

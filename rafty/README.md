@@ -79,7 +79,7 @@ flowchart LR
 `State<S>` is the typed role value. It holds the role marker and its role-owned data (the
 follower's recorded leader and the leader's elected term) plus one `NodeContext` shared by every
 state derived from the node. The context holds the node identity, term, cluster client, log,
-storage, and shared apply and leader-write locks; it lives with the crate-private `NodeRuntime`.
+storage, and shared apply and leader-write locks; it lives with the `NodeRuntime`.
 `State` carries no job machinery: no job registry, no `NodeConfig`, and no method that starts a
 job. Its public operation methods are facades for the runtime's shared consensus operations.
 
@@ -139,7 +139,7 @@ leader message, and a higher-term message each raise it. An in-flight leader wri
 fails its term check and cannot commit after the demotion.
 
 Outbound RPC responses with a higher term also drive a transition. Every state from one node points
-at the same `NodeContext`; `NodeSupervisor::new` establishes one one-shot attachment from that
+at the same `NodeContext`; `NodeRuntime::new` establishes one one-shot attachment from that
 context to the runtime. `State<Leader>::push`, `send_heartbeat`, the configuration operations, and
 `State<Candidate>::start_election` observe the highest response term; when it is above the
 installed node's term, the runtime takes the shared transition lock, re-checks the installed role
@@ -149,11 +149,11 @@ effect. A response that arrives after a prompt quorum return is retained by a bo
 observer task and reaches the same runtime transition; that transition re-checks the installed
 term under the lock, so a stale late response does not create a second transition. A standalone
 state without an attached runtime has no installed node to replace and only raises the shared
-term. Constructing a second supervisor for the same node panics; the attachment lasts for the
-node's lifetime.
+term. Constructing a second installed runtime (or supervisor) for the same node panics; the
+attachment lasts for the node's lifetime.
 
 Role changes and writes to the shared node are serialized by one transition mutex.
-`NodeSupervisor` and the built-in jobs use the crate-private `NodeRuntime`'s shared context and
+`NodeSupervisor` and the built-in jobs use the `NodeRuntime`'s shared context and
 operations.
 Every mutex has a named payload type: the public `Transition` marker for node transitions,
 and domain-specific marker or state structs for the other locks.
@@ -600,7 +600,7 @@ best-effort acks sent to newly added members.
 | `cluster` | `ClusterId`, `NodeAddress`, `ClusterConfiguration`, `ConfigChange`, `ConfigurationPlan`, and `ClusterMembership`. |
 | `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. `State` is the typed role value plus a shared `NodeContext`; its role-scoped operations are facades over the runtime's consensus operations. |
 | `supervisor` | `NodeSupervisor`, `NodeConfig`, and the `Transition` lock marker. Orchestrates inbound RPCs and explicit role transitions using the runtime's operations, commits roles through its reconciliation path, and exposes snapshot entry points. |
-| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, and the crate-private `NodeRuntime` with shared handles, consensus operations, and role-job lifecycle helpers, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their bounded execution and transition logic. |
+| `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, and the `NodeRuntime` with shared handles, consensus operations, and role-job lifecycle helpers, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their bounded execution and transition logic. |
 | `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
@@ -795,6 +795,7 @@ expects that.
 ```rust
 use arc_swap::ArcSwap;
 use rafty::job::registry::JobRegistry;
+use rafty::job::runtime::NodeRuntime;
 use rafty::log::InMemoryCommandLog;
 use rafty::node_state::{Node, NodeId, State, states::Follower};
 use rafty::storage::InMemoryStorage;
@@ -825,7 +826,7 @@ let follower = State::<Follower>::new(
 
 let node = Arc::new(ArcSwap::from_pointee(Node::Follower(follower)));
 let transition = Arc::new(tokio::sync::Mutex::new(Transition));
-let supervisor = NodeSupervisor::new(
+let runtime = NodeRuntime::new(
     Arc::clone(&node),
     Arc::clone(&jobs),
     config,
@@ -833,13 +834,15 @@ let supervisor = NodeSupervisor::new(
     log,
     transition,
 );
+let supervisor = NodeSupervisor::new(runtime);
 ```
 
-`NodeSupervisor::new` returns `Arc<NodeSupervisor>`. It verifies that the supplied cluster client
-and log are the same handles the state was built with, then attaches a crate-private
-`NodeRuntime` to the state's shared `NodeContext`. The runtime owns the node slot, job registry,
-configuration, and consensus operations; jobs hold a `Weak` reference to it, so the registry does
-not form a cycle. The attachment is one-shot for the node's lifetime. The methods take `&self`.
+`NodeRuntime::new` returns `Arc<NodeRuntime>`. It verifies that the supplied cluster client
+and log are the same handles the state was built with, then attaches the runtime to the state's
+shared `NodeContext`. `NodeSupervisor::new` takes that runtime and returns `NodeSupervisor`. The
+runtime owns the node slot, job registry, configuration, and consensus operations; jobs hold a
+`Weak` reference to it, so the registry does not form a cycle. The attachment is one-shot for the
+node's lifetime. The supervisor's methods take `&self`.
 
 `JobRegistry::from_current()` uses the current Tokio runtime and panics if called outside one. Use
 `JobRegistry::new(runtime)` if the registry should own a runtime instead.

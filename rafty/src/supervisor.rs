@@ -2,35 +2,31 @@
 //!
 //! `NodeSupervisor` owns the orchestration of inbound vote, heartbeat, append,
 //! and log-request handling, as well as explicit role transitions. The shared
-//! handles, locks, and message-application operations live in the crate-private
+//! handles, locks, and message-application operations live in the
 //! `NodeRuntime`; built-in jobs own their own bounded workflows.
 
-use crate::job::registry::JobRegistry;
 use crate::job::runtime::NodeRuntime;
-use crate::log::{CommandLog, LogError};
+use crate::log::LogError;
 use crate::node_state::{Node, NodeId, NodeStateError, State, states::Follower};
-use crate::remote_node::ClusterClient;
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
 };
 use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Metadata, Term};
-use arc_swap::ArcSwap;
 use log::warn;
 use std::ops::Mul;
 use std::range::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     /// Range of randomized `Duration` used by the election countdown.
     pub election_timeout: RangeInclusive<Duration>,
     /// Period between leader heartbeats.
-    pub heartbeat_period: Duration,
+    pub heartbeat_interval: Duration,
     /// Number of commands requested per log-replication round.
     pub replication_chunk_size: usize,
     /// Take a snapshot once `last_applied - snapshot_index >= threshold`.
@@ -45,10 +41,10 @@ pub struct Transition;
 
 impl Default for NodeConfig {
     fn default() -> Self {
-        let heartbeat_period = Duration::from_millis(50);
+        let heartbeat_interval = Duration::from_millis(50);
         Self {
-            election_timeout: (heartbeat_period.mul(3)..=heartbeat_period.mul(6)).into(),
-            heartbeat_period,
+            election_timeout: (heartbeat_interval.mul(3)..=heartbeat_interval.mul(6)).into(),
+            heartbeat_interval,
             replication_chunk_size: 1000,
             snapshot_threshold: 1000,
             snapshot_interval: Duration::from_secs(1),
@@ -75,7 +71,7 @@ pub enum SupervisorError {
 /// The public boundary for inbound RPCs, explicit transitions, and snapshots.
 ///
 /// The supervisor orchestrates an operation using the shared handles and
-/// message-application operations on the crate-private `NodeRuntime`, and
+/// message-application operations on the `NodeRuntime`, and
 /// commits the resulting role through the runtime's single reconciliation path.
 #[derive(Debug)]
 pub struct NodeSupervisor {
@@ -83,46 +79,13 @@ pub struct NodeSupervisor {
 }
 
 impl NodeSupervisor {
-    /// Creates a supervisor for `node`.
+    /// Creates a supervisor over an installed `runtime`.
     ///
-    /// The state stored in `node` must have been built with the same
-    /// `cluster_nodes` and `log` handles passed here (the supervisor verifies
-    /// this). The supervisor binds the one shared runtime context to the
-    /// states already stored in the handle; every state derived from this node
-    /// then reaches the same owner. The attachment is one-shot for the node's
-    /// lifetime: a second supervisor for the same node panics, even after the
-    /// first supervisor is dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a supervisor has already been attached to the node, or when
-    /// the supplied cluster client/log are not the handles the state was built
-    /// with.
-
-    // FIXME Every new function should accept only the parameters of type,
-    // defined in struct, wrapped in Arc. It's DI container's responsibility
-    // to ensure that all dependencies are supplied properly, not the struct
-    // itself.
-    pub fn new(
-        node: Arc<ArcSwap<Node>>,
-        jobs: Arc<JobRegistry>,
-        config: Arc<NodeConfig>,
-        cluster_nodes: Arc<ClusterClient>,
-        log: Arc<dyn CommandLog>,
-        transition: Arc<Mutex<Transition>>,
-    ) -> Arc<Self> {
-        let loaded = node.load_full();
-        let context = Arc::clone(loaded.context());
-        assert!(
-            Arc::ptr_eq(&context.cluster_nodes, &cluster_nodes),
-            "NodeSupervisor::new must receive the same ClusterClient the state was built with"
-        );
-        assert!(
-            Arc::ptr_eq(&context.log, &log),
-            "NodeSupervisor::new must receive the same CommandLog the state was built with"
-        );
-        let runtime = NodeRuntime::attach(context, node, jobs, config, transition);
-        Arc::new(Self { runtime })
+    /// The runtime is the node's single owner. It attached itself to the
+    /// shared context when it was created by [`NodeRuntime::new`], so every
+    /// state derived from the node already reaches it.
+    pub fn new(runtime: Arc<NodeRuntime>) -> Self {
+        Self { runtime }
     }
 
     pub fn load(&self) -> Arc<Node> {

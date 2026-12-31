@@ -30,7 +30,7 @@ use thiserror::Error;
 mod validation;
 
 const DEFAULT_CLUSTER_ID: &str = "rafty";
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DEFAULT_ELECTION_TIMEOUT: Duration = Duration::from_secs(1);
 

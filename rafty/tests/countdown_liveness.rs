@@ -128,8 +128,6 @@ async fn election_win_then_immediate_step_down_leaves_a_live_countdown() {
         Node::Follower(state),
         test_registry(),
         config(Duration::from_millis(50), Duration::from_secs(10)),
-        client,
-        log,
     );
     supervisor.start().await.unwrap();
 

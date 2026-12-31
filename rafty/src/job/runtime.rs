@@ -1,4 +1,4 @@
-//! The crate-private shared handles and consensus operations for one node.
+//! The shared handles and consensus operations for one node.
 //!
 //! `NodeRuntime` holds the node-scoped consensus handles and locks and owns the
 //! operation logic. It also provides the single role-commit path. The election,
@@ -35,7 +35,6 @@ use crate::transport::model::{ClusterMessage, LogIndex, Metadata, NodeAware, Ter
 use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
-use serde_saphyr::granit_parser::input::SkipTabs::No;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak};
 use std::time::Duration;
@@ -54,7 +53,7 @@ const MAX_TIMEOUT: Duration = Duration::from_millis(500);
 /// every state of the node. There is one supervisor attachment for the node's
 /// lifetime: constructing a second supervisor for the same node panics.
 #[derive(Debug)]
-pub(crate) struct NodeContext {
+pub struct NodeContext {
     pub(crate) node_id: NodeId,
     pub(crate) cluster_nodes: Arc<ClusterClient>,
     pub(crate) log: Arc<dyn CommandLog>,
@@ -65,14 +64,14 @@ pub(crate) struct NodeContext {
     /// Serializes leader writes so appends cannot be replicated out of order.
     pub(crate) writes: Arc<AsyncMutex<LeaderWrite>>,
     /// The one shared, one-shot attachment to the installed owner. It is
-    /// established by `NodeSupervisor::new` and shared by every state of the
+    /// established by `NodeRuntime::new` and shared by every state of the
     /// node; a second supervisor for the same node panics even after the first
     /// supervisor is dropped.
     runtime: OnceLock<Weak<NodeRuntime>>,
 }
 
 impl NodeContext {
-    pub(crate) fn new(
+    pub fn new(
         node_id: NodeId,
         cluster_nodes: Arc<ClusterClient>,
         log: Arc<dyn CommandLog>,
@@ -119,11 +118,23 @@ impl NodeContext {
     fn attach(&self, runtime: Weak<NodeRuntime>) {
         self.runtime
             .set(runtime)
-            .expect("a NodeSupervisor is already attached to this node");
+            .expect("a runtime is already attached to this node");
     }
 
     pub(crate) fn runtime(&self) -> Option<Arc<NodeRuntime>> {
         self.runtime.get().and_then(Weak::upgrade)
+    }
+
+    /// Returns the attached owner, or a fresh standalone-mode runtime over
+    /// this context when no supervisor has been attached.
+    pub(crate) fn runtime_or_standalone(self: &Arc<Self>) -> Arc<NodeRuntime> {
+        if let Some(runtime) = self.runtime() {
+            return runtime;
+        }
+        Arc::new(NodeRuntime {
+            context: Arc::clone(self),
+            installed: None,
+        })
     }
 }
 
@@ -137,17 +148,17 @@ const ROLE_JOB_KEYS: [JobKey; 3] = [
 ];
 
 #[derive(Debug)]
-struct InstalledRuntime {
-    node: Arc<ArcSwap<Node>>,
+pub(crate) struct InstalledRuntime {
+    pub(crate) node: Arc<ArcSwap<Node>>,
     /// Serializes writes to `node`.
-    transition: Arc<AsyncMutex<Transition>>,
-    job_registry: Arc<JobRegistry>,
-    config: Arc<NodeConfig>,
+    pub(crate) transition: Arc<AsyncMutex<Transition>>,
+    pub(crate) job_registry: Arc<JobRegistry>,
+    pub(crate) config: Arc<NodeConfig>,
 }
 
 /// The node runtime: shared consensus handles and operations over one node.
 ///
-/// The same type serves an installed node (created by `NodeSupervisor::new`)
+/// The same type serves an installed node (created by [`NodeRuntime::new`])
 /// and the standalone mode used by public [`State`] operations without a
 /// supervisor. Only an installed runtime has a node slot, transition lock, job
 /// registry, and runtime configuration; standalone operations use only the
@@ -155,7 +166,7 @@ struct InstalledRuntime {
 /// their workflows; the runtime provides the operations and single role-commit
 /// path they use.
 #[derive(Debug)]
-pub(crate) struct NodeRuntime {
+pub struct NodeRuntime {
     context: Arc<NodeContext>,
     installed: Option<InstalledRuntime>,
 }
@@ -178,32 +189,25 @@ struct ReplicationResult {
 }
 
 impl NodeRuntime {
-    /// Returns the owner for a state context.
+    /// Constructs the installed runtime for `node`.
     ///
-    /// With a supervisor attached this is the installed runtime. Otherwise a
-    /// fresh standalone-mode runtime is created over the shared context; it has
-    /// no node slot, transition lock, or job registry, so it only performs the
-    /// documented standalone behavior (raise the shared term, never install or
-    /// transition a node).
-    pub(crate) fn owner(context: Arc<NodeContext>) -> Arc<Self> {
-        if let Some(runtime) = context.runtime() {
-            return runtime;
-        }
-        Arc::new(Self {
-            context,
-            installed: None,
-        })
-    }
-
-    /// Constructs the installed runtime and binds every state of this node to
-    /// it through the shared context.
-    pub(crate) fn attach(
-        context: Arc<NodeContext>,
+    /// Creating the runtime binds every state of this node to it through the
+    /// shared context.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a runtime has already been attached to the node, or when
+    /// the supplied cluster client/log are not the handles the state was built
+    /// with.
+    // FIXME remove Weak reference from Context, or even get rid of NodeContext
+    // completely
+    pub fn new(
         node: Arc<ArcSwap<Node>>,
         job_registry: Arc<JobRegistry>,
         config: Arc<NodeConfig>,
         transition: Arc<AsyncMutex<Transition>>,
     ) -> Arc<Self> {
+        let context = Arc::clone(node.load_full().context());
         let runtime = Arc::new(Self {
             context,
             installed: Some(InstalledRuntime {
@@ -1216,7 +1220,7 @@ impl NodeRuntime {
 
     fn start_heartbeat(self: &Arc<Self>) {
         let job = Arc::new(HeartbeatPollingJob::new(
-            self.installed().config.heartbeat_period,
+            self.installed().config.heartbeat_interval,
             Arc::downgrade(self),
         ));
         self.installed().job_registry.register_and_start(job);
