@@ -6,6 +6,11 @@
 - If a question implies a change, answer it and describe the proposed change; apply it only after the user explicitly asks for that change ("do it", "go ahead", "implement it").
 - Read-only investigation (reading, searching, `git diff`, builds) is fine; leave the working tree untouched and do not discard or rewrite the user's uncommitted changes.
 
+## Task branches and agent workspaces
+
+- Every task is performed on the branch associated with that task. If no branch exists, create one from the branch containing its required dependencies (or `master`) and use the task/issue number and title to name it. Do not mix changes for different tasks in one branch.
+- When agents are involved, give each agent its own workspace for its task branch, such as a separate `git worktree`. Agents must not share a working tree; the integrating agent reviews and combines the task branches.
+
 ## Build artifacts — do not read
 
 - `target/` (at the repo root and any nested one) holds Cargo build output. Never read, glob, grep, or open files under it.
