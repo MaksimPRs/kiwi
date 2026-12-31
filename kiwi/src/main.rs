@@ -5,21 +5,23 @@
 //! the YAML file supplies the cluster topology. Precedence is CLI > environment >
 //! YAML > defaults.
 //!
-//! The DI container builds and retains every shared service while the binary resolves the
-//! services the lifecycle needs and passes them explicitly. The peer transport is
-//! supplied by a separate module; this binary owns the HTTP API listener and the
+//! The DI container builds and retains every shared service, including the default
+//! HTTP/JSON peer transport. The binary resolves the services the lifecycle needs and
+//! passes them explicitly; it owns both the client API and peer listeners, and the
 //! graceful shutdown that stops every background job.
 
 use clap::Parser;
-use kiwi::build_router;
+use dashmap::DashMap;
 use kiwi::di_container::build_provider_for;
 use kiwi::node::RunningNode;
+use kiwi::{build_peer_router, build_router};
 use rafty::cluster::{ClusterId, NodeAddress};
 use rafty::config::{Config, ConfigOverrides};
 use rafty::job::registry::JobRegistry;
 use rafty::node_state::NodeId;
-use rafty::remote_node::ClusterClient;
+use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeFactory};
 use rafty::supervisor::NodeSupervisor;
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -90,13 +92,23 @@ async fn run() -> Result<(), kiwi::error::Error> {
     let config = config.into_inner();
     let provider = build_provider_for(&config);
     let app = build_router(provider.clone());
-    let listener = tokio::net::TcpListener::bind(&cli.http_listen)
+    let peer_app = build_peer_router(provider.clone());
+
+    let api_listener = tokio::net::TcpListener::bind(&cli.http_listen)
         .await
         .map_err(|source| kiwi::error::Error::Bind {
             address: cli.http_listen.clone(),
             source,
         })?;
-    log::info!("listening on [{}]", cli.http_listen);
+    let peer_address = config.listen.to_string();
+    let peer_listener = tokio::net::TcpListener::bind((config.listen.host(), config.listen.port()))
+        .await
+        .map_err(|source| kiwi::error::Error::Bind {
+            address: peer_address.clone(),
+            source,
+        })?;
+    log::info!("HTTP API listening on [{}]", cli.http_listen);
+    log::info!("peer RPC listener listening on [{}]", peer_address);
 
     let running = RunningNode::start(
         provider.get_required::<JobRegistry>(),
@@ -104,16 +116,68 @@ async fn run() -> Result<(), kiwi::error::Error> {
         config,
         provider.get_required::<NodeSupervisor>(),
         provider.get_required::<ClusterClient>(),
+        provider.get_required::<dyn RemoteNodeFactory>(),
+        provider.get_required::<DashMap<NodeId, RemoteNode>>(),
     )
     .await?;
-    let served = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let served = serve_listeners(api_listener, app, peer_listener, peer_app).await;
 
     log::info!("shutdown requested; stopping background jobs");
     running.shutdown().await;
     served?;
     Ok(())
+}
+
+/// Serves both listeners and drains them together on the shutdown signal.
+///
+/// The watch channel gives both servers the same shutdown trigger. If either
+/// listener stops on its own, the other one is told to stop as well; neither task
+/// outlives this function.
+async fn serve_listeners(
+    api_listener: tokio::net::TcpListener,
+    api: axum::Router,
+    peer_listener: tokio::net::TcpListener,
+    peer: axum::Router,
+) -> std::io::Result<()> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let api = axum::serve(api_listener, api)
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()))
+        .into_future();
+    let peer = axum::serve(peer_listener, peer)
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()))
+        .into_future();
+    tokio::pin!(api);
+    tokio::pin!(peer);
+
+    tokio::select! {
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(true);
+            api.await?;
+            peer.await?;
+        }
+        result = &mut api => {
+            let _ = shutdown_tx.send(true);
+            let peer_result = peer.await;
+            result?;
+            peer_result?;
+        }
+        result = &mut peer => {
+            let _ = shutdown_tx.send(true);
+            let api_result = api.await;
+            result?;
+            api_result?;
+        }
+    }
+    Ok(())
+}
+
+async fn wait_for_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+    if *receiver.borrow() {
+        return;
+    }
+    // The sender lives for the duration of `serve_listeners`; a closed channel
+    // means the coordinator is gone and the listener should drain.
+    let _ = receiver.changed().await;
 }
 
 /// Resolves when the process is asked to stop, so the HTTP server can drain first.

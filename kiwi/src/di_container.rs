@@ -8,24 +8,37 @@
 //! set of handles.
 
 use crate::node::node_config_from;
+use crate::transport::HttpRemoteNodeFactory;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use di::{Ref, ServiceCollection, ServiceProvider, existing_as_self, singleton, singleton_as_self};
+use di::{Ref, ServiceCollection, ServiceProvider, existing_as_self, singleton, singleton_as_self, singleton_factory};
 use rafty::config::{Config, DEFAULT_REQUEST_TIMEOUT};
 use rafty::job::registry::JobRegistry;
 use rafty::job::runtime::{NodeContext, NodeRuntime};
 use rafty::log::{CommandLog, InMemoryCommandLog};
 use rafty::node_state::{ApplySnapshot, LeaderWrite, Node, NodeId, State, states::Follower};
-use rafty::remote_node::{ClusterClient, RemoteNode};
+use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeFactory};
 use rafty::storage::{InMemoryStorage, Storage};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// Builds the DI container for a node from a validated bootstrap configuration.
 pub fn build_provider_for(config: &Config) -> ServiceProvider {
-    assemble(Some(config.clone()), config.node_id.clone(), config.request_timeout)
+    let factory: Arc<dyn RemoteNodeFactory> = Arc::new(HttpRemoteNodeFactory::new(config.request_timeout));
+    build_provider_for_with_factory(config, factory)
+}
+
+/// Builds the DI container for a configured node with an injected peer transport factory.
+pub fn build_provider_for_with_factory(config: &Config, factory: Arc<dyn RemoteNodeFactory>) -> ServiceProvider {
+    assemble(
+        Some(config.clone()),
+        config.node_id.clone(),
+        config.request_timeout,
+        factory,
+    )
 }
 
 /// Builds the DI container for an in-process node without a configuration file.
@@ -33,10 +46,16 @@ pub fn build_provider_for(config: &Config) -> ServiceProvider {
 /// This is the lightweight path used by router tests; it still builds the full set of
 /// shared services through the DI container.
 pub fn build_provider(node_id: &str) -> ServiceProvider {
-    assemble(None, NodeId::new(node_id), DEFAULT_REQUEST_TIMEOUT)
+    let factory: Arc<dyn RemoteNodeFactory> = Arc::new(HttpRemoteNodeFactory::new(DEFAULT_REQUEST_TIMEOUT));
+    assemble(None, NodeId::new(node_id), DEFAULT_REQUEST_TIMEOUT, factory)
 }
 
-fn assemble(config: Option<Config>, node_id: NodeId, request_timeout: Duration) -> ServiceProvider {
+fn assemble(
+    config: Option<Config>,
+    node_id: NodeId,
+    request_timeout: Duration,
+    factory: Arc<dyn RemoteNodeFactory>,
+) -> ServiceProvider {
     let node_config = config.as_ref().map(node_config_from).unwrap_or_default();
     let mut services = ServiceCollection::new();
     if let Some(config) = config {
@@ -47,6 +66,7 @@ fn assemble(config: Option<Config>, node_id: NodeId, request_timeout: Duration) 
         .add(existing_as_self(node_id))
         .add(existing_as_self(request_timeout))
         .add(existing_as_self(node_config))
+        .add(singleton_factory::<dyn RemoteNodeFactory, _>(move |_| factory.clone()))
         .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Default::default()))
         .add(singleton_as_self::<ClusterClient>().from(cluster_client))
         .add(singleton_as_self::<InMemoryCommandLog>().from(|_| Ref::new(InMemoryCommandLog::default())))
@@ -84,7 +104,7 @@ fn cluster_client(provider: &ServiceProvider) -> Ref<ClusterClient> {
         }
         None => ClusterClient::new(node_id.as_ref().clone(), remote_nodes, request_timeout),
     };
-    Ref::new(client)
+    Ref::new(client.with_factory(provider.get_required::<dyn RemoteNodeFactory>()))
 }
 
 fn node_context(provider: &ServiceProvider) -> Ref<NodeContext> {

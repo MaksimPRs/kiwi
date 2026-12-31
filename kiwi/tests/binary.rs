@@ -130,6 +130,14 @@ async fn binary_starts_serves_health_and_shuts_down_cleanly() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let peer_health = health(peer_port).await;
+    assert!(
+        peer_health
+            .as_deref()
+            .is_some_and(|response| response.contains("200 OK") && response.contains("ok")),
+        "the peer listener must serve /health, got: {peer_health:?}"
+    );
+
     #[cfg(unix)]
     {
         let status = Command::new("kill")

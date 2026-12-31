@@ -14,8 +14,9 @@ role, and call the appropriate consensus operations.
 > **Status: library only.** The reference `InMemoryCommandLog` and `InMemoryStorage` are fully
 > implemented, including indexed entries, commit/apply cursors, snapshots, and compaction. There is
 > still no persistence or network transport in this library. The workspace also contains the
-> `kiwi` reference node binary, which composes these handles, serves the HTTP API, starts a
-> bootstrap or join lifecycle, and shuts its jobs down.
+> `kiwi` reference node binary, which composes these handles, serves the HTTP API and peer
+> listener, starts a bootstrap or join lifecycle, and shuts its jobs down; its default HTTP/JSON
+> peer transport lives in `kiwi::transport`.
 > See [Current limitations](#current-limitations-wip) before relying on it for anything durable.
 
 ## How Raft is modelled here
@@ -569,8 +570,19 @@ role and is never in a role-transition stop list.
   leader_commit }` and `AppendEntriesResponse { success, conflict_index, conflict_term }`;
   `heartbeat` with `HeartbeatRequest { last_index, last_term, commit_index }`; and
   `install_configuration`
+- `JoinClient::join` with `JoinRequest` and `JoinResponse` (admission, redirect, or rejection)
 
 The old `LeaderClient::send_payload` / `commit` and the commit RPC are gone.
+
+Every transport trait method is fallible: it returns
+`Result<ClusterMessage<...>, RemoteNodeError>`. `RemoteNodeError` distinguishes `Unreachable`
+(for example connection refused), `Timeout`, `HttpStatus` (a non-2xx response), `InvalidResponse`
+(an undecodable body), `InvalidRequest`, and other `Transport` failures from a valid Raft
+rejection, which remains an ordinary `ClusterMessage`. `ClusterClient` wraps a failed call as
+`RemoteCallError::{Timeout, Transport}`; a broadcast that cannot reach quorum surfaces the first
+failure as `ClusterClientError::RemoteCallFailed`, and joins surface `JoinFailed` or
+`JoinTimedOut`. None of these failures is counted as an acknowledgement or allowed to supply a
+response term.
 
 `ClusterClient` fans a broadcast request out to the peer map and applies a per-call timeout. A
 successful quorum returns promptly: before deciding, the client drains any responses that are
@@ -607,7 +619,7 @@ best-effort acks sent to newly added members.
 | `node_state` | `NodeId`, `Node`, `State<S>`, and the sealed `Follower`, `Candidate`, `Leader` states. `State` is the typed role value plus a shared `NodeContext`; its role-scoped operations are facades over the runtime's consensus operations. |
 | `supervisor` | `NodeSupervisor`, `NodeConfig`, and the `Transition` lock marker. Orchestrates inbound RPCs and explicit role transitions using the runtime's operations, commits roles through its reconciliation path, and exposes snapshot entry points. |
 | `job` | `Job`, `JobContext`, `JobKey`, `Trigger`, `Control`, `JobRegistry`, and the `NodeRuntime` with shared handles, consensus operations, and role-job lifecycle helpers, plus `ElectionCountdownJob`, `HeartbeatPollingJob`, `LogReplicationJob`, `SnapshotJob`, and `JoinJob`. The built-in jobs own their bounded execution and transition logic. |
-| `remote_node` | `RemoteNode`, `ClusterClient`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` transport traits. |
+| `remote_node` | `RemoteNode`, `ClusterClient`, `RemoteNodeError`, `RemoteCallError`, `RemoteNodeFactory`, and the `CandidateClient` / `FollowerClient` / `LeaderClient` / `JoinClient` transport traits. |
 | `validation` | The shared `Validate` / `ValidateWith` traits and the `Unvalidated<T>` / `Valid<T>` wrappers. |
 | `error` | Crate-level `Error` aggregator and `Result` alias; each domain's errors live with its module. |
 | `transport::model` | `Term`, `LogIndex`, `ClusterMessage<T>`, `Metadata`, `NodeAware`, `Key`, and the command, heartbeat, append-entries, log-replication, vote, and membership payloads. |
@@ -640,6 +652,7 @@ error type defined beside the abstraction it fails in:
 | Command log | `rafty::log::LogError` |
 | Storage | `rafty::storage::StorageError` |
 | Remote transports | `rafty::remote_node::RemoteNodeError` |
+| Failed remote calls | `rafty::remote_node::RemoteCallError` |
 | Cluster RPCs and membership changes | `rafty::remote_node::ClusterClientError` |
 | Typed node state operations | `rafty::node_state::NodeStateError` |
 | Supervisor operations | `rafty::supervisor::SupervisorError` |
@@ -673,7 +686,9 @@ their boundary, and `rafty::error::Result<T>` is the matching result alias. The 
 (`CommandLog`, `Storage`, `ConfigurationJournal`, and `RemoteNodeFactory`) return their own
 typed wrapper; implementations wrap custom failures with `LogError::new(...)`,
 `StorageError::new(...)`, `JournalError::new(...)`, or `RemoteNodeError::new(...)`, which
-preserves the original error as the source.
+preserves the original error as the source. `RemoteNodeError::new` is the factory-create wrapper;
+transport implementations report RPC failures through the specific constructors `unreachable`,
+`timeout`, `http_status`, `invalid_response`, `invalid_request`, and `transport`.
 
 ## Validation
 
@@ -722,7 +737,8 @@ the library for personal needs, several traits are provided:
 
 1. a `CommandLog` trait;
 2. a `Storage` trait;
-3. per-peer transport client traits (`CandidateClient`, `FollowerClient`, `LeaderClient`);
+3. per-peer transport client traits (`CandidateClient`, `FollowerClient`, `LeaderClient`,
+   `JoinClient`) and a `RemoteNodeFactory`;
 4. a Tokio runtime (or `JobRegistry` can own one).
 
 The integration tests use the real in-memory log/storage (or thin wrappers around them for failure
@@ -1112,8 +1128,8 @@ waits for the task to be dropped.
 └── AGENTS.md           # instructions for agents working in this repo
 ```
 
-`../kiwi` is the workspace's reference node crate: it composes the public `rafty` handles and
-serves the HTTP API.
+`../kiwi` is the workspace's reference node crate: it composes the public `rafty` handles, serves
+the HTTP API and the default peer transport.
 
 ## Current limitations (WIP)
 
@@ -1122,9 +1138,9 @@ This is the honest baseline, not a roadmap promise:
 - **No persistence.** Terms, role state, logs, commit/apply cursors, snapshots, and votes live in
   memory in caller-supplied objects. There is no durable `voted_for`, WAL, or restart recovery;
   the in-memory log and snapshot survive only as long as the objects the caller holds.
-- **No peer network layer.** The library's transport is traits only. There is no HTTP peer
-  transport or wire serialization pipeline; the `kiwi` crate supplies the binary and its HTTP
-  API router, but peer RPCs are not wired yet.
+- **No network layer in `rafty`.** The library's transport is traits only. The `kiwi` crate
+  supplies the default HTTP/JSON client and peer listener and the workspace has the `kiwi`
+  binary; `rafty` itself still ships no HTTP server/client or wire serialization pipeline.
 - **No read protocol.** There is no linearizable read or read-index API; `State` has no get method
   and callers query `Storage::get` directly. `Get` is not logged. The election no-op establishes
   the current-term commit a future read-index protocol must wait for; it must not serve reads from

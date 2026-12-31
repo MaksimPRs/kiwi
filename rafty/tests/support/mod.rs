@@ -15,7 +15,9 @@ use rafty::job::registry::JobRegistry;
 use rafty::job::runtime::{NodeContext, NodeRuntime};
 use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
 use rafty::node_state::{Node, NodeId, State, states::Follower, states::Leader};
-use rafty::remote_node::{CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode};
+use rafty::remote_node::{
+    CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode, RemoteNodeError,
+};
 use rafty::storage::{InMemoryStorage, Storage, StorageError};
 use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
 use rafty::transport::model::command::{Command, Payload};
@@ -517,18 +519,21 @@ fn empty_replication_response(prev_index: LogIndex, prev_term: Term) -> LogRepli
 
 #[async_trait]
 impl CandidateClient for Recorder {
-    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(
+        &self,
+        request: &ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>, RemoteNodeError> {
         self.counters.votes.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.counters.record_vote_request(&request.payload);
         self.pause().await;
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             self.behavior.response_term.unwrap_or(request.metadata.term),
             VoteResponse {
                 voted: self.behavior.voted,
             },
-        )
+        ))
     }
 }
 
@@ -537,15 +542,15 @@ impl FollowerClient for Recorder {
     async fn request_log(
         &self,
         request: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse> {
+    ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         self.counters.log_requests.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             self.behavior.response_term.unwrap_or(request.metadata.term),
             empty_replication_response(request.payload.prev_index, request.payload.prev_term),
-        )
+        ))
     }
 }
 
@@ -554,14 +559,14 @@ impl LeaderClient for Recorder {
     async fn append_entries(
         &self,
         request: &ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse> {
+    ) -> Result<ClusterMessage<AppendEntriesResponse>, RemoteNodeError> {
         self.counters.appends.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
         if self.behavior.append_hang {
             futures::future::pending::<()>().await;
         }
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             self.behavior
                 .append_response_term
@@ -572,24 +577,27 @@ impl LeaderClient for Recorder {
                 conflict_index: None,
                 conflict_term: None,
             },
-        )
+        ))
     }
 
-    async fn heartbeat(&self, request: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(
+        &self,
+        request: &ClusterMessage<HeartbeatRequest>,
+    ) -> Result<ClusterMessage<HeartbeatResponse>, RemoteNodeError> {
         self.counters.heartbeats.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             self.behavior.response_term.unwrap_or(request.metadata.term),
             HeartbeatResponse {},
-        )
+        ))
     }
 
     async fn install_configuration(
         &self,
         request: &ClusterMessage<&ConfigurationBroadcast>,
-    ) -> ClusterMessage<ConfigurationAck> {
+    ) -> Result<ClusterMessage<ConfigurationAck>, RemoteNodeError> {
         self.counters.configurations.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.pause().await;
@@ -598,11 +606,11 @@ impl LeaderClient for Recorder {
         } else {
             ConfigurationAck::rejected(LogIndex::default(), "rejected by test double")
         };
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             self.behavior.response_term.unwrap_or(request.metadata.term),
             payload,
-        )
+        ))
     }
 }
 
@@ -630,9 +638,16 @@ impl JoinResponder {
 
 #[async_trait]
 impl JoinClient for JoinResponder {
-    async fn join(&self, request: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse> {
+    async fn join(
+        &self,
+        request: &ClusterMessage<Arc<JoinRequest>>,
+    ) -> Result<ClusterMessage<JoinResponse>, RemoteNodeError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        ClusterMessage::new(self.id.clone(), request.metadata.term, self.response.clone())
+        Ok(ClusterMessage::new(
+            self.id.clone(),
+            request.metadata.term,
+            self.response.clone(),
+        ))
     }
 }
 
@@ -833,7 +848,7 @@ impl FollowerClient for ScriptedFollower {
     async fn request_log(
         &self,
         request: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse> {
+    ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         self.requests.lock().unwrap().push(request.payload.clone());
         let (response_term, response) = self
             .responses
@@ -846,28 +861,37 @@ impl FollowerClient for ScriptedFollower {
                     empty_replication_response(request.payload.prev_index, request.payload.prev_term),
                 )
             });
-        ClusterMessage::new(
+        Ok(ClusterMessage::new(
             self.id.clone(),
             response_term.unwrap_or(request.metadata.term),
             response,
-        )
+        ))
     }
 }
 
 #[async_trait]
 impl CandidateClient for ScriptedFollower {
-    async fn ask_for_vote(&self, _: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(
+        &self,
+        _: &ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>, RemoteNodeError> {
         unreachable!("scripted follower is only used for log replication")
     }
 }
 
 #[async_trait]
 impl LeaderClient for ScriptedFollower {
-    async fn append_entries(&self, _: &ClusterMessage<AppendEntriesRequest>) -> ClusterMessage<AppendEntriesResponse> {
+    async fn append_entries(
+        &self,
+        _: &ClusterMessage<AppendEntriesRequest>,
+    ) -> Result<ClusterMessage<AppendEntriesResponse>, RemoteNodeError> {
         unreachable!("scripted follower is only used for log replication")
     }
 
-    async fn heartbeat(&self, _: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(
+        &self,
+        _: &ClusterMessage<HeartbeatRequest>,
+    ) -> Result<ClusterMessage<HeartbeatResponse>, RemoteNodeError> {
         unreachable!("scripted follower is only used for log replication")
     }
 }
@@ -902,8 +926,11 @@ impl SupervisorPeer {
 
 #[async_trait]
 impl CandidateClient for SupervisorPeer {
-    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
-        match self.upgrade() {
+    async fn ask_for_vote(
+        &self,
+        request: &ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>, RemoteNodeError> {
+        Ok(match self.upgrade() {
             Some(supervisor) => match supervisor.process_vote(request.clone()).await {
                 Ok(response) => response,
                 Err(_) => ClusterMessage::new(
@@ -913,7 +940,7 @@ impl CandidateClient for SupervisorPeer {
                 ),
             },
             None => ClusterMessage::new(self.id.clone(), request.metadata.term, VoteResponse { voted: false }),
-        }
+        })
     }
 }
 
@@ -922,8 +949,8 @@ impl FollowerClient for SupervisorPeer {
     async fn request_log(
         &self,
         request: ClusterMessage<LogReplicationRequest>,
-    ) -> ClusterMessage<LogReplicationResponse> {
-        match self.upgrade() {
+    ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
+        Ok(match self.upgrade() {
             Some(supervisor) => supervisor.handle_log_request(request).await,
             None => ClusterMessage::new(
                 self.id.clone(),
@@ -939,7 +966,7 @@ impl FollowerClient for SupervisorPeer {
                     snapshot: None,
                 },
             ),
-        }
+        })
     }
 }
 
@@ -948,8 +975,8 @@ impl LeaderClient for SupervisorPeer {
     async fn append_entries(
         &self,
         request: &ClusterMessage<AppendEntriesRequest>,
-    ) -> ClusterMessage<AppendEntriesResponse> {
-        match self.upgrade() {
+    ) -> Result<ClusterMessage<AppendEntriesResponse>, RemoteNodeError> {
+        Ok(match self.upgrade() {
             Some(supervisor) => supervisor.process_append_entries(request.clone()).await,
             None => ClusterMessage::new(
                 self.id.clone(),
@@ -960,17 +987,20 @@ impl LeaderClient for SupervisorPeer {
                     conflict_term: None,
                 },
             ),
-        }
+        })
     }
 
-    async fn heartbeat(&self, request: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
-        match self.upgrade() {
+    async fn heartbeat(
+        &self,
+        request: &ClusterMessage<HeartbeatRequest>,
+    ) -> Result<ClusterMessage<HeartbeatResponse>, RemoteNodeError> {
+        Ok(match self.upgrade() {
             Some(supervisor) => {
                 let _ = supervisor.process_heartbeat(request.clone()).await;
                 ClusterMessage::new(self.id.clone(), node_term(&supervisor.load()), HeartbeatResponse {})
             }
             None => ClusterMessage::new(self.id.clone(), request.metadata.term, HeartbeatResponse {}),
-        }
+        })
     }
 }
 
@@ -1024,28 +1054,44 @@ impl VoteRelay {
 
 #[async_trait]
 impl CandidateClient for VoteRelay {
-    async fn ask_for_vote(&self, request: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse> {
+    async fn ask_for_vote(
+        &self,
+        request: &ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>, RemoteNodeError> {
         self.counters.votes.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
         self.asked.add_permits(1);
-        ClusterMessage::new(self.id.clone(), request.metadata.term, VoteResponse { voted: true })
+        Ok(ClusterMessage::new(
+            self.id.clone(),
+            request.metadata.term,
+            VoteResponse { voted: true },
+        ))
     }
 }
 
 #[async_trait]
 impl FollowerClient for VoteRelay {
-    async fn request_log(&self, _: ClusterMessage<LogReplicationRequest>) -> ClusterMessage<LogReplicationResponse> {
+    async fn request_log(
+        &self,
+        _: ClusterMessage<LogReplicationRequest>,
+    ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         unreachable!("the vote relay is only used for elections")
     }
 }
 
 #[async_trait]
 impl LeaderClient for VoteRelay {
-    async fn append_entries(&self, _: &ClusterMessage<AppendEntriesRequest>) -> ClusterMessage<AppendEntriesResponse> {
+    async fn append_entries(
+        &self,
+        _: &ClusterMessage<AppendEntriesRequest>,
+    ) -> Result<ClusterMessage<AppendEntriesResponse>, RemoteNodeError> {
         unreachable!("the vote relay is only used for elections")
     }
 
-    async fn heartbeat(&self, _: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse> {
+    async fn heartbeat(
+        &self,
+        _: &ClusterMessage<HeartbeatRequest>,
+    ) -> Result<ClusterMessage<HeartbeatResponse>, RemoteNodeError> {
         unreachable!("the vote relay is only used for elections")
     }
 }
