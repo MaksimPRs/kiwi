@@ -24,7 +24,8 @@ use crate::node_state::{
 use crate::remote_node::{ClusterClient, ResponseTermObserver};
 use crate::storage::Storage;
 use crate::supervisor::{NodeConfig, Transition};
-use crate::transport::model::command::Command;
+use crate::transport::model::Key;
+use crate::transport::model::command::{Command, Payload};
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
@@ -791,6 +792,95 @@ impl NodeRuntime {
         self.replicate_locked(&write, elected_term, command, false)
             .await
             .result
+    }
+
+    /// Runs the public `State<Leader>::read_index` operation.
+    ///
+    /// A linearizable read has to observe every write acknowledged before it
+    /// started. The leader therefore:
+    ///
+    /// 1. requires a committed entry from its elected term. The election no-op
+    ///    guarantees that such an entry exists; without it an inherited commit
+    ///    index does not prove that this leader knows about all committed
+    ///    entries.
+    /// 2. captures the current commit index as the read index.
+    /// 3. confirms with a quorum of voters, using a heartbeat round carrying
+    ///    the elected term, that it is still the leader for that term. A voter
+    ///    answering with another term does not count, and a higher response
+    ///    term is applied through the runtime's single higher-term rule.
+    /// 4. re-checks the elected term, applies committed entries under the
+    ///    shared apply lock, and returns the read index only after local apply
+    ///    covers it.
+    ///
+    /// No write mutex is taken: commit and apply are monotonic, and a read
+    /// only needs to cover writes that completed before it started. A write
+    /// that overlaps the read may or may not be observed; either order is
+    /// linearizable. The apply lock is never held across the heartbeat await.
+    pub(crate) async fn leader_read_index(
+        self: &Arc<Self>,
+        leader: &State<Leader>,
+    ) -> Result<LogIndex, NodeStateError> {
+        let elected_term = leader.elected_term();
+        let (read_index, request) = {
+            let _apply = self.context.lock_apply();
+            self.ensure_writable_leader(elected_term)?;
+            let commit_index = self.context.log.commit_index();
+            if self.context.log.term_at(commit_index) != Some(elected_term) {
+                return Err(NodeStateError::ReadIndexNotReady {
+                    term: elected_term,
+                    commit_index,
+                });
+            }
+            let request = HeartbeatRequest {
+                last_index: self.context.log.last_index(),
+                last_term: self.context.log.last_term(),
+                commit_index,
+            };
+            (commit_index, request)
+        };
+
+        let message = ClusterMessage::new(self.context.node_id.clone(), elected_term, request);
+        let observer = self.response_term_observer();
+        let observed = self
+            .context
+            .cluster_nodes
+            .confirm_leadership_observed(message, elected_term, Some(observer))
+            .await;
+        self.observe_response_term(observed.highest_term).await;
+        if let Err(error) = observed.result {
+            // Report a leadership change ahead of the bare quorum failure: the
+            // round may have discovered a higher term, in which case the node
+            // has already stepped down and a retry must go to the new leader.
+            let _apply = self.context.lock_apply();
+            self.ensure_writable_leader(elected_term)?;
+            return Err(error.into());
+        }
+
+        let _apply = self.context.lock_apply();
+        self.ensure_writable_leader(elected_term)?;
+        self.apply_committed_locked(&_apply)?;
+        if self.context.log.last_applied() < read_index {
+            return Err(NodeStateError::ReadIndexNotReady {
+                term: elected_term,
+                commit_index: self.context.log.commit_index(),
+            });
+        }
+        Ok(read_index)
+    }
+
+    /// Runs the public `State<Leader>::linearizable_get` operation.
+    ///
+    /// The read-index barrier establishes the point, then the value is read
+    /// under the shared apply lock so a concurrent apply or snapshot restore
+    /// cannot change the state machine in the middle of the read.
+    pub(crate) async fn leader_linearizable_get(
+        self: &Arc<Self>,
+        leader: &State<Leader>,
+        key: Key,
+    ) -> Result<Option<Payload>, NodeStateError> {
+        self.leader_read_index(leader).await?;
+        let _apply = self.context.lock_apply();
+        Ok(self.context.storage.get(key)?)
     }
 
     /// Appends, replicates, commits, and applies the one internal no-op entry

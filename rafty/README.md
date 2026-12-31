@@ -16,7 +16,9 @@ role, and call the appropriate consensus operations.
 > still no persistence or network transport in this library. The workspace also contains the
 > `kiwi` reference node binary, which composes these handles, serves the HTTP API and peer
 > listener, starts a bootstrap or join lifecycle, and shuts its jobs down; its default HTTP/JSON
-> peer transport lives in `kiwi::transport`.
+> peer transport lives in `kiwi::transport`. The linearizable read-index barrier is a public
+> `rafty` API (`State<Leader>::read_index` / `State<Leader>::linearizable_get`), and the client KV
+> routes and leader-aware forwarding live in `kiwi`.
 > See [Current limitations](#current-limitations-wip) before relying on it for anything durable.
 
 ## How Raft is modelled here
@@ -288,10 +290,10 @@ An election works as follows:
 
 The election no-op is the current-term entry a new leader uses to establish its commit index.
 Committing it commits every preceding entry in the leader's log, including entries from earlier
-terms. A future read-index protocol must wait for an entry from the current term to be committed
-(the election no-op, or a later write if the no-op is not yet committed) before serving a
-linearizable read; an inherited commit index is not enough. This checkout has no read protocol or
-read API yet.
+terms. It is also what makes the read-index protocol safe: a linearizable read waits for an entry
+from the current term to be committed (the election no-op, or a later write if the no-op is not
+yet committed) before it captures a read index; an inherited commit index is not enough. See
+[Linearizable reads (read index)](#linearizable-reads-read-index).
 
 ```mermaid
 sequenceDiagram
@@ -498,6 +500,35 @@ pushes, configuration changes, and votes are sent to all peers as well, but wait
 successful responses to form quorum. A catch-up request is bounded by the cluster client's per-call
 timeout and stops this round on failure; a later heartbeat can schedule it again.
 
+### Linearizable reads (read index)
+
+`State<Leader>::read_index()` is the public read barrier; `State<Leader>::linearizable_get(key)`
+combines it with a materialized read and returns `Option<Payload>`. The protocol is:
+
+1. Check that the leader's elected term is still the shared term and that the log has a committed
+   entry from that term (`term_at(commit_index) == elected_term`). The election no-op normally
+   supplies this entry; if it is still uncommitted (or no later current-term write has committed),
+   the read fails with `NodeStateError::ReadIndexNotReady` instead of using an inherited commit
+   index.
+2. Capture the commit index as the read index.
+3. Confirm leadership with a quorum heartbeat round carrying the elected term. Only voter
+   responses whose metadata term equals that term count, and the local node counts when it is a
+   voter. This is a quorum round, not `send_heartbeat`'s wait for every configured peer. A higher
+   response term is applied through the normal higher-term rule, which steps the leader down.
+4. Re-check the elected term, apply committed entries under the shared apply lock, and return the
+   read index only after `last_applied >= read_index`. `linearizable_get` then reads the
+   materialized value under the same apply lock.
+
+A term change during the round or before the barrier returns `NodeStateError::TermChanged`; a
+higher response term produces the same error after the leader steps down. A missing quorum returns
+the cluster error (`RemoteCallFailed` or `QuorumNotReached`), and an apply or storage failure is
+returned as the corresponding `NodeStateError`. No stale value is returned in any of those cases.
+The read path does not take the leader-write mutex (commit and apply are monotonic, and a read
+only needs to cover writes that completed before it started), and it never holds the apply lock
+across the heartbeat await. A follower or candidate has no read API: a server layer must route the
+request to the leader or report that no leader is known. `kiwi` forwards its client KV requests to
+the leader.
+
 ### Snapshots and compaction
 
 `NodeSupervisor` exposes:
@@ -591,6 +622,12 @@ before returning an error. The operation result still follows the existing quoru
 pushes and votes count successful voter responses (the map is expected to contain the peers but
 **not** the local node; an empty or self-only map short-circuits to success for a single-node
 cluster), and a reached quorum succeeds even if another peer later times out.
+
+The read-index barrier uses a separate quorum heartbeat round (`confirm_leadership_observed`). It
+counts only voter responses whose metadata term still equals the leader's elected term (the local
+voter counts when it is a member) and reports a higher response term through the same observer and
+higher-term rule. A non-voter or stale-term response never confirms leadership, and a failed call
+is never counted.
 
 For state and job callers, a successful quorum return hands the still-pending peer calls to one
 bounded background observer task (the existing per-call timeouts still bound it). The task reports
@@ -1069,7 +1106,7 @@ own step-down excludes its key from the stop list before returning `Control::Don
 | --- | --- | --- |
 | `State<Follower>` | - initial state on `State::<Follower>::new` invocation;<br/>- `State<Candidate>::into_follower` / `into_follower_without_leader`<br/>- `State<Leader>::into_follower` / `into_follower_without_leader` | - `leader_id`<br/>- `set_leader`<br/>- `process_heartbeat`<br/>- `process_append_entries`<br/>- `push` (returns a not-leader error for writes)<br/>- `process_vote`<br/>- `into_candidate` |
 | `State<Candidate>` | - `State<Follower>::into_candidate` | - `start_election` (observes higher vote and no-op response terms; appends the term no-op; with a bound runtime steps down the installed candidate)<br/>- `process_vote`<br/>- `into_leader`<br/>- `into_follower` / `into_follower_without_leader` |
-| `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
+| `State<Leader>` | - `State<Candidate>::into_leader`<br/>- on success of `start_election` | - `push`<br/>- `read_index` (linearizable read barrier: quorum confirmation + apply wait)<br/>- `linearizable_get` (read-index barrier followed by a materialized read)<br/>- `send_heartbeat`<br/>- `into_follower` / `into_follower_without_leader` |
 
 `into_leader` is a pure conversion and appends nothing. Only the successful `start_election` path
 appends the leader's single term no-op; failed elections and heartbeats never append one.
@@ -1129,7 +1166,7 @@ waits for the task to be dropped.
 ```
 
 `../kiwi` is the workspace's reference node crate: it composes the public `rafty` handles, serves
-the HTTP API and the default peer transport.
+the HTTP API and the default peer transport, and forwards client KV requests to the leader.
 
 ## Current limitations (WIP)
 
@@ -1141,17 +1178,17 @@ This is the honest baseline, not a roadmap promise:
 - **No network layer in `rafty`.** The library's transport is traits only. The `kiwi` crate
   supplies the default HTTP/JSON client and peer listener and the workspace has the `kiwi`
   binary; `rafty` itself still ships no HTTP server/client or wire serialization pipeline.
-- **No read protocol.** There is no linearizable read or read-index API; `State` has no get method
-  and callers query `Storage::get` directly. `Get` is not logged. The election no-op establishes
-  the current-term commit a future read-index protocol must wait for; it must not serve reads from
-  an inherited commit index alone.
+- **Reads are leader-only.** The linearizable read-index API is on `State<Leader>`; followers and
+  candidates have no read operation. A server must route reads to the leader, and a leader that
+  cannot confirm a quorum returns an error rather than a stale value. `Get` is not logged.
 - **Membership is not in the replicated log.** Membership keeps its own
   `ConfigurationJournal` path and does not use log entries/snapshots.
 - **No optimized conflict backtracking.** Catch-up retries from a lower previous index one step
   at a time; it is correct but not optimized.
 - **No term wrap protection.** A term at `u64::MAX` can wrap (there is an ignored test for it).
-- **Writes are not forwarded.** A follower's `push` rejects client writes; the server layer must
-  route writes to the leader. There are no retries or rollback beyond re-election/truncation.
+- **Consensus writes are leader-only.** A follower's `push` rejects client writes; `kiwi` forwards
+  its HTTP KV requests to the leader, but `rafty` itself provides no routing. There are no retries
+  or rollback beyond re-election/truncation.
 - **Static peer map at construction.** Runtime membership changes use the existing
   configuration-change path; there is no join/leave protocol in the log.
 - **Reserved commands.** `Command::Update` is rejected by `Storage::apply`; `Payload::Object` is
