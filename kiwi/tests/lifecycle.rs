@@ -184,7 +184,7 @@ impl CandidateClient for FakePeer {
 impl FollowerClient for FakePeer {
     async fn request_log(
         &self,
-        request: ClusterMessage<LogReplicationRequest>,
+        request: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         Ok(ClusterMessage::new(
             self.leader_id.clone(),

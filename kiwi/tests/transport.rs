@@ -373,7 +373,7 @@ async fn log_request_transfers_entries_and_the_snapshot_over_http() {
     );
 
     let entries_response: ClusterMessage<LogReplicationResponse> = transport
-        .request_log(request.clone())
+        .request_log(&request)
         .await
         .expect("log catch-up over HTTP must succeed");
     assert!(entries_response.payload.success);
@@ -389,7 +389,7 @@ async fn log_request_transfers_entries_and_the_snapshot_over_http() {
     assert_eq!(snapshot_index, entry);
 
     let snapshot_response = transport
-        .request_log(request)
+        .request_log(&request)
         .await
         .expect("snapshot transfer over HTTP must succeed");
     let snapshot = snapshot_response

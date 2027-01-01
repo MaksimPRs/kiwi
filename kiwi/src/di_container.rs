@@ -85,21 +85,16 @@ fn assemble(
         .add(existing_as_self(request_timeout))
         .add(existing_as_self(node_config))
         .add(singleton_as_self::<reqwest::Client>().from(|_| Ref::new(peer_client())));
-    match factory {
-        Some(factory) => {
-            services.add(singleton_factory::<dyn RemoteNodeFactory, _>(move |_| factory.clone()));
-        }
-        None => {
-            services.add(
-                singleton::<dyn RemoteNodeFactory, HttpRemoteNodeFactory>().from(|provider| {
-                    Ref::new(HttpRemoteNodeFactory::new(
-                        provider.get_required::<reqwest::Client>().as_ref().clone(),
-                        *provider.get_required::<Duration>(),
-                    ))
-                }),
-            );
-        }
-    }
+    let node_factory = match factory {
+        Some(factory) => singleton_factory::<dyn RemoteNodeFactory, _>(move |_| factory.clone()),
+        None => singleton::<dyn RemoteNodeFactory, HttpRemoteNodeFactory>().from(|provider| {
+            Ref::new(HttpRemoteNodeFactory::new(
+                provider.get_required::<reqwest::Client>().as_ref().clone(),
+                *provider.get_required::<Duration>(),
+            ))
+        }),
+    };
+    services.add(node_factory);
 
     services
         .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Default::default()))

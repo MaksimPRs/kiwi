@@ -39,7 +39,7 @@ pub trait CandidateClient: Debug + Send + Sync {
 pub trait FollowerClient: Debug + Send + Sync {
     async fn request_log(
         &self,
-        req: ClusterMessage<LogReplicationRequest>,
+        req: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError>;
 }
 
@@ -490,7 +490,7 @@ impl ClusterClient {
             .get(&leader_id)
             .map(|leader_node| Arc::clone(&leader_node.follower_client))
             .ok_or_else(|| ClusterClientError::LeaderNotFound { leader_id })?;
-        match timeout(self.max_timeout, client.request_log(request)).await {
+        match timeout(self.max_timeout, client.request_log(&request)).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(RemoteCallError::Transport(error).into()),
             Err(error) => Err(RemoteCallError::Timeout(error).into()),
@@ -875,18 +875,15 @@ impl ClusterClient {
                 // Include responses that are already ready before deciding. Anything
                 // still pending is observed by a bounded background task so quorum
                 // success stays prompt even when a peer is slow or hung.
-                loop {
-                    match remote_calls.next().now_or_never() {
-                        Some(Some(result)) => record_broadcast_result(
-                            result,
-                            &success_criteria,
-                            &mut succeeded_requests,
-                            &mut highest_term,
-                            &mut first_failure,
-                            tolerate_errors,
-                        ),
-                        Some(None) | None => break,
-                    }
+                while let Some(Some(result)) = remote_calls.next().now_or_never() {
+                    record_broadcast_result(
+                        result,
+                        &success_criteria,
+                        &mut succeeded_requests,
+                        &mut highest_term,
+                        &mut first_failure,
+                        tolerate_errors,
+                    );
                 }
                 if let Some(observer) = observer
                     && !remote_calls.is_empty()

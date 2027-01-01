@@ -127,9 +127,9 @@ impl CandidateClient for HttpTransport {
 impl FollowerClient for HttpTransport {
     async fn request_log(
         &self,
-        request: ClusterMessage<LogReplicationRequest>,
+        request: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
-        self.post(paths::LOG, &request).await
+        self.post(paths::LOG, request).await
     }
 }
 

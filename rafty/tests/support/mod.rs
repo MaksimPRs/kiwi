@@ -541,7 +541,7 @@ impl CandidateClient for Recorder {
 impl FollowerClient for Recorder {
     async fn request_log(
         &self,
-        request: ClusterMessage<LogReplicationRequest>,
+        request: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         self.counters.log_requests.fetch_add(1, Ordering::SeqCst);
         self.counters.record_term(request.metadata.term);
@@ -847,7 +847,7 @@ impl ScriptedFollower {
 impl FollowerClient for ScriptedFollower {
     async fn request_log(
         &self,
-        request: ClusterMessage<LogReplicationRequest>,
+        request: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         self.requests.lock().unwrap().push(request.payload.clone());
         let (response_term, response) = self
@@ -948,10 +948,10 @@ impl CandidateClient for SupervisorPeer {
 impl FollowerClient for SupervisorPeer {
     async fn request_log(
         &self,
-        request: ClusterMessage<LogReplicationRequest>,
+        request: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         Ok(match self.upgrade() {
-            Some(supervisor) => supervisor.handle_log_request(request).await,
+            Some(supervisor) => supervisor.handle_log_request(request.clone()).await,
             None => ClusterMessage::new(
                 self.id.clone(),
                 request.metadata.term,
@@ -1073,7 +1073,7 @@ impl CandidateClient for VoteRelay {
 impl FollowerClient for VoteRelay {
     async fn request_log(
         &self,
-        _: ClusterMessage<LogReplicationRequest>,
+        _: &ClusterMessage<LogReplicationRequest>,
     ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError> {
         unreachable!("the vote relay is only used for elections")
     }
