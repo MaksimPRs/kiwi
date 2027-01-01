@@ -10,12 +10,9 @@ use kiwi::node::RunningNode;
 use rafty::cluster::{ClusterConfiguration, ClusterId, ClusterMember, NodeAddress};
 use rafty::config::Config;
 use rafty::job::registry::{JobKey, JobRegistry};
-use rafty::job::runtime::{NodeContext, NodeRuntime};
-use rafty::log::CommandLog;
 use rafty::node_state::{Node, NodeId};
 use rafty::remote_node::{CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode};
-use rafty::storage::Storage;
-use rafty::supervisor::{NodeConfig, NodeSupervisor, Transition};
+use rafty::supervisor::NodeSupervisor;
 use rafty::transport::model::common::{HeartbeatRequest, HeartbeatResponse};
 use rafty::transport::model::log::{
     AppendEntriesRequest, AppendEntriesResponse, LogReplicationRequest, LogReplicationResponse,
@@ -26,7 +23,6 @@ use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 const BOOTSTRAP_CONFIG: &str = r#"
 config:
