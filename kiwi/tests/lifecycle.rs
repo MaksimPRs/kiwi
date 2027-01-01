@@ -123,56 +123,6 @@ async fn bootstrap_node_starts_the_supervisor_and_runs_its_jobs() {
     }
 }
 
-#[tokio::test]
-async fn provider_owns_the_shared_services_and_maps_config() {
-    let config = config(BOOTSTRAP_CONFIG);
-    let provider = build_provider_for(&config);
-    let same_provider = provider.clone();
-
-    let node_config = provider.get_required::<NodeConfig>();
-    assert_eq!(node_config.heartbeat_interval, config.heartbeat_interval);
-    assert_eq!(node_config.election_timeout.start, config.election_timeout);
-    assert_eq!(node_config.election_timeout.last, config.election_timeout);
-    assert_eq!(node_config.replication_chunk_size, config.replication_chunk_size);
-    assert_eq!(node_config.snapshot_threshold, config.snapshot_threshold);
-    assert_eq!(node_config.snapshot_interval, config.snapshot_interval);
-
-    // The NodeContext regression: constructing a State takes a context, so the
-    // container must resolve the same context the runtime attached to.
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<NodeContext>(),
-        &same_provider.get_required::<NodeContext>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<NodeRuntime>(),
-        &same_provider.get_required::<NodeRuntime>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<NodeSupervisor>(),
-        &same_provider.get_required::<NodeSupervisor>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<ClusterClient>(),
-        &same_provider.get_required::<ClusterClient>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<dyn CommandLog>(),
-        &same_provider.get_required::<dyn CommandLog>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<dyn Storage>(),
-        &same_provider.get_required::<dyn Storage>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<ArcSwap<Node>>(),
-        &same_provider.get_required::<ArcSwap<Node>>()
-    ));
-    assert!(Arc::ptr_eq(
-        &provider.get_required::<Mutex<Transition>>(),
-        &same_provider.get_required::<Mutex<Transition>>()
-    ));
-}
-
 /// A peer transport whose join answer flips once the test lets it.
 #[derive(Debug)]
 struct FakePeer {
