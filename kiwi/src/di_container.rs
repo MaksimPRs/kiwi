@@ -47,18 +47,12 @@ fn assemble(config: Option<Config>, node_id: NodeId, request_timeout: Duration) 
         .add(existing_as_self(node_id))
         .add(existing_as_self(request_timeout))
         .add(existing_as_self(node_config))
-        .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Ref::new(DashMap::new())))
+        .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Default::default()))
         .add(singleton_as_self::<ClusterClient>().from(cluster_client))
         .add(singleton_as_self::<InMemoryCommandLog>().from(|_| Ref::new(InMemoryCommandLog::default())))
-        .add(singleton::<dyn CommandLog, InMemoryCommandLog>().from(|provider| {
-            let log: Ref<dyn CommandLog> = provider.get_required::<InMemoryCommandLog>();
-            log
-        }))
+        .add(singleton::<dyn CommandLog, InMemoryCommandLog>().from(|provider| provider.get_required::<InMemoryCommandLog>()))
         .add(singleton_as_self::<InMemoryStorage>().from(|_| Ref::new(InMemoryStorage::default())))
-        .add(singleton::<dyn Storage, InMemoryStorage>().from(|provider| {
-            let storage: Ref<dyn Storage> = provider.get_required::<InMemoryStorage>();
-            storage
-        }))
+        .add(singleton::<dyn Storage, InMemoryStorage>().from(|provider| provider.get_required::<InMemoryStorage>()))
         .add(singleton_as_self::<StdMutex<ApplySnapshot>>().from(|_| Ref::new(StdMutex::new(ApplySnapshot))))
         .add(singleton_as_self::<Mutex<LeaderWrite>>().from(|_| Ref::new(Mutex::new(LeaderWrite))))
         .add(singleton_as_self::<JobRegistry>().from(|_| Ref::new(JobRegistry::from_current())))
