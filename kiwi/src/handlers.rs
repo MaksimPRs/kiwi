@@ -1,16 +1,15 @@
 use crate::error::Error;
 use crate::kv::{self, DeleteResponse, KvError, PayloadJson, ValueResponse};
-use crate::transport;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::Path;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use di_axum::Inject;
 use rafty::cluster::NodeAddress;
 use rafty::node_state::{Node, NodeId, NodeStateError, State, states::Leader};
-use rafty::remote_node::{ClusterClient, RemoteNodeError};
+use rafty::remote_node::ClusterClient;
 use rafty::supervisor::{NodeSupervisor, SupervisorError};
 use rafty::transport::model::ClusterMessage;
 use rafty::transport::model::Key;
@@ -22,6 +21,8 @@ use rafty::transport::model::log::{
 };
 use rafty::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
 use rafty::transport::model::vote::{VoteRequest, VoteResponse};
+use reqwest::Method;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use std::time::Duration;
 
 /// Marks a KV request that has already been forwarded once.
@@ -217,40 +218,51 @@ async fn forward_to_leader(
     leader_id: NodeId,
     address: NodeAddress,
     timeout: Duration,
-    method: &'static str,
+    method: Method,
     path_and_query: &str,
     body: Option<&[u8]>,
 ) -> Response {
     // The leader may need its full quorum timeout to answer; the forwarding hop
     // must not cut that answer off at the same deadline.
     let forward_timeout = timeout.saturating_mul(2);
-    let headers = [(FORWARDED_HEADER, "1")];
-    match transport::request_json(
-        client,
-        &address,
-        forward_timeout,
-        method,
-        path_and_query,
-        body,
-        &headers,
-    )
-    .await
+    let response = match client
+        .request(method, format!("http://{address}{path_and_query}"))
+        .timeout(forward_timeout)
+        .header(FORWARDED_HEADER, "1")
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .body(body.unwrap_or_default().to_vec())
+        .send()
+        .await
     {
-        Ok((status, bytes)) => {
-            let mut response = Response::new(Body::from(bytes));
-            *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            response
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => return KvError::Timeout.into_response(),
+        Err(error) => {
+            return KvError::LeaderUnavailable {
+                leader_id,
+                message: format!("request to [{address}] failed: {error}"),
+            }
+            .into_response();
         }
-        Err(RemoteNodeError::Timeout) => KvError::Timeout.into_response(),
-        Err(error) => KvError::LeaderUnavailable {
-            leader_id,
-            message: format!("request to [{address}] failed: {error}"),
+    };
+    let status = response.status();
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_timeout() => return KvError::Timeout.into_response(),
+        Err(error) => {
+            return KvError::LeaderUnavailable {
+                leader_id,
+                message: format!("request to [{address}] failed: {error}"),
+            }
+            .into_response();
         }
-        .into_response(),
-    }
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 async fn handle_set(
@@ -273,9 +285,16 @@ async fn handle_set(
             let value = PayloadJson::from_payload(payload)?;
             Ok(Json(ValueResponse { key, value }).into_response())
         }
-        Route::Forward { leader_id, address } => {
-            Ok(forward_to_leader(client, leader_id, address, timeout, "PUT", &path, Some(body.as_ref())).await)
-        }
+        Route::Forward { leader_id, address } => Ok(forward_to_leader(
+            client,
+            leader_id,
+            address,
+            timeout,
+            Method::PUT,
+            &path,
+            Some(body.as_ref()),
+        )
+        .await),
     }
 }
 
@@ -305,7 +324,7 @@ async fn handle_get(
             Ok(Json(ValueResponse { key, value }).into_response())
         }
         Route::Forward { leader_id, address } => {
-            Ok(forward_to_leader(client, leader_id, address, timeout, "GET", &path, None).await)
+            Ok(forward_to_leader(client, leader_id, address, timeout, Method::GET, &path, None).await)
         }
     }
 }
@@ -328,7 +347,7 @@ async fn handle_delete(
             Ok(Json(DeleteResponse { key, deleted: true }).into_response())
         }
         Route::Forward { leader_id, address } => {
-            Ok(forward_to_leader(client, leader_id, address, timeout, "DELETE", &path, None).await)
+            Ok(forward_to_leader(client, leader_id, address, timeout, Method::DELETE, &path, None).await)
         }
     }
 }
