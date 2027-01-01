@@ -3,8 +3,9 @@
 //! The DI container owns every shared allocation for a node. Membership, the cluster
 //! client, log and storage, the consensus locks and context, the node slot, the job
 //! registry, the runtime, and the supervisor are all singleton services built from
-//! other services. Handlers and the lifecycle resolve those services instead of
-//! receiving a second set of handles.
+//! other services. Handlers resolve those services, and the binary resolves the
+//! lifecycle's dependencies from the same singletons instead of building a second
+//! set of handles.
 
 use crate::node::node_config_from;
 use arc_swap::ArcSwap;

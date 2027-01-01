@@ -30,17 +30,18 @@ configuration validation.
 `kiwi::di_container` owns every shared allocation for one node as a singleton service: identity,
 initial membership, `ClusterClient`, peer map, `ArcSwap<Node>`, `JobRegistry`, transition and
 consensus locks, log, storage, `NodeConfig`, `NodeContext`, `NodeRuntime`, and `NodeSupervisor`.
-Handlers inject the services they need, and the lifecycle resolves the same services from its
-`ServiceProvider`, so no second node or parallel set of handles is constructed.
+Handlers inject the services they need, and the binary resolves the services the lifecycle
+needs and passes them explicitly, so no second node or parallel set of handles is constructed.
 
 - `bootstrap: true` — starts the supervisor and its role jobs immediately using the initial
   voter set.
 - `bootstrap: false` — registers and starts a `JoinJob` for the configured seeds. The node's
   consensus jobs start only after the membership returned by a seed includes this node.
 
-`kiwi::node::RunningNode` drives the started node through its `ServiceProvider`. `shutdown()`
-aborts the join waiter (if any) and awaits every registry-owned job. The binary serves the
-client API with graceful shutdown on Ctrl+C/SIGTERM, then shuts the node down before exiting.
+`kiwi::node::RunningNode::start` receives its dependencies explicitly and retains only the
+`JobRegistry` and `NodeId` that `shutdown()` uses. It aborts the join waiter (if any) and
+awaits every registry-owned job. The binary serves the client API with graceful shutdown on
+Ctrl+C/SIGTERM, then shuts the node down before exiting.
 
 ## Docker
 

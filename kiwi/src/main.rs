@@ -5,10 +5,10 @@
 //! the YAML file supplies the cluster topology. Precedence is CLI > environment >
 //! YAML > defaults.
 //!
-//! The DI container builds and retains every shared service, then the binary starts the
-//! bootstrap or join lifecycle through that container. The peer transport is supplied by
-//! a separate module; this binary owns the HTTP API listener and the graceful shutdown
-//! that stops every background job.
+//! The DI container builds and retains every shared service while the binary resolves the
+//! services the lifecycle needs and passes them explicitly. The peer transport is
+//! supplied by a separate module; this binary owns the HTTP API listener and the
+//! graceful shutdown that stops every background job.
 
 use clap::Parser;
 use kiwi::build_router;
@@ -16,7 +16,10 @@ use kiwi::di_container::build_provider_for;
 use kiwi::node::RunningNode;
 use rafty::cluster::{ClusterId, NodeAddress};
 use rafty::config::{Config, ConfigOverrides};
+use rafty::job::registry::JobRegistry;
 use rafty::node_state::NodeId;
+use rafty::remote_node::ClusterClient;
+use rafty::supervisor::NodeSupervisor;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -84,6 +87,7 @@ async fn run() -> Result<(), kiwi::error::Error> {
         cli.config.display()
     );
 
+    let config = config.into_inner();
     let provider = build_provider_for(&config);
     let app = build_router(provider.clone());
     let listener = tokio::net::TcpListener::bind(&cli.http_listen)
@@ -94,7 +98,14 @@ async fn run() -> Result<(), kiwi::error::Error> {
         })?;
     log::info!("listening on [{}]", cli.http_listen);
 
-    let running = RunningNode::start(provider).await?;
+    let running = RunningNode::start(
+        provider.get_required::<JobRegistry>(),
+        config.node_id.clone(),
+        config,
+        provider.get_required::<NodeSupervisor>(),
+        provider.get_required::<ClusterClient>(),
+    )
+    .await?;
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;

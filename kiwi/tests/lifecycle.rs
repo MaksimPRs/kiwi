@@ -82,14 +82,21 @@ fn node_is_leader(provider: &ServiceProvider) -> bool {
 
 #[tokio::test]
 async fn bootstrap_node_starts_the_supervisor_and_runs_its_jobs() {
-    let provider = build_provider_for(&config(BOOTSTRAP_CONFIG));
+    let config = config(BOOTSTRAP_CONFIG);
+    let provider = build_provider_for(&config);
     let cluster_client = provider.get_required::<ClusterClient>();
     let jobs = provider.get_required::<JobRegistry>();
     assert_eq!(cluster_client.membership().configuration().voter_count(), 1);
 
-    let running = RunningNode::start(provider.clone())
-        .await
-        .expect("bootstrap node must start");
+    let running = RunningNode::start(
+        jobs.clone(),
+        config.node_id.clone(),
+        config,
+        provider.get_required::<NodeSupervisor>(),
+        cluster_client.clone(),
+    )
+    .await
+    .expect("bootstrap node must start");
     assert!(jobs.is_running(JobKey::ElectionCountdown));
     assert!(jobs.is_running(JobKey::Snapshot));
     assert!(
@@ -255,7 +262,8 @@ fn joining_configuration() -> ClusterConfiguration {
 
 #[tokio::test]
 async fn joining_node_runs_join_until_admitted_then_starts_consensus_jobs() {
-    let provider = build_provider_for(&config(JOIN_CONFIG));
+    let config = config(JOIN_CONFIG);
+    let provider = build_provider_for(&config);
     let cluster_client = provider.get_required::<ClusterClient>();
     let jobs = provider.get_required::<JobRegistry>();
     assert_eq!(
@@ -277,9 +285,15 @@ async fn joining_node_runs_join_until_admitted_then_starts_consensus_jobs() {
             RemoteNode::with_join(peer.clone(), peer.clone(), peer.clone(), peer.clone()),
         );
 
-    let running = RunningNode::start(provider.clone())
-        .await
-        .expect("joining node must start its join flow");
+    let running = RunningNode::start(
+        jobs.clone(),
+        config.node_id.clone(),
+        config,
+        provider.get_required::<NodeSupervisor>(),
+        cluster_client.clone(),
+    )
+    .await
+    .expect("joining node must start its join flow");
     assert!(jobs.is_running(JobKey::Join));
     assert!(
         !jobs.is_running(JobKey::ElectionCountdown),
