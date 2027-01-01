@@ -19,7 +19,8 @@ use crate::log::LogError;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::{ClusterClient, ClusterClientError};
 use crate::storage::StorageError;
-use crate::transport::model::command::Command;
+use crate::transport::model::Key;
+use crate::transport::model::command::{Command, Payload};
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{AppendEntriesRequest, AppendEntriesResponse};
 use crate::transport::model::membership::{ConfigurationAck, ConfigurationBroadcast, JoinRequest, JoinResponse};
@@ -106,6 +107,8 @@ pub enum NodeStateError {
     NotLeader { node_id: NodeId },
     #[error("term changed from [{expected}] to [{current}] while the write was in flight")]
     TermChanged { expected: Term, current: Term },
+    #[error("leader for term [{term}] has no committed entry at [{commit_index}] yet; retry the read")]
+    ReadIndexNotReady { term: Term, commit_index: LogIndex },
     #[error("log entry at index [{index}] is missing")]
     MissingLogEntry { index: LogIndex },
     #[error("the leader is already a voter")]
@@ -380,6 +383,34 @@ impl State<Leader> {
     pub async fn push(&self, command: Command) -> Result<(), NodeStateError> {
         let runtime = self.runtime();
         runtime.leader_push(self, command).await
+    }
+
+    /// Establishes a linearizable read point for this leader.
+    ///
+    /// This is the read-index barrier: the leader must have committed an entry
+    /// from the term it was elected in (the election no-op, or a later write),
+    /// captures its current commit index as the read index, confirms with a
+    /// quorum of voters that it still holds leadership for that term using a
+    /// heartbeat round, and waits until local apply covers the read index.
+    /// The returned index is the point every read must observe.
+    ///
+    /// A missing current-term commit, a higher term observed during the round,
+    /// a term change while the read is in flight, a missing quorum, or an apply
+    /// failure is returned as an error; no stale value is served in those
+    /// cases. Callers that want a value should use
+    /// [`State::<Leader>::linearizable_get`].
+    pub async fn read_index(&self) -> Result<LogIndex, NodeStateError> {
+        self.runtime().leader_read_index(self).await
+    }
+
+    /// Performs a linearizable read of one key.
+    ///
+    /// Runs [`State::<Leader>::read_index`] first and only then reads the
+    /// materialized value under the shared apply lock, so it never returns a
+    /// value from an applied index below the read index. `None` means the key
+    /// is absent at the established read point.
+    pub async fn linearizable_get(&self, key: Key) -> Result<Option<Payload>, NodeStateError> {
+        self.runtime().leader_linearizable_get(self, key).await
     }
 
     /// Sends one heartbeat carrying this leader's elected term and its current

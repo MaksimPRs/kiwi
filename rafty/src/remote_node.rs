@@ -424,6 +424,37 @@ impl ClusterClient {
         }
     }
 
+    /// Confirms leadership with a heartbeat round against a quorum of voters.
+    ///
+    /// A read-index barrier uses this instead of [`Self::heartbeat`], which
+    /// waits for every configured peer. Only responses whose metadata term still
+    /// equals `term` count, and the local node counts when it is a voter, just
+    /// like the write quorum rule. Responses from a newer term do not count and
+    /// are reported in `highest_term`; an empty peer map confirms immediately
+    /// for a single-voter cluster. A failed call is never a confirmation.
+    pub(crate) async fn confirm_leadership_observed(
+        &self,
+        request: ClusterMessage<HeartbeatRequest>,
+        term: Term,
+        observer: Option<ResponseTermObserver>,
+    ) -> Observed<()> {
+        let remote_calls = self.remote_calls(&request, |node, request| {
+            Box::pin(async move { node.leader_client.heartbeat(&request).await })
+        });
+        let outcome = self
+            .broadcast_call_quorum(
+                &request,
+                remote_calls,
+                move |response| response.metadata.term == term,
+                observer,
+            )
+            .await;
+        Observed {
+            result: outcome.result.map(|_| ()),
+            highest_term: outcome.highest_term,
+        }
+    }
+
     /// Broadcasts an `AppendEntries` push and succeeds when a quorum accepts it.
     pub async fn append_entries(
         &self,

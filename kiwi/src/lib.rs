@@ -7,6 +7,7 @@
 pub mod di_container;
 pub mod error;
 pub mod handlers;
+pub mod kv;
 pub mod node;
 pub mod transport;
 
@@ -26,6 +27,15 @@ fn peer_routes() -> Router {
         .route(transport::paths::CONFIGURATION, post(handlers::configuration))
 }
 
+fn kv_routes() -> Router {
+    Router::new().route(
+        "/kv/{key}",
+        get(handlers::kv_get)
+            .put(handlers::kv_set)
+            .delete(handlers::kv_delete),
+    )
+}
+
 /// Builds the router for an already configured node.
 pub fn build_router(provider: ServiceProvider) -> Router {
     Router::new()
@@ -35,6 +45,7 @@ pub fn build_router(provider: ServiceProvider) -> Router {
         .route("/follower/vote", post(handlers::vote))
         // .route("/cluster/command", post(cluster_command))
         .merge(peer_routes())
+        .merge(kv_routes())
         .with_provider(provider)
 }
 
@@ -46,6 +57,9 @@ pub fn build_peer_router(provider: ServiceProvider) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(peer_routes())
+        // A follower forwards client KV requests to the leader's advertised
+        // peer address, so the peer listener must serve the same contract.
+        .merge(kv_routes())
         .with_provider(provider)
 }
 

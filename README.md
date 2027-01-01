@@ -84,9 +84,78 @@ The peer contract is `POST` with a JSON `ClusterMessage<T>` body on the peer lis
 Snapshot transfer uses the existing `LogReplicationResponse::snapshot` field on `/raft/log`; there
 is no separate snapshot endpoint. The peer routes are also merged into the client API router (so
 in-process tests can use the same handlers), and the legacy `/follower/vote` and
-`/follower/heartbeat` routes remain for compatibility. The binary binds both the client API
-listener (`--http-listen`) and the peer listener (`listen`); a shutdown signal drains both before
-the node's jobs are stopped.
+`/follower/heartbeat` routes remain for compatibility. The client KV routes below are served by
+both routers too: the peer listener must serve them so a follower can forward a request to the
+leader's advertised address. The binary binds both the client API listener (`--http-listen`) and
+the peer listener (`listen`); a shutdown signal drains both before the node's jobs are stopped.
+
+## Client KV API
+
+The client-facing contract is served by `build_router` and by `build_peer_router`:
+
+| Method and path | Request body | Success response |
+| --- | --- | --- |
+| `PUT /kv/{key}` | one payload object (below) | `200 {"key":"...","value":<payload>}` |
+| `GET /kv/{key}` | none | `200 {"key":"...","value":<payload>}` |
+| `DELETE /kv/{key}` | none | `200 {"key":"...","deleted":true}` |
+
+`key` is one percent-decoded URL path segment and must not be empty. Deleting an absent key is
+idempotent: the delete command is committed and returns `deleted: true`. A missing key on `GET` is
+an explicit `404` with code `KeyNotFound`, not a successful `null`.
+
+A value is a tagged JSON object with exactly a `type` and a `value` field:
+
+```json
+{"type": "integer", "value": 42}
+{"type": "float", "value": 1.5}
+{"type": "string", "value": "hello"}
+{"type": "datetime", "value": "2026-12-31T15:00:00Z"}
+```
+
+`datetime` uses RFC 3339. Unknown types, the reserved `object` type, unknown fields, and malformed
+JSON are rejected with `400 InvalidPayload` before any command can reach the leader or be appended.
+`Command::Update` is never exposed, `Payload::Object` is not part of this contract, and `Get` is a
+read, not a replicated command.
+
+Timestamps are not part of the client contract. The leader assigns `Utc::now()` when it constructs
+the replicated `Set` or `Delete`; a client-supplied `timestamp` is an unknown field and is
+rejected. The timestamp is command metadata only, not a stored value, and is not returned by
+`GET`.
+
+### Routing and consistency
+
+- A leader handles the request locally. A write goes through `State<Leader>::push` (the normal
+  leader write path: append, replicate to quorum, commit, apply); handlers never mutate `Storage`.
+  A read goes through `State<Leader>::linearizable_get`, which runs the read-index barrier: a
+  current-term entry must be committed, leadership is confirmed by a quorum heartbeat round, and
+  local apply must reach the read index before the value is read. A bare local `Storage::get` is
+  never used by the handler.
+- A follower with a known leader forwards the same method, path, and body to the leader's
+  advertised peer address and relays the leader's status and JSON body verbatim. The forwarded
+  request carries `x-kiwi-forwarded: 1`; a request that reaches a non-leader with that marker is
+  rejected instead of being forwarded again, so a stale routing view cannot loop. The forwarding
+  timeout is twice the configured `request-timeout` so the leader can finish its own quorum wait.
+  Forwarding uses the same DI-owned `reqwest::Client` as peer RPCs, so it shares their connection
+  pool and their no-proxy/no-redirect policy.
+- A candidate, a follower with no known leader, or a request that cannot be forwarded reports a
+  retryable `503`/`504`. A follower never appends a client write to its own log and never serves a
+  value from its own lagging local state.
+
+Every error response has the JSON body
+`{"code": "<stable code>", "message": "<human message>", "retryable": <bool>}`:
+
+| Status | Code | Retryable | Meaning |
+| --- | --- | --- | --- |
+| 400 | `InvalidKey`, `InvalidPayload`, `UnsupportedCommand` | false | the request is not part of the contract |
+| 404 | `KeyNotFound` | false | the key is absent at the established read point |
+| 503 | `NoLeader` | true | this node knows no leader to route to |
+| 503 | `NotLeader` | true | a forwarded request reached a non-leader |
+| 503 | `LeadershipChanged` | true | the leader's term changed; retry against the new leader |
+| 503 | `ReadNotReady` | true | the leader has no committed entry from its term yet |
+| 503 | `QuorumUnavailable` | true | leadership or the write could not be confirmed by a quorum |
+| 503 | `LeaderUnavailable` | true | forwarding to the leader's address failed |
+| 504 | `Timeout` | true | the quorum round or forwarded request timed out |
+| 500 | `ApplyFailed`, `StorageFailed`, `ConsensusFailed`, `InternalError` | false | committed state could not be applied/read or an unexpected failure occurred |
 
 ## Docker
 
