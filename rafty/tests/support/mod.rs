@@ -36,14 +36,14 @@ use tokio::sync::Notify;
 pub const PERIOD: Duration = Duration::from_millis(150);
 pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
 
-pub fn config(period: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
-    range_config(period, period, heartbeat_period)
+pub fn config(period: Duration, heartbeat_interval: Duration) -> Arc<NodeConfig> {
+    range_config(period, period, heartbeat_interval)
 }
 
-pub fn range_config(min: Duration, max: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
+pub fn range_config(min: Duration, max: Duration, heartbeat_interval: Duration) -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (min..=max).into(),
-        heartbeat_interval: heartbeat_period,
+        heartbeat_interval,
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),

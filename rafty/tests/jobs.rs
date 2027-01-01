@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_period: Duration) -> NodeHarness {
+fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_interval: Duration) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
     let log: Arc<dyn CommandLog> = FakeLog::empty();
@@ -25,14 +25,14 @@ fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_period: 
         Arc::clone(&client),
     );
     let leader = state.into_candidate().into_leader();
-    harness(Node::Leader(leader), jobs, config(PERIOD, heartbeat_period))
+    harness(Node::Leader(leader), jobs, config(PERIOD, heartbeat_interval))
 }
 
 fn follower_supervisor(
     peer: &Arc<Counters>,
     behavior: Behavior,
     period: Duration,
-    heartbeat_period: Duration,
+    heartbeat_interval: Duration,
 ) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
@@ -43,7 +43,7 @@ fn follower_supervisor(
         Arc::new(FakeStorage::default()),
         Arc::clone(&client),
     );
-    harness(Node::Follower(state), jobs, config(period, heartbeat_period))
+    harness(Node::Follower(state), jobs, config(period, heartbeat_interval))
 }
 
 #[tokio::test(start_paused = true)]
