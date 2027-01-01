@@ -50,7 +50,10 @@ fn assemble(config: Option<Config>, node_id: NodeId, request_timeout: Duration) 
         .add(singleton_as_self::<DashMap<NodeId, RemoteNode>>().from(|_| Default::default()))
         .add(singleton_as_self::<ClusterClient>().from(cluster_client))
         .add(singleton_as_self::<InMemoryCommandLog>().from(|_| Ref::new(InMemoryCommandLog::default())))
-        .add(singleton::<dyn CommandLog, InMemoryCommandLog>().from(|provider| provider.get_required::<InMemoryCommandLog>()))
+        .add(
+            singleton::<dyn CommandLog, InMemoryCommandLog>()
+                .from(|provider| provider.get_required::<InMemoryCommandLog>()),
+        )
         .add(singleton_as_self::<InMemoryStorage>().from(|_| Ref::new(InMemoryStorage::default())))
         .add(singleton::<dyn Storage, InMemoryStorage>().from(|provider| provider.get_required::<InMemoryStorage>()))
         .add(singleton_as_self::<StdMutex<ApplySnapshot>>().from(|_| Ref::new(StdMutex::new(ApplySnapshot))))
