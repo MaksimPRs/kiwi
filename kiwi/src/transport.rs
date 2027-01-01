@@ -52,6 +52,7 @@ fn invalid_body(message: impl Into<String>) -> RemoteNodeError {
 /// callers decide whether a non-2xx response is an RPC failure (peer calls) or a
 /// response to relay verbatim (client forwarding). `headers` are additional
 /// request headers; callers are responsible for using static, valid values.
+// FIXME use reqwest instead of low-level code
 pub(crate) async fn request_json(
     address: &NodeAddress,
     timeout: Duration,
