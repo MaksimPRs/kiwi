@@ -35,6 +35,10 @@ dotenvy = { version = "0.15" }
 more-di = { version = "3.2", features = ["async"] }
 more-di-axum = { version = "0.3" }
 pretty_env_logger = { version = "0.6" }
+# Cluster-internal HTTP only. TLS, HTTP/2, charset handling, and system proxies are
+# compile-time features; keep the defaults off so peers speak plain HTTP/1.1 and the
+# DI-owned Client's explicit no-proxy/no-redirect policy is the whole client policy.
+reqwest = { version = "0.13", default-features = false }
 
 # kiwi dev dependencies
 http-body-util = { version = "0.1" }

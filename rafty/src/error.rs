@@ -10,7 +10,7 @@ use crate::cluster::{ClusterIdError, ConfigurationError, JournalError, Membershi
 use crate::config::{ConfigError, DurationError};
 use crate::log::LogError;
 use crate::node_state::NodeStateError;
-use crate::remote_node::{ClusterClientError, RemoteNodeError};
+use crate::remote_node::{ClusterClientError, RemoteCallError, RemoteNodeError};
 use crate::storage::StorageError;
 use crate::supervisor::SupervisorError;
 use thiserror::Error;
@@ -46,6 +46,8 @@ pub enum Error {
     RemoteNode(#[from] RemoteNodeError),
     #[error(transparent)]
     ClusterClient(#[from] ClusterClientError),
+    #[error(transparent)]
+    RemoteCall(#[from] RemoteCallError),
     #[error(transparent)]
     NodeState(#[from] NodeStateError),
     #[error(transparent)]

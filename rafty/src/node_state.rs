@@ -144,14 +144,14 @@ impl Node {
         }
     }
 
-    pub async fn apply_configuration(
+    pub fn apply_configuration(
         &self,
         request: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
         match self {
-            Node::Follower(state) => state.apply_configuration(request).await,
-            Node::Candidate(state) => state.apply_configuration(request).await,
-            Node::Leader(state) => state.apply_configuration(request).await,
+            Node::Follower(state) => state.apply_configuration(request),
+            Node::Candidate(state) => state.apply_configuration(request),
+            Node::Leader(state) => state.apply_configuration(request),
         }
     }
 
@@ -252,11 +252,11 @@ impl<S: StateOption> State<S> {
     ///
     /// Stale-term messages are rejected; the configuration itself is applied atomically
     /// and is idempotent under retries (see [`ClusterClient::install_configuration`]).
-    pub async fn apply_configuration(
+    pub fn apply_configuration(
         &self,
         request: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
-        self.runtime().apply_configuration(request).await
+        self.runtime().apply_configuration(request)
     }
 }
 

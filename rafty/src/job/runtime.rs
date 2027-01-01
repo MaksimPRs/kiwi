@@ -521,7 +521,7 @@ impl NodeRuntime {
         }
     }
 
-    pub(crate) async fn apply_configuration(
+    pub(crate) fn apply_configuration(
         &self,
         request: &ClusterMessage<ConfigurationBroadcast>,
     ) -> ClusterMessage<ConfigurationAck> {
@@ -536,10 +536,7 @@ impl NodeRuntime {
             )
         } else {
             self.context.raise_term(request.metadata.term);
-            self.context
-                .cluster_nodes
-                .install_configuration(request)
-                .await
+            self.context.cluster_nodes.install_configuration(request)
         };
         self.construct_msg(ack)
     }

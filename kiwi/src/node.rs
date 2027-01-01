@@ -5,12 +5,14 @@
 //! supervisor and the jobs in `rafty` own those.
 
 use crate::error::Error;
+use dashmap::DashMap;
 use di::Ref;
+use rafty::cluster::ClusterMember;
 use rafty::config::Config;
 use rafty::job::join::JoinJob;
 use rafty::job::registry::{JobKey, JobRegistry};
 use rafty::node_state::NodeId;
-use rafty::remote_node::ClusterClient;
+use rafty::remote_node::{ClusterClient, RemoteNode, RemoteNodeFactory};
 use rafty::supervisor::{NodeConfig, NodeSupervisor};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +63,10 @@ impl RunningNode {
         config: Config,
         supervisor: Ref<NodeSupervisor>,
         cluster_client: Ref<ClusterClient>,
+        factory: Ref<dyn RemoteNodeFactory>,
+        remote_nodes: Ref<DashMap<NodeId, RemoteNode>>,
     ) -> Result<Self, Error> {
+        seed_configured_peers(&config, factory, &remote_nodes)?;
         if !config.bootstrap {
             let seeds = config
                 .seed_ids()
@@ -122,6 +127,23 @@ impl RunningNode {
         self.jobs.shutdown().await;
         log::info!("node [{}] stopped", self.node_id);
     }
+}
+
+/// Builds a transport for every configured peer through the DI-owned factory.
+fn seed_configured_peers(
+    config: &Config,
+    factory: Ref<dyn RemoteNodeFactory>,
+    remote_nodes: &DashMap<NodeId, RemoteNode>,
+) -> Result<(), Error> {
+    for (id, address) in &config.nodes {
+        if id == &config.node_id {
+            continue;
+        }
+        let member = ClusterMember::voter(id.clone(), address.clone());
+        let remote = factory.create(&member)?;
+        remote_nodes.insert(id.clone(), remote);
+    }
+    Ok(())
 }
 
 /// Waits until admission put this node in the membership, then starts consensus jobs.

@@ -3,6 +3,7 @@
 
 mod support;
 
+use futures::executor::block_on;
 use rafty::cluster::{ClusterMember, ClusterMembership, ConfigChange, ConfigurationEntry};
 use rafty::job::join::JoinJob;
 use rafty::job::registry::{Control, Job, JobContext};
@@ -14,7 +15,6 @@ use rafty::transport::model::vote::VoteRequest;
 use rafty::transport::model::{ClusterMessage, LogIndex, Term};
 use support::*;
 
-use async_trait::async_trait;
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,7 +205,7 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
         },
     );
 
-    let ack = node.apply_configuration(&message).await;
+    let ack = node.apply_configuration(&message);
     assert!(
         ack.payload.is_accepted(),
         "unexpected rejection: {:?}",
@@ -216,7 +216,7 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
     assert!(client.configuration().is_learner(&node_id("node4")));
 
     // Retries of the same entry are accepted and do not advance the index.
-    let replay = node.apply_configuration(&message).await;
+    let replay = node.apply_configuration(&message);
     assert!(replay.payload.is_accepted());
     assert_eq!(ack.metadata.term, Term::new(4));
     assert_eq!(client.configuration().index, LogIndex::new(1));
@@ -236,11 +236,11 @@ async fn configuration_change_replicates_and_applies_on_a_follower() {
             configuration: client.configuration().as_ref().clone(),
         },
     );
-    assert!(!node.apply_configuration(&gap).await.payload.is_accepted());
+    assert!(!node.apply_configuration(&gap).payload.is_accepted());
 
     // A message from an older term is rejected without touching membership.
     let stale = ClusterMessage::new(node_id("node3"), Term::new(1), gap.payload.clone());
-    assert!(!node.apply_configuration(&stale).await.payload.is_accepted());
+    assert!(!node.apply_configuration(&stale).payload.is_accepted());
 }
 
 #[tokio::test]
@@ -334,14 +334,10 @@ struct RecordingFactory {
     built: Mutex<BuiltNodes>,
 }
 
-#[async_trait]
 impl RemoteNodeFactory for RecordingFactory {
-    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
+    fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
         let counters = Arc::new(Counters::default());
-        self.built
-            .lock()
-            .await
-            .push((member.id.clone(), Arc::clone(&counters)));
+        block_on(self.built.lock()).push((member.id.clone(), Arc::clone(&counters)));
         let recorder = Arc::new(Recorder {
             id: member.id.clone(),
             counters,

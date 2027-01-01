@@ -29,21 +29,32 @@ use tokio::time::timeout;
 
 #[async_trait]
 pub trait CandidateClient: Debug + Send + Sync {
-    async fn ask_for_vote(&self, req: &ClusterMessage<VoteRequest>) -> ClusterMessage<VoteResponse>;
+    async fn ask_for_vote(
+        &self,
+        req: &ClusterMessage<VoteRequest>,
+    ) -> Result<ClusterMessage<VoteResponse>, RemoteNodeError>;
 }
 
 #[async_trait]
 pub trait FollowerClient: Debug + Send + Sync {
-    async fn request_log(&self, req: ClusterMessage<LogReplicationRequest>) -> ClusterMessage<LogReplicationResponse>;
+    async fn request_log(
+        &self,
+        req: &ClusterMessage<LogReplicationRequest>,
+    ) -> Result<ClusterMessage<LogReplicationResponse>, RemoteNodeError>;
 }
 
 #[async_trait]
 pub trait LeaderClient: Debug + Send + Sync {
     /// Pushes newly appended entries to a follower.
-    async fn append_entries(&self, req: &ClusterMessage<AppendEntriesRequest>)
-    -> ClusterMessage<AppendEntriesResponse>;
+    async fn append_entries(
+        &self,
+        req: &ClusterMessage<AppendEntriesRequest>,
+    ) -> Result<ClusterMessage<AppendEntriesResponse>, RemoteNodeError>;
 
-    async fn heartbeat(&self, req: &ClusterMessage<HeartbeatRequest>) -> ClusterMessage<HeartbeatResponse>;
+    async fn heartbeat(
+        &self,
+        req: &ClusterMessage<HeartbeatRequest>,
+    ) -> Result<ClusterMessage<HeartbeatResponse>, RemoteNodeError>;
 
     /// Replicates a committed configuration entry.
     ///
@@ -53,15 +64,15 @@ pub trait LeaderClient: Debug + Send + Sync {
     async fn install_configuration(
         &self,
         req: &ClusterMessage<&ConfigurationBroadcast>,
-    ) -> ClusterMessage<ConfigurationAck> {
-        ClusterMessage::new(
+    ) -> Result<ClusterMessage<ConfigurationAck>, RemoteNodeError> {
+        Ok(ClusterMessage::new(
             req.node_id().clone(),
             req.metadata.term,
             ConfigurationAck::rejected(
                 LogIndex::default(),
                 "configuration replication is not supported by this transport",
             ),
-        )
+        ))
     }
 }
 
@@ -71,14 +82,34 @@ pub trait LeaderClient: Debug + Send + Sync {
 /// and the seed may redirect the caller to the actual leader.
 #[async_trait]
 pub trait JoinClient: Debug + Send + Sync {
-    async fn join(&self, req: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse>;
+    async fn join(
+        &self,
+        req: &ClusterMessage<Arc<JoinRequest>>,
+    ) -> Result<ClusterMessage<JoinResponse>, RemoteNodeError>;
 }
 
-/// A failure reported while building a remote-node transport.
+/// A failure reported while building or using a remote-node transport.
+///
+/// Transport failures are deliberately separate from Raft rejections: a rejection
+/// still travels as a well-formed [`ClusterMessage`], while any variant here means
+/// that no trustworthy response was received. A failed call must never be counted
+/// as an acknowledgement or contribute a fabricated term.
 #[derive(Debug, Error)]
 pub enum RemoteNodeError {
     #[error("unable to create remote node transport: {0}")]
     Create(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("remote node is unreachable: {0}")]
+    Unreachable(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("remote node request timed out")]
+    Timeout,
+    #[error("remote node returned HTTP status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("remote node returned an invalid response: {0}")]
+    InvalidResponse(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("remote request could not be encoded: {0}")]
+    InvalidRequest(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("remote request failed: {0}")]
+    Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl RemoteNodeError {
@@ -86,15 +117,48 @@ impl RemoteNodeError {
     pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Create(error.into())
     }
+
+    /// The remote endpoint could not be reached (for example, connection refused).
+    pub fn unreachable(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Unreachable(error.into())
+    }
+
+    /// The remote endpoint did not answer within the transport timeout.
+    pub fn timeout() -> Self {
+        Self::Timeout
+    }
+
+    /// The remote endpoint answered with a non-success HTTP status.
+    pub fn http_status(status: u16, body: impl Into<String>) -> Self {
+        Self::HttpStatus {
+            status,
+            body: body.into(),
+        }
+    }
+
+    /// The remote endpoint answered with a body that could not be decoded.
+    pub fn invalid_response(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::InvalidResponse(error.into())
+    }
+
+    /// The local request could not be serialized.
+    pub fn invalid_request(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::InvalidRequest(error.into())
+    }
+
+    /// The request failed for a transport reason other than an unreachable host
+    /// or an explicit transport timeout.
+    pub fn transport(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Transport(error.into())
+    }
 }
 
 /// Builds a transport for a member that was added at runtime.
 ///
 /// The membership layer knows *who* the peers are and *where* they live; this factory
 /// turns an address into role-specific HTTP clients.
-#[async_trait]
 pub trait RemoteNodeFactory: Debug + Send + Sync {
-    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
+    fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
 }
 
 #[derive(Debug, Clone)]
@@ -144,14 +208,17 @@ struct UnsupportedJoin;
 
 #[async_trait]
 impl JoinClient for UnsupportedJoin {
-    async fn join(&self, req: &ClusterMessage<Arc<JoinRequest>>) -> ClusterMessage<JoinResponse> {
-        ClusterMessage::new(
+    async fn join(
+        &self,
+        req: &ClusterMessage<Arc<JoinRequest>>,
+    ) -> Result<ClusterMessage<JoinResponse>, RemoteNodeError> {
+        Ok(ClusterMessage::new(
             req.node_id().clone(),
             req.metadata.term,
             JoinResponse::Rejected {
                 reason: "join is not supported by this transport".to_owned(),
             },
-        )
+        ))
     }
 }
 
@@ -181,14 +248,33 @@ pub enum ClusterClientError {
     NoVotersForConfigurationChange,
     #[error("cluster has no voters; the node has not joined yet")]
     NoVoters,
+    #[error("join request to [{seed}] failed: {source}")]
+    JoinFailed {
+        seed: NodeId,
+        #[source]
+        source: RemoteNodeError,
+    },
     #[error("remote call failed: {0}")]
-    RemoteCallFailed(#[from] tokio::time::error::Elapsed),
+    RemoteCallFailed(#[from] RemoteCallError),
     #[error("quorum has not been achieved for request: {request}")]
     QuorumNotReached { request: String },
     #[error(transparent)]
     Configuration(#[from] ConfigurationError),
     #[error(transparent)]
     Membership(#[from] MembershipError),
+}
+
+/// One failed background call: either the transport itself failed or the
+/// cluster-client deadline elapsed.
+///
+/// Neither variant is a Raft response, so neither is counted toward quorum or
+/// allowed to report a term/leader decision.
+#[derive(Debug, Error)]
+pub enum RemoteCallError {
+    #[error("remote call timed out")]
+    Timeout(#[source] tokio::time::error::Elapsed),
+    #[error(transparent)]
+    Transport(#[from] RemoteNodeError),
 }
 
 #[derive(Debug)]
@@ -228,7 +314,7 @@ pub(crate) struct Observed<T> {
 /// returned. The observer runs in a bounded background task.
 pub(crate) type ResponseTermObserver = Arc<dyn Fn(Term) -> BoxFuture<'static, ()> + Send + Sync>;
 
-type RemoteCallFuture<Resp> = BoxFuture<'static, Result<Resp, tokio::time::error::Elapsed>>;
+type RemoteCallFuture<Resp> = BoxFuture<'static, Result<Resp, RemoteCallError>>;
 
 struct BroadcastOutcome<T> {
     result: Result<T, ClusterClientError>,
@@ -404,9 +490,11 @@ impl ClusterClient {
             .get(&leader_id)
             .map(|leader_node| Arc::clone(&leader_node.follower_client))
             .ok_or_else(|| ClusterClientError::LeaderNotFound { leader_id })?;
-        timeout(self.max_timeout, client.request_log(request))
-            .await
-            .map_err(ClusterClientError::RemoteCallFailed)
+        match timeout(self.max_timeout, client.request_log(&request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(RemoteCallError::Transport(error).into()),
+            Err(error) => Err(RemoteCallError::Timeout(error).into()),
+        }
     }
 
     pub fn exists(&self, node_id: &NodeId) -> bool {
@@ -432,20 +520,25 @@ impl ClusterClient {
             .get(seed)
             .map(|remote| Arc::clone(&remote.join_client))
             .ok_or_else(|| ClusterClientError::SeedUnknown { seed: seed.clone() })?;
-        timeout(self.max_timeout, join_client.join(&request))
-            .await
-            .map_err(|_| ClusterClientError::JoinTimedOut { seed: seed.clone() })
+        match timeout(self.max_timeout, join_client.join(&request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(source)) => Err(ClusterClientError::JoinFailed {
+                seed: seed.clone(),
+                source,
+            }),
+            Err(_) => Err(ClusterClientError::JoinTimedOut { seed: seed.clone() }),
+        }
     }
 
     /// Installs the authoritative configuration returned by the leader.
-    pub async fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<(), ClusterClientError> {
+    pub fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<(), ClusterClientError> {
         let configuration = self.membership.install_snapshot(configuration)?;
-        self.reconcile_remotes(&configuration).await;
+        self.reconcile_remotes(&configuration);
         Ok(())
     }
 
     /// Applies a replicated configuration entry.
-    pub async fn install_configuration(&self, message: &ClusterMessage<ConfigurationBroadcast>) -> ConfigurationAck {
+    pub fn install_configuration(&self, message: &ClusterMessage<ConfigurationBroadcast>) -> ConfigurationAck {
         let broadcast = &message.payload;
         let snapshot = {
             let _write = self.membership.write_guard();
@@ -505,7 +598,7 @@ impl ClusterClient {
             self.membership
                 .install_validated_locked(plan.into_validated(), &_write)
         };
-        self.reconcile_remotes(&snapshot).await;
+        self.reconcile_remotes(&snapshot);
         ConfigurationAck::accepted(broadcast.configuration.index)
     }
 
@@ -563,10 +656,20 @@ impl ClusterClient {
             quorum
         };
 
+        let config_change_message = ClusterMessage::new(self.node_id.clone(), term, configuration_broadcast.clone());
         let outcome = self
             .broadcast_call(
-                &message,
-                async |node, request| node.leader_client.install_configuration(request).await,
+                &config_change_message,
+                |node, request: ClusterMessage<ConfigurationBroadcast>| {
+                    Box::pin(async move {
+                        let borrowed = ClusterMessage::new(
+                            request.metadata.node_id.clone(),
+                            request.metadata.term,
+                            &request.payload,
+                        );
+                        node.leader_client.install_configuration(&borrowed).await
+                    })
+                },
                 |ack| ack.is_accepted(),
                 move |succeeded| {
                     succeeded
@@ -594,7 +697,7 @@ impl ClusterClient {
             self.membership
                 .install_validated_locked(plan.into_validated(), &_write)
         };
-        self.reconcile_remotes(&installed_configuration).await;
+        self.reconcile_remotes(&installed_configuration);
         drop(guard);
         Ok(installed_configuration)
     }
@@ -620,14 +723,16 @@ impl ClusterClient {
             .filter(|member| !current.contains(&member.id) && member.id != self.node_id)
         {
             deliveries.push(async move {
-                let Some(remote) = self.remote_for(member).await else {
-                    return None;
-                };
+                let remote = self.remote_for(member)?;
                 let client = Arc::clone(&remote.leader_client);
                 // Release the shard guard before awaiting the network call.
                 drop(remote);
                 match timeout(self.max_timeout, client.install_configuration(message)).await {
-                    Ok(response) => Some(response.metadata.term),
+                    Ok(Ok(response)) => Some(response.metadata.term),
+                    Ok(Err(error)) => {
+                        warn!("[membership] configuration delivery to [{}] failed: {error}", member.id);
+                        None
+                    }
                     Err(_) => None,
                 }
             });
@@ -639,11 +744,11 @@ impl ClusterClient {
         highest_term
     }
 
-    async fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
+    fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
         if let Some(remote) = self.remote_nodes.get(&member.id) {
             return Some(remote);
         }
-        match self.factory.as_ref()?.create(member).await {
+        match self.factory.as_ref()?.create(member) {
             Ok(remote) => Some(
                 self.remote_nodes
                     .entry(member.id.clone())
@@ -660,7 +765,7 @@ impl ClusterClient {
         }
     }
 
-    async fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
+    fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
         self.remote_nodes.retain(|id, _| configuration.contains(id));
         if self.factory.is_none() {
             warn!("[membership] unable to reconcile remotes. [factory] is [None]");
@@ -671,7 +776,7 @@ impl ClusterClient {
             .filter(|&member| member.id != self.node_id && !self.remote_nodes.contains_key(&member.id));
         for member in missing {
             // Sharing `remote_for` ensures only one transport is registered per member.
-            let _ = self.remote_for(member).await;
+            let _ = self.remote_for(member);
         }
     }
 
@@ -679,7 +784,7 @@ impl ClusterClient {
     where
         Req: Clone + Send + 'static,
         Resp: Send + 'static,
-        Call: Fn(RemoteNode, Req) -> BoxFuture<'static, Resp>,
+        Call: Fn(RemoteNode, Req) -> BoxFuture<'static, Result<Resp, RemoteNodeError>>,
     {
         let max_timeout = self.max_timeout;
         // Snapshot the clients before awaiting: a DashMap shard guard must not
@@ -690,7 +795,13 @@ impl ClusterClient {
             .map(|remote_node| {
                 let request = request.clone();
                 let call_future = call(remote_node.value().clone(), request);
-                Box::pin(async move { timeout(max_timeout, call_future).await }) as RemoteCallFuture<Resp>
+                Box::pin(async move {
+                    match timeout(max_timeout, call_future).await {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(error)) => Err(RemoteCallError::Transport(error)),
+                        Err(error) => Err(RemoteCallError::Timeout(error)),
+                    }
+                }) as RemoteCallFuture<Resp>
             })
             .collect()
     }
@@ -750,32 +861,29 @@ impl ClusterClient {
     {
         let mut succeeded_requests = HashMap::with_capacity(remote_calls.len());
         let mut highest_term = None;
-        let mut first_timeout = None;
+        let mut first_failure = None;
         while let Some(result) = remote_calls.next().await {
             record_broadcast_result(
                 result,
                 &success_criteria,
                 &mut succeeded_requests,
                 &mut highest_term,
-                &mut first_timeout,
+                &mut first_failure,
                 tolerate_errors,
             );
             if !tolerate_errors && quorum_predicate(succeeded_requests.keys()) {
                 // Include responses that are already ready before deciding. Anything
                 // still pending is observed by a bounded background task so quorum
                 // success stays prompt even when a peer is slow or hung.
-                loop {
-                    match remote_calls.next().now_or_never() {
-                        Some(Some(result)) => record_broadcast_result(
-                            result,
-                            &success_criteria,
-                            &mut succeeded_requests,
-                            &mut highest_term,
-                            &mut first_timeout,
-                            tolerate_errors,
-                        ),
-                        Some(None) | None => break,
-                    }
+                while let Some(Some(result)) = remote_calls.next().now_or_never() {
+                    record_broadcast_result(
+                        result,
+                        &success_criteria,
+                        &mut succeeded_requests,
+                        &mut highest_term,
+                        &mut first_failure,
+                        tolerate_errors,
+                    );
                 }
                 if let Some(observer) = observer
                     && !remote_calls.is_empty()
@@ -801,7 +909,7 @@ impl ClusterClient {
 
         let result = if quorum_predicate(succeeded_requests.keys()) {
             Ok(succeeded_requests)
-        } else if let Some(error) = first_timeout {
+        } else if let Some(error) = first_failure {
             Err(ClusterClientError::RemoteCallFailed(error))
         } else {
             Err(ClusterClientError::QuorumNotReached {
@@ -811,7 +919,7 @@ impl ClusterClient {
         BroadcastOutcome { result, highest_term }
     }
 
-    async fn broadcast_call<Req: Debug, Resp: NodeAware, RemCall, SuccessPred, QuorumPred>(
+    async fn broadcast_call<Req, Resp, RemCall, SuccessPred, QuorumPred>(
         &self,
         request: &Req,
         remote_call_fn: RemCall,
@@ -820,8 +928,9 @@ impl ClusterClient {
         tolerate_errors: bool,
     ) -> BroadcastOutcome<HashMap<NodeId, Resp>>
     where
-        RemCall: AsyncFn(&RemoteNode, &Req) -> Resp,
-        Resp: ResponseTerm,
+        Req: Debug + Clone + Send + 'static,
+        RemCall: Fn(RemoteNode, Req) -> BoxFuture<'static, Result<Resp, RemoteNodeError>>,
+        Resp: NodeAware + ResponseTerm + Send + 'static,
         SuccessPred: Fn(&Resp) -> bool,
         QuorumPred: Fn(Keys<NodeId, Resp>) -> bool,
     {
@@ -833,28 +942,39 @@ impl ClusterClient {
             .filter(|entry| entry.key() != &self.node_id)
             .map(|entry| entry.value().clone())
             .collect();
+        let max_timeout = self.max_timeout;
         let mut remote_calls = remotes
             .iter()
-            .map(|remote_node| timeout(self.max_timeout, remote_call_fn(remote_node, request)))
+            .map(|remote_node| {
+                let request = request.clone();
+                let call = remote_call_fn(remote_node.clone(), request);
+                Box::pin(async move {
+                    match timeout(max_timeout, call).await {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(error)) => Err(RemoteCallError::Transport(error)),
+                        Err(error) => Err(RemoteCallError::Timeout(error)),
+                    }
+                }) as RemoteCallFuture<Resp>
+            })
             .collect::<FuturesUnordered<_>>();
 
         let mut succeeded_requests = HashMap::with_capacity(remote_calls.len());
         let mut highest_term = None;
-        let mut first_timeout = None;
+        let mut first_failure = None;
         while let Some(result) = remote_calls.next().await {
             record_broadcast_result(
                 result,
                 &success_criteria,
                 &mut succeeded_requests,
                 &mut highest_term,
-                &mut first_timeout,
+                &mut first_failure,
                 tolerate_errors,
             );
         }
 
         let result = if quorum_predicate(succeeded_requests.keys()) {
             Ok(succeeded_requests)
-        } else if let Some(error) = first_timeout {
+        } else if let Some(error) = first_failure {
             Err(ClusterClientError::RemoteCallFailed(error))
         } else {
             Err(ClusterClientError::QuorumNotReached {
@@ -866,11 +986,11 @@ impl ClusterClient {
 }
 
 fn record_broadcast_result<Resp, SuccessPred>(
-    result: Result<Resp, tokio::time::error::Elapsed>,
+    result: Result<Resp, RemoteCallError>,
     success_criteria: &SuccessPred,
     succeeded_requests: &mut HashMap<NodeId, Resp>,
     highest_term: &mut Option<Term>,
-    first_timeout: &mut Option<tokio::time::error::Elapsed>,
+    first_failure: &mut Option<RemoteCallError>,
     tolerate_errors: bool,
 ) where
     Resp: NodeAware + ResponseTerm,
@@ -884,12 +1004,12 @@ fn record_broadcast_result<Resp, SuccessPred>(
             }
         }
         Err(error) if tolerate_errors => {
-            warn!("[broadcast] remote call did not finish in time: {error}")
+            warn!("[broadcast] remote call failed: {error}")
         }
         Err(error) => {
             // Keep draining the other replies so a higher-term response
-            // can still be observed when a peer times out.
-            first_timeout.get_or_insert(error);
+            // can still be observed when a peer fails or times out.
+            first_failure.get_or_insert(error);
         }
     }
 }
