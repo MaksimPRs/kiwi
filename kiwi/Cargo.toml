@@ -24,6 +24,7 @@ axum = { workspace = true }
 dotenvy = { workspace = true }
 more-di = { workspace = true }
 more-di-axum = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }

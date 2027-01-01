@@ -45,17 +45,23 @@ with graceful shutdown on Ctrl+C/SIGTERM, then shuts the node down before exitin
 
 ## Transport and HTTP scope
 
-The peer transport interfaces live in `rafty::remote_node`. The DI container registers a
-`RemoteNodeFactory` singleton. The binary resolves it and passes it with the peer map to
-`RunningNode::start`, which seeds a `RemoteNode` for every configured peer before the bootstrap
-or join flow starts; the same factory is installed on `ClusterClient` for members added later. `build_provider_for_with_factory` lets tests substitute
-another factory in the container. The default HTTP/JSON transport lives in `kiwi::transport`:
+The peer transport interfaces live in `rafty::remote_node`. The DI container owns the node's
+single `reqwest::Client` and registers the default `RemoteNodeFactory` built from it. The client
+ignores system proxies and never follows redirects; TLS and HTTP/2 are disabled at compile time
+by the workspace's `reqwest` feature selection. Each request carries its own timeout, so the
+client has no client-wide deadline. The binary resolves the factory and passes it with the peer
+map to `RunningNode::start`, which seeds a `RemoteNode` for every configured peer before the
+bootstrap or join flow starts; the same factory is installed on `ClusterClient` for members
+added later. `build_provider_for_with_factory` lets tests substitute another factory in the
+container while the shared HTTP client remains available to forwarding handlers. The default
+HTTP/JSON transport lives in `kiwi::transport`:
 
-- `HttpTransport::new(address, timeout)` implements `CandidateClient`, `FollowerClient`,
-  `LeaderClient`, and `JoinClient` over HTTP and exposes a `RemoteNode` via `remote_node()`.
-- `HttpRemoteNodeFactory::new(timeout)` implements `RemoteNodeFactory`. The DI container installs
-  it as the default factory, so configured peers are dialable immediately and members added at
-  runtime get a transport.
+- `HttpTransport::new(client, address, timeout)` implements `CandidateClient`, `FollowerClient`,
+  `LeaderClient`, and `JoinClient` over HTTP and exposes a `RemoteNode` via `remote_node()`. It
+  clones the DI-owned client rather than creating one.
+- `HttpRemoteNodeFactory::new(client, timeout)` implements `RemoteNodeFactory`. The DI container
+  installs it as the default factory, so configured peers are dialable immediately and members
+  added at runtime get a transport that shares the node's connection pool.
 
 Every transport trait method is fallible: a connection failure, timeout, non-2xx status, or
 undecodable body returns a typed `RemoteNodeError` instead of a `ClusterMessage`. `ClusterClient`

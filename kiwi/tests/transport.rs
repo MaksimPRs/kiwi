@@ -57,6 +57,22 @@ fn config(yaml: &str) -> Config {
         .into_inner()
 }
 
+fn test_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the test HTTP client configuration must be valid")
+}
+
+fn test_transport(address: NodeAddress, timeout: Duration) -> HttpTransport {
+    HttpTransport::new(test_client(), address, timeout)
+}
+
+fn test_factory(timeout: Duration) -> HttpRemoteNodeFactory {
+    HttpRemoteNodeFactory::new(test_client(), timeout)
+}
+
 async fn bind_local() -> (TcpListener, NodeAddress) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -256,7 +272,7 @@ fn join_request(node: &str, node_address: NodeAddress) -> ClusterMessage<Arc<Joi
 #[tokio::test]
 async fn vote_rpc_round_trips_over_http() {
     let server = start_node("node1", true, "200ms", &[("node2", address(1))]).await;
-    let transport = HttpTransport::new(server.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(server.address.clone(), Duration::from_millis(500));
 
     let response = transport
         .ask_for_vote(&vote_request("node2", 1))
@@ -272,7 +288,7 @@ async fn vote_rpc_round_trips_over_http() {
 #[tokio::test]
 async fn heartbeat_round_trips_and_stale_heartbeat_is_a_valid_rejection() {
     let server = start_node("node1", true, "200ms", &[]).await;
-    let transport = HttpTransport::new(server.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(server.address.clone(), Duration::from_millis(500));
 
     let response = transport
         .heartbeat(&heartbeat("node2", 3))
@@ -304,7 +320,7 @@ async fn heartbeat_round_trips_and_stale_heartbeat_is_a_valid_rejection() {
 #[tokio::test]
 async fn append_entries_round_trips_and_stale_term_is_rejected() {
     let server = start_node("node1", true, "200ms", &[]).await;
-    let transport = HttpTransport::new(server.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(server.address.clone(), Duration::from_millis(500));
     let payload = AppendEntriesRequest {
         prev_index: LogIndex::default(),
         prev_term: Term::default(),
@@ -345,7 +361,7 @@ async fn log_request_transfers_entries_and_the_snapshot_over_http() {
         .expect("append must succeed");
     log.advance_commit(entry);
     log.advance_applied(entry);
-    let transport = HttpTransport::new(server.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(server.address.clone(), Duration::from_millis(500));
     let request = ClusterMessage::new(
         NodeId::new("node2"),
         Term::default(),
@@ -389,7 +405,7 @@ async fn log_request_transfers_entries_and_the_snapshot_over_http() {
 async fn join_rpc_admits_on_the_leader_and_redirects_from_a_follower() {
     let leader = start_node("node1", true, "200ms", &[]).await;
     promote_to_leader(&leader.provider);
-    let transport = HttpTransport::new(leader.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(leader.address.clone(), Duration::from_millis(500));
     let request = join_request("node4", address(4));
 
     let accepted = transport
@@ -417,7 +433,7 @@ async fn join_rpc_admits_on_the_leader_and_redirects_from_a_follower() {
         .step_down(NodeId::new("node1"))
         .await
         .expect("a follower can record a known leader");
-    let transport = HttpTransport::new(follower.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(follower.address.clone(), Duration::from_millis(500));
     let redirected = transport
         .join(&request)
         .await
@@ -450,7 +466,7 @@ async fn configuration_broadcast_round_trips_and_stale_terms_are_rejected() {
         entry,
         configuration: next,
     };
-    let transport = HttpTransport::new(server.address.clone(), Duration::from_millis(500));
+    let transport = test_transport(server.address.clone(), Duration::from_millis(500));
 
     let message = ClusterMessage::new(NodeId::new("node1"), Term::new(1), &broadcast);
     let ack = transport
@@ -490,7 +506,7 @@ async fn transport_failures_are_distinct_from_raft_rejections() {
         .parse()
         .expect("listener address must parse");
     drop(closed);
-    let unreachable_transport = HttpTransport::new(closed_address, Duration::from_millis(300));
+    let unreachable_transport = test_transport(closed_address, Duration::from_millis(300));
     let error = unreachable_transport
         .ask_for_vote(&vote_request("node2", 1))
         .await
@@ -513,7 +529,7 @@ async fn transport_failures_are_distinct_from_raft_rejections() {
         }),
     );
     let (slow_address, slow_task) = spawn_mock(slow).await;
-    let slow_transport = HttpTransport::new(slow_address, Duration::from_millis(80));
+    let slow_transport = test_transport(slow_address, Duration::from_millis(80));
     let error = slow_transport
         .ask_for_vote(&vote_request("node2", 1))
         .await
@@ -528,7 +544,7 @@ async fn transport_failures_are_distinct_from_raft_rejections() {
         post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
     );
     let (failing_address, failing_task) = spawn_mock(failing).await;
-    let failing_transport = HttpTransport::new(failing_address, Duration::from_millis(500));
+    let failing_transport = test_transport(failing_address, Duration::from_millis(500));
     let error = failing_transport
         .ask_for_vote(&vote_request("node2", 1))
         .await
@@ -546,7 +562,7 @@ async fn transport_failures_are_distinct_from_raft_rejections() {
     // Invalid body: 2xx is not enough; the body must decode.
     let invalid = Router::new().route(paths::VOTE, post(|| async { (StatusCode::OK, "not json") }));
     let (invalid_address, invalid_task) = spawn_mock(invalid).await;
-    let invalid_transport = HttpTransport::new(invalid_address, Duration::from_millis(500));
+    let invalid_transport = test_transport(invalid_address, Duration::from_millis(500));
     let error = invalid_transport
         .ask_for_vote(&vote_request("node2", 1))
         .await
@@ -557,6 +573,39 @@ async fn transport_failures_are_distinct_from_raft_rejections() {
     );
     invalid_task.abort();
     let _ = invalid_task.await;
+}
+
+#[tokio::test]
+async fn the_di_owned_client_does_not_follow_redirects() {
+    let (closed_listener, closed_address) = bind_local().await;
+    drop(closed_listener);
+    let location = format!("http://{closed_address}{}", paths::VOTE);
+    let redirect = Router::new().route(
+        paths::VOTE,
+        post(move || {
+            let location = location.clone();
+            async move { axum::response::Redirect::temporary(&location) }
+        }),
+    );
+    let (redirect_address, redirect_task) = spawn_mock(redirect).await;
+    let provider = kiwi::di_container::build_provider("redirect-test");
+    let transport = HttpTransport::new(
+        provider.get_required::<reqwest::Client>().as_ref().clone(),
+        redirect_address,
+        Duration::from_millis(500),
+    );
+
+    let error = transport
+        .ask_for_vote(&vote_request("node2", 1))
+        .await
+        .expect_err("a redirect must not be followed to a different endpoint");
+    match error {
+        RemoteNodeError::HttpStatus { status, .. } => assert_eq!(status, 307),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    redirect_task.abort();
+    let _ = redirect_task.await;
 }
 
 #[tokio::test]
@@ -603,7 +652,7 @@ async fn transport_failures_do_not_count_toward_quorum() {
         ("node3", slow_address, Duration::from_millis(300)),
         ("node4", closed_address, Duration::from_millis(300)),
     ] {
-        let transport = Arc::new(HttpTransport::new(remote_address, timeout));
+        let transport = Arc::new(test_transport(remote_address, timeout));
         remotes.insert(NodeId::new(id), transport.remote_node());
     }
     let client = ClusterClient::with_membership(NodeId::new("node1"), membership, remotes, Duration::from_millis(150));
@@ -644,7 +693,7 @@ async fn factory_creates_transports_for_runtime_added_members() {
         Arc::clone(&remotes),
         Duration::from_millis(500),
     )
-    .with_factory(Arc::new(HttpRemoteNodeFactory::new(Duration::from_millis(500))));
+    .with_factory(Arc::new(test_factory(Duration::from_millis(500))));
     let next = ClusterConfiguration::new(
         ClusterId::new(CLUSTER).expect("static cluster id"),
         LogIndex::default(),
