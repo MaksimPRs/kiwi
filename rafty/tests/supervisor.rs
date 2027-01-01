@@ -74,13 +74,7 @@ fn follower_supervisor(log: Arc<dyn CommandLog>, peers: &[(&str, Arc<Counters>, 
         Arc::new(FakeStorage::default()),
         Arc::clone(&client),
     );
-    harness(
-        Node::Follower(state),
-        jobs,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    )
+    harness(Node::Follower(state), jobs, config(PERIOD, HEARTBEAT_PERIOD))
 }
 
 fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
@@ -94,13 +88,7 @@ fn leader_supervisor(peer: &Arc<Counters>) -> NodeHarness {
         Arc::clone(&client),
     );
     let leader = state.into_candidate().into_leader();
-    harness(
-        Node::Leader(leader),
-        jobs,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    )
+    harness(Node::Leader(leader), jobs, config(PERIOD, HEARTBEAT_PERIOD))
 }
 
 fn heartbeat(from: &str, term: u64) -> ClusterMessage<HeartbeatRequest> {
@@ -123,8 +111,6 @@ async fn the_transition_lock_serializes_supervisor_writes() {
         Node::Follower(state),
         jobs,
         config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
         Arc::clone(&transition),
     );
 
@@ -405,13 +391,7 @@ async fn a_step_down_keeps_the_catch_up_round_started_by_the_heartbeat() {
         Arc::clone(&client),
     );
     let leader = state.into_candidate().into_leader();
-    let (supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        jobs,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    );
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader), jobs, config(PERIOD, HEARTBEAT_PERIOD));
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -612,13 +592,7 @@ async fn a_matching_heartbeat_advances_commit_and_applies() {
     let leader = Arc::new(Counters::default());
     let client = cluster_client("node1", &[("leader", Arc::clone(&leader), Behavior::approve())]);
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
-    let (supervisor, jobs, _handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, _handle) = harness(Node::Follower(state), test_registry(), config(PERIOD, HEARTBEAT_PERIOD));
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -697,7 +671,7 @@ async fn the_catch_up_round_uses_the_configured_chunk_size(#[case] chunk_size: u
         Arc::new(FakeStorage::default()),
         Arc::clone(&client),
     );
-    let (supervisor, jobs, _handle) = harness(Node::Follower(follower), jobs, config, client, log);
+    let (supervisor, jobs, _handle) = harness(Node::Follower(follower), jobs, config);
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -865,13 +839,7 @@ fn candidate_supervisor() -> NodeHarness {
         .unwrap();
     let candidate = state.into_candidate();
     assert_eq!(candidate.term().get(), 1);
-    harness(
-        Node::Candidate(candidate),
-        jobs,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    )
+    harness(Node::Candidate(candidate), jobs, config(PERIOD, HEARTBEAT_PERIOD))
 }
 
 #[rstest]

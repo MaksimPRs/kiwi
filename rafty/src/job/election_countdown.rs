@@ -13,6 +13,7 @@ use std::time::Duration;
 enum ElectionOutcome {
     Won,
     Lost,
+    NotVoter,
     NotFollower,
 }
 
@@ -46,6 +47,12 @@ impl ElectionCountdownJob {
             return ElectionOutcome::NotFollower;
         };
         let follower = follower.clone();
+        if !runtime.context().cluster_nodes.is_voter(follower.node_id()) {
+            // A learner can follow, replicate, and receive configuration updates,
+            // but it must not raise the term or campaign. The countdown stays
+            // scheduled so a later promotion can campaign without a new heartbeat.
+            return ElectionOutcome::NotVoter;
+        }
 
         let candidate = follower.into_candidate();
         runtime
@@ -107,6 +114,10 @@ impl Job for ElectionCountdownJob {
             }
             ElectionOutcome::Lost => {
                 trace!("Election lost. Turn to [Follower]");
+                Control::Continue
+            }
+            ElectionOutcome::NotVoter => {
+                trace!("Node is not a voter; skipping the election attempt");
                 Control::Continue
             }
             ElectionOutcome::NotFollower => Control::Done,

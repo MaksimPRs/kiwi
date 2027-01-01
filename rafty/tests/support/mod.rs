@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use rafty::cluster::{ClusterConfiguration, ClusterId, ClusterMember, ClusterMembership, NodeAddress};
 use rafty::job::registry::JobRegistry;
+use rafty::job::runtime::{NodeContext, NodeRuntime};
 use rafty::log::{AppendOutcome, CommandLog, InMemoryCommandLog, LogEntry, LogError, LogSnapshot};
 use rafty::node_state::{Node, NodeId, State, states::Follower, states::Leader};
 use rafty::remote_node::{CandidateClient, ClusterClient, FollowerClient, JoinClient, LeaderClient, RemoteNode};
@@ -35,14 +36,14 @@ use tokio::sync::Notify;
 pub const PERIOD: Duration = Duration::from_millis(150);
 pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
 
-pub fn config(period: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
-    range_config(period, period, heartbeat_period)
+pub fn config(period: Duration, heartbeat_interval: Duration) -> Arc<NodeConfig> {
+    range_config(period, period, heartbeat_interval)
 }
 
-pub fn range_config(min: Duration, max: Duration, heartbeat_period: Duration) -> Arc<NodeConfig> {
+pub fn range_config(min: Duration, max: Duration, heartbeat_interval: Duration) -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (min..=max).into(),
-        heartbeat_period,
+        heartbeat_interval,
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -680,40 +681,19 @@ pub type NodeHarness = (Arc<NodeSupervisor>, Arc<JobRegistry>, Arc<ArcSwap<Node>
 ///
 /// The supervisor gets the same cluster client and log the state was built
 /// with: it constructs the catch-up round those handles belong to.
-pub fn harness(
-    node: Node,
-    jobs: Arc<JobRegistry>,
-    config: Arc<NodeConfig>,
-    cluster_nodes: Arc<ClusterClient>,
-    log: Arc<dyn CommandLog>,
-) -> NodeHarness {
-    harness_with_transition(
-        node,
-        jobs,
-        config,
-        cluster_nodes,
-        log,
-        Arc::new(tokio::sync::Mutex::new(Transition)),
-    )
+pub fn harness(node: Node, jobs: Arc<JobRegistry>, config: Arc<NodeConfig>) -> NodeHarness {
+    harness_with_transition(node, jobs, config, Arc::new(tokio::sync::Mutex::new(Transition)))
 }
 
 pub fn harness_with_transition(
     node: Node,
     jobs: Arc<JobRegistry>,
     config: Arc<NodeConfig>,
-    cluster_nodes: Arc<ClusterClient>,
-    log: Arc<dyn CommandLog>,
     transition: Arc<tokio::sync::Mutex<Transition>>,
 ) -> NodeHarness {
     let handle = Arc::new(ArcSwap::from_pointee(node));
-    let supervisor = NodeSupervisor::new(
-        Arc::clone(&handle),
-        Arc::clone(&jobs),
-        config,
-        cluster_nodes,
-        log,
-        transition,
-    );
+    let runtime = NodeRuntime::new(Arc::clone(&handle), Arc::clone(&jobs), config, transition);
+    let supervisor = Arc::new(NodeSupervisor::new(runtime));
     (supervisor, jobs, handle)
 }
 
@@ -757,14 +737,15 @@ pub fn follower_state(
     storage: Arc<dyn Storage>,
     client: Arc<ClusterClient>,
 ) -> State<Follower> {
-    State::<Follower>::new(
+    let context = NodeContext::new(
         node_id(id),
         client,
         log,
         storage,
         Default::default(),
         Default::default(),
-    )
+    );
+    State::<Follower>::new(Arc::new(context))
 }
 
 // ---------------------------------------------------------------------------

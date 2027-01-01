@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_period: Duration) -> NodeHarness {
+fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_interval: Duration) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
     let log: Arc<dyn CommandLog> = FakeLog::empty();
@@ -25,20 +25,14 @@ fn leader_with_peer(peer: &Arc<Counters>, behavior: Behavior, heartbeat_period: 
         Arc::clone(&client),
     );
     let leader = state.into_candidate().into_leader();
-    harness(
-        Node::Leader(leader),
-        jobs,
-        config(PERIOD, heartbeat_period),
-        client,
-        log,
-    )
+    harness(Node::Leader(leader), jobs, config(PERIOD, heartbeat_interval))
 }
 
 fn follower_supervisor(
     peer: &Arc<Counters>,
     behavior: Behavior,
     period: Duration,
-    heartbeat_period: Duration,
+    heartbeat_interval: Duration,
 ) -> NodeHarness {
     let jobs = test_registry();
     let client = cluster_client("node1", &[("node2", Arc::clone(peer), behavior)]);
@@ -49,13 +43,7 @@ fn follower_supervisor(
         Arc::new(FakeStorage::default()),
         Arc::clone(&client),
     );
-    harness(
-        Node::Follower(state),
-        jobs,
-        config(period, heartbeat_period),
-        client,
-        log,
-    )
+    harness(Node::Follower(state), jobs, config(period, heartbeat_interval))
 }
 
 #[tokio::test(start_paused = true)]
@@ -120,8 +108,6 @@ async fn countdown_honours_the_timeout_range() {
         Node::Follower(state),
         jobs,
         range_config(MIN_TIMEOUT, MAX_TIMEOUT, HEARTBEAT_PERIOD),
-        client,
-        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -281,13 +267,7 @@ async fn heartbeat_polling_keeps_running_without_configured_peers() {
         "an empty peer set short-circuits to a successful no-op"
     );
 
-    let (supervisor, registry, _handle) = harness(
-        Node::Leader(leader),
-        registry,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    );
+    let (supervisor, registry, _handle) = harness(Node::Leader(leader), registry, config(PERIOD, HEARTBEAT_PERIOD));
     supervisor.start().await.unwrap();
     settle().await;
     tokio::time::advance(Duration::from_millis(300)).await;
@@ -326,13 +306,7 @@ async fn heartbeat_polling_accepts_a_self_only_peer_set() {
         "the local node must never be contacted"
     );
 
-    let (supervisor, registry, _handle) = harness(
-        Node::Leader(leader),
-        registry,
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    );
+    let (supervisor, registry, _handle) = harness(Node::Leader(leader), registry, config(PERIOD, HEARTBEAT_PERIOD));
     supervisor.start().await.unwrap();
     settle().await;
     tokio::time::advance(HEARTBEAT_PERIOD * 3).await;

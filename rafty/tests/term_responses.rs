@@ -21,7 +21,7 @@ use support::*;
 fn long_config() -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(5),
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -31,7 +31,7 @@ fn long_config() -> Arc<NodeConfig> {
 fn short_heartbeat_config() -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_millis(50),
+        heartbeat_interval: Duration::from_millis(50),
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -61,13 +61,7 @@ fn leader_fixture(peers: &[(&str, Arc<Counters>, Behavior)], term: Term) -> Lead
             .expect("the peer is a configured voter");
     }
     let leader = state.into_candidate().into_leader();
-    let (supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config());
     LeaderFixture {
         supervisor,
         jobs,
@@ -287,13 +281,7 @@ async fn heartbeat_polling_job_steps_down_without_stopping_itself() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let leader = state.into_candidate().into_leader();
-    let (supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        short_heartbeat_config(),
-        client,
-        log,
-    );
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), short_heartbeat_config());
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -331,7 +319,7 @@ async fn candidate_start_election_steps_down_on_a_higher_term_response() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let candidate = state.into_candidate();
-    let (_supervisor, jobs, handle) = harness(Node::Candidate(candidate), test_registry(), long_config(), client, log);
+    let (_supervisor, jobs, handle) = harness(Node::Candidate(candidate), test_registry(), long_config());
 
     let result = expect_candidate(&handle.load()).start_election().await;
     assert!(
@@ -355,13 +343,7 @@ async fn election_countdown_job_steps_down_on_a_higher_term_response() {
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("node1", log.clone(), storage.clone(), Arc::clone(&client));
-    let (supervisor, jobs, handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        config(PERIOD, HEARTBEAT_PERIOD),
-        client,
-        log,
-    );
+    let (supervisor, jobs, handle) = harness(Node::Follower(state), test_registry(), config(PERIOD, HEARTBEAT_PERIOD));
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -402,8 +384,6 @@ async fn election_countdown_job_observes_a_late_higher_vote_response() {
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -535,7 +515,7 @@ async fn a_configuration_ack_with_a_higher_term_steps_the_leader_down() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let leader = state.into_candidate().into_leader();
-    let (_supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config(), client, log);
+    let (_supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), long_config());
 
     let promoted = expect_leader(&handle.load())
         .promote_member(node_id("node4"))
@@ -559,8 +539,6 @@ async fn a_countdown_election_commits_its_noop_before_the_first_client_write() {
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log.clone(),
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -616,8 +594,6 @@ async fn a_higher_term_noop_response_steps_down_without_reentrant_lock() {
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log.clone(),
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -675,8 +651,6 @@ async fn a_late_higher_term_noop_response_steps_down_once_after_the_first_write(
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log.clone(),
     );
     supervisor.start().await.unwrap();
     settle().await;

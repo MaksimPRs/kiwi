@@ -4,7 +4,7 @@
 //! [`Node`]. It carries the role marker and the role-owned data (the follower's
 //! recorded leader and the leader's elected term) next to one shared
 //! `NodeContext` handle. The context is the node-scoped core owned by the
-//! crate-private `NodeRuntime`, the single
+//! `NodeRuntime`, the single
 //! operation owner: it bundles the consensus handles and locks, and every state
 //! derived from the same node reaches the same runtime through it.
 //!
@@ -15,10 +15,10 @@
 
 use crate::cluster::ClusterConfiguration;
 use crate::job::runtime::{NodeContext, NodeRuntime};
-use crate::log::{CommandLog, LogError};
+use crate::log::LogError;
 use crate::node_state::states::{Candidate, Follower, Leader, StateOption};
 use crate::remote_node::{ClusterClient, ClusterClientError};
-use crate::storage::{Storage, StorageError};
+use crate::storage::StorageError;
 use crate::transport::model::command::Command;
 use crate::transport::model::common::HeartbeatRequest;
 use crate::transport::model::log::{AppendEntriesRequest, AppendEntriesResponse};
@@ -27,9 +27,8 @@ use crate::transport::model::vote::{VoteRequest, VoteResponse};
 use crate::transport::model::{ClusterMessage, LogIndex, Term};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Debug, Default, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeId(Arc<str>);
@@ -193,8 +192,7 @@ pub struct LeaderWrite;
 /// A typed role value plus the one shared context that reaches its owner.
 ///
 /// The state itself owns only `S` (plus the node identity through the shared
-/// context). All consensus handles and locks live in the crate-private
-/// `NodeRuntime`.
+/// context). All consensus handles and locks live in the `NodeRuntime`.
 #[allow(private_bounds)]
 #[derive(Debug, Clone)]
 pub struct State<S: StateOption> {
@@ -211,16 +209,7 @@ impl<S: StateOption> State<S> {
     /// until a `NodeSupervisor` is constructed for it. The apply/snapshot,
     /// leader-write, and cluster/log/storage handles are caller-owned and must
     /// be the same allocations for every state derived from this node.
-    // FIXME Do not create any structs other than Self inside constructor functions
-    pub fn new(
-        node_id: NodeId,
-        cluster_nodes: Arc<ClusterClient>,
-        log: Arc<dyn CommandLog>,
-        storage: Arc<dyn Storage>,
-        apply: Arc<StdMutex<ApplySnapshot>>,
-        writes: Arc<AsyncMutex<LeaderWrite>>,
-    ) -> State<Follower> {
-        let context = Arc::new(NodeContext::new(node_id, cluster_nodes, log, storage, apply, writes));
+    pub fn new(context: Arc<NodeContext>) -> State<Follower> {
         State {
             context,
             state: Follower::default(),
@@ -244,7 +233,7 @@ impl<S: StateOption> State<S> {
 
     /// The shared runtime handle that owns this node's consensus operations.
     pub(crate) fn runtime(&self) -> Arc<NodeRuntime> {
-        NodeRuntime::owner(Arc::clone(&self.context))
+        self.context.runtime_or_standalone()
     }
 
     pub(crate) fn context(&self) -> &Arc<NodeContext> {

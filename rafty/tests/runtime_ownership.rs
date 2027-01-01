@@ -9,6 +9,7 @@ mod support;
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use rafty::job::registry::JobKey;
+use rafty::job::runtime::NodeRuntime;
 use rafty::log::{CommandLog, InMemoryCommandLog};
 use rafty::node_state::{Node, NodeStateError};
 use rafty::storage::{InMemoryStorage, Storage};
@@ -25,7 +26,7 @@ use support::*;
 fn long_config() -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(5),
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -35,7 +36,7 @@ fn long_config() -> Arc<NodeConfig> {
 fn short_heartbeat_config() -> Arc<NodeConfig> {
     Arc::new(NodeConfig {
         election_timeout: (Duration::from_secs(10)..=Duration::from_secs(10)).into(),
-        heartbeat_period: Duration::from_millis(50),
+        heartbeat_interval: Duration::from_millis(50),
         replication_chunk_size: 1024,
         snapshot_threshold: 1000,
         snapshot_interval: Duration::from_secs(3600),
@@ -129,13 +130,7 @@ async fn catch_up_higher_term_is_applied_by_the_owner_and_keeps_follower_jobs() 
     let log = Arc::new(InMemoryCommandLog::default());
     let storage = Arc::new(InMemoryStorage::default());
     let state = follower_state("follower", log.clone(), storage.clone(), Arc::clone(&client));
-    let (supervisor, jobs, handle) = harness(
-        Node::Follower(state),
-        test_registry(),
-        long_config(),
-        client,
-        log.clone(),
-    );
+    let (supervisor, jobs, handle) = harness(Node::Follower(state), test_registry(), long_config());
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -207,13 +202,7 @@ async fn heartbeat_job_self_step_down_keeps_the_snapshot_and_follower_jobs() {
         .process_vote(vote_request("node2", Term::new(1)))
         .unwrap();
     let leader = state.into_candidate().into_leader();
-    let (supervisor, jobs, handle) = harness(
-        Node::Leader(leader),
-        test_registry(),
-        short_heartbeat_config(),
-        client,
-        log,
-    );
+    let (supervisor, jobs, handle) = harness(Node::Leader(leader), test_registry(), short_heartbeat_config());
     supervisor.start().await.unwrap();
     settle().await;
 
@@ -244,8 +233,6 @@ async fn election_outcomes_reconcile_role_jobs_and_keep_the_snapshot_job() {
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -270,8 +257,6 @@ async fn election_outcomes_reconcile_role_jobs_and_keep_the_snapshot_job() {
         Node::Follower(state),
         test_registry(),
         config(PERIOD, Duration::from_secs(10)),
-        client,
-        log,
     );
     supervisor.start().await.unwrap();
     settle().await;
@@ -326,14 +311,13 @@ async fn operation_started_standalone_observes_a_supervisor_attached_before_the_
     wait_until(|| peer.appends.load(Ordering::SeqCst) == 1).await;
 
     let jobs = test_registry();
-    let _supervisor = NodeSupervisor::new(
+    let runtime = NodeRuntime::new(
         Arc::clone(&handle),
         Arc::clone(&jobs),
         long_config(),
-        client,
-        log,
         Arc::new(tokio::sync::Mutex::new(Transition)),
     );
+    let _supervisor = NodeSupervisor::new(runtime);
 
     tokio::time::advance(Duration::from_millis(200)).await;
     settle().await;

@@ -12,6 +12,9 @@ config:
   request-timeout: 2s
   heartbeat-interval: 150ms
   election-timeout: 1s
+  replication-chunk-size: 1000
+  snapshot-threshold: 1000
+  snapshot-interval: 1s
   bootstrap: false
   nodes:
     node1: "node1:1001"
