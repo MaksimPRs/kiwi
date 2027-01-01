@@ -74,7 +74,7 @@ impl Job for JoinJob {
                         if voter { "voter" } else { "learner" },
                         configuration.index
                     );
-                    if let Err(error) = self.cluster_client.install_snapshot(configuration).await {
+                    if let Err(error) = self.cluster_client.install_snapshot(configuration) {
                         warn!("[join] unable to install the configuration: {error}");
                         return Control::Continue;
                     }

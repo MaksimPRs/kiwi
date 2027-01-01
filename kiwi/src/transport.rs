@@ -326,9 +326,8 @@ impl HttpRemoteNodeFactory {
     }
 }
 
-#[async_trait]
 impl RemoteNodeFactory for HttpRemoteNodeFactory {
-    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
+    fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
         let transport = Arc::new(HttpTransport::new(member.address.clone(), self.timeout));
         Ok(transport.remote_node())
     }

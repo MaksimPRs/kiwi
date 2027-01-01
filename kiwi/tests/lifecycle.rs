@@ -225,9 +225,8 @@ struct FakeFactory {
     peer: Arc<FakePeer>,
 }
 
-#[async_trait]
 impl RemoteNodeFactory for FakeFactory {
-    async fn create(&self, _member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
+    fn create(&self, _member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError> {
         let peer = self.peer.clone();
         Ok(RemoteNode::with_join(peer.clone(), peer.clone(), peer.clone(), peer))
     }

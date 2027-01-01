@@ -66,7 +66,7 @@ impl RunningNode {
         factory: Ref<dyn RemoteNodeFactory>,
         remote_nodes: Ref<DashMap<NodeId, RemoteNode>>,
     ) -> Result<Self, Error> {
-        seed_configured_peers(&config, factory, &remote_nodes).await?;
+        seed_configured_peers(&config, factory, &remote_nodes)?;
         if !config.bootstrap {
             let seeds = config
                 .seed_ids()
@@ -130,21 +130,18 @@ impl RunningNode {
 }
 
 /// Builds a transport for every configured peer through the DI-owned factory.
-async fn seed_configured_peers(
+fn seed_configured_peers(
     config: &Config,
     factory: Ref<dyn RemoteNodeFactory>,
     remote_nodes: &DashMap<NodeId, RemoteNode>,
 ) -> Result<(), Error> {
-    let mut peers = Vec::new();
     for (id, address) in &config.nodes {
         if id == &config.node_id {
             continue;
         }
         let member = ClusterMember::voter(id.clone(), address.clone());
-        peers.push((id.clone(), factory.create(&member).await?));
-    }
-    for (id, remote) in peers {
-        remote_nodes.insert(id, remote);
+        let remote = factory.create(&member)?;
+        remote_nodes.insert(id.clone(), remote);
     }
     Ok(())
 }

@@ -69,7 +69,6 @@ async fn a_learner_countdown_does_not_campaign_until_it_is_promoted() {
 
     client
         .install_snapshot(promoted_configuration().into_inner())
-        .await
         .expect("the promotion must install");
     tokio::time::advance(Duration::from_millis(1)).await;
     tokio::time::advance(PERIOD * 2).await;

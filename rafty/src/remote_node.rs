@@ -157,9 +157,8 @@ impl RemoteNodeError {
 ///
 /// The membership layer knows *who* the peers are and *where* they live; this factory
 /// turns an address into role-specific HTTP clients.
-#[async_trait]
 pub trait RemoteNodeFactory: Debug + Send + Sync {
-    async fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
+    fn create(&self, member: &ClusterMember) -> Result<RemoteNode, RemoteNodeError>;
 }
 
 #[derive(Debug, Clone)]
@@ -532,14 +531,14 @@ impl ClusterClient {
     }
 
     /// Installs the authoritative configuration returned by the leader.
-    pub async fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<(), ClusterClientError> {
+    pub fn install_snapshot(&self, configuration: ClusterConfiguration) -> Result<(), ClusterClientError> {
         let configuration = self.membership.install_snapshot(configuration)?;
-        self.reconcile_remotes(&configuration).await;
+        self.reconcile_remotes(&configuration);
         Ok(())
     }
 
     /// Applies a replicated configuration entry.
-    pub async fn install_configuration(&self, message: &ClusterMessage<ConfigurationBroadcast>) -> ConfigurationAck {
+    pub fn install_configuration(&self, message: &ClusterMessage<ConfigurationBroadcast>) -> ConfigurationAck {
         let broadcast = &message.payload;
         let snapshot = {
             let _write = self.membership.write_guard();
@@ -599,7 +598,7 @@ impl ClusterClient {
             self.membership
                 .install_validated_locked(plan.into_validated(), &_write)
         };
-        self.reconcile_remotes(&snapshot).await;
+        self.reconcile_remotes(&snapshot);
         ConfigurationAck::accepted(broadcast.configuration.index)
     }
 
@@ -698,7 +697,7 @@ impl ClusterClient {
             self.membership
                 .install_validated_locked(plan.into_validated(), &_write)
         };
-        self.reconcile_remotes(&installed_configuration).await;
+        self.reconcile_remotes(&installed_configuration);
         drop(guard);
         Ok(installed_configuration)
     }
@@ -724,9 +723,7 @@ impl ClusterClient {
             .filter(|member| !current.contains(&member.id) && member.id != self.node_id)
         {
             deliveries.push(async move {
-                let Some(remote) = self.remote_for(member).await else {
-                    return None;
-                };
+                let remote = self.remote_for(member)?;
                 let client = Arc::clone(&remote.leader_client);
                 // Release the shard guard before awaiting the network call.
                 drop(remote);
@@ -747,11 +744,11 @@ impl ClusterClient {
         highest_term
     }
 
-    async fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
+    fn remote_for(&self, member: &ClusterMember) -> Option<RemoteNodeRefer<'_>> {
         if let Some(remote) = self.remote_nodes.get(&member.id) {
             return Some(remote);
         }
-        match self.factory.as_ref()?.create(member).await {
+        match self.factory.as_ref()?.create(member) {
             Ok(remote) => Some(
                 self.remote_nodes
                     .entry(member.id.clone())
@@ -768,7 +765,7 @@ impl ClusterClient {
         }
     }
 
-    async fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
+    fn reconcile_remotes(&self, configuration: &ClusterConfiguration) {
         self.remote_nodes.retain(|id, _| configuration.contains(id));
         if self.factory.is_none() {
             warn!("[membership] unable to reconcile remotes. [factory] is [None]");
@@ -779,7 +776,7 @@ impl ClusterClient {
             .filter(|&member| member.id != self.node_id && !self.remote_nodes.contains_key(&member.id));
         for member in missing {
             // Sharing `remote_for` ensures only one transport is registered per member.
-            let _ = self.remote_for(member).await;
+            let _ = self.remote_for(member);
         }
     }
 

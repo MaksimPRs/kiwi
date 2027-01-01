@@ -658,7 +658,6 @@ async fn factory_creates_transports_for_runtime_added_members() {
 
     client
         .install_snapshot(next)
-        .await
         .expect("installing the snapshot must build the new member's transport");
     assert!(
         remotes.contains_key(&NodeId::new("node2")),

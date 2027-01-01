@@ -107,7 +107,7 @@ pub async fn configuration(
     Json(request): Json<ClusterMessage<ConfigurationBroadcast>>,
 ) -> Json<ClusterMessage<ConfigurationAck>> {
     let node = supervisor.load();
-    Json(node.apply_configuration(&request).await)
+    Json(node.apply_configuration(&request))
 }
 
 /// Applies a client command on the leader and echoes it back.
