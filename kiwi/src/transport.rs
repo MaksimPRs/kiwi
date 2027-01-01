@@ -38,39 +38,6 @@ pub mod paths {
     pub const CONFIGURATION: &str = "/raft/configuration";
 }
 
-/// Performs one JSON HTTP exchange and returns the raw status and body.
-///
-/// This is the shared wire implementation for the peer RPC client and for the
-/// client-API follower forwarding path. It does not inspect the status code:
-/// callers decide whether a non-2xx response is an RPC failure (peer calls) or a
-/// response to relay verbatim (client forwarding). `headers` are additional
-/// request headers; callers are responsible for using static, valid values. The
-/// timeout covers the complete request and response body.
-pub(crate) async fn request_json(
-    client: &Client,
-    address: &NodeAddress,
-    timeout: Duration,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    headers: &[(&str, &str)],
-) -> Result<(u16, Vec<u8>), RemoteNodeError> {
-    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(RemoteNodeError::invalid_request)?;
-    let mut request = client
-        .request(method, format!("http://{address}{path}"))
-        .timeout(timeout)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "application/json")
-        .body(body.unwrap_or_default().to_vec());
-    for (name, value) in headers {
-        request = request.header(*name, *value);
-    }
-    let response = request.send().await.map_err(request_error)?;
-    let status = response.status().as_u16();
-    let body = response.bytes().await.map_err(request_error)?;
-    Ok((status, body.to_vec()))
-}
-
 fn request_error(error: reqwest::Error) -> RemoteNodeError {
     if error.is_timeout() {
         RemoteNodeError::timeout()
@@ -122,17 +89,19 @@ impl HttpTransport {
         Req: Serialize,
         Resp: DeserializeOwned,
     {
-        let body = serde_json::to_vec(request).map_err(RemoteNodeError::invalid_request)?;
-        let (status, body) = request_json(
-            &self.client,
-            &self.address,
-            self.timeout,
-            "POST",
-            path,
-            Some(&body),
-            &[],
-        )
-        .await?;
+        let request_body = serde_json::to_vec(request).map_err(RemoteNodeError::invalid_request)?;
+        let response = self
+            .client
+            .post(format!("http://{}{path}", self.address))
+            .timeout(self.timeout)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json")
+            .body(request_body)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(request_error)?;
 
         if !(200..=299).contains(&status) {
             return Err(RemoteNodeError::http_status(
